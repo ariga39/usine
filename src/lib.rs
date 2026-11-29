@@ -14,8 +14,11 @@ pub use error::{Error, Result};
 pub use model::{RepositoryRecord, RepositoryRegistration, TaskContract, TaskRecord};
 pub use store::Store;
 
-/// The Rust state database. The retired TypeScript runtime uses `usine.sqlite`.
+/// The Rust state database.
 pub const DATABASE_FILE_NAME: &str = "usine-rust.sqlite";
+
+/// The database owned by the retired TypeScript runtime.
+pub const LEGACY_DATABASE_FILE_NAME: &str = "usine.sqlite";
 
 /// Resolve the state directory from the CLI flag, environment, or user defaults.
 pub fn state_directory(explicit: Option<PathBuf>) -> Result<PathBuf> {

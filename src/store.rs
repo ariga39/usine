@@ -1,13 +1,14 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use crate::DATABASE_FILE_NAME;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::model::{RepositoryRecord, RepositoryRegistration, TaskContract, TaskRecord};
+use crate::{DATABASE_FILE_NAME, LEGACY_DATABASE_FILE_NAME};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -41,7 +42,16 @@ pub struct Store {
 impl Store {
     pub fn open(state_directory: &Path) -> Result<Self> {
         fs::create_dir_all(state_directory)?;
-        let connection = Connection::open(state_directory.join(DATABASE_FILE_NAME))?;
+        let database_path = state_directory.join(DATABASE_FILE_NAME);
+        let legacy_path = state_directory.join(LEGACY_DATABASE_FILE_NAME);
+        if aliases_legacy_database(&database_path, &legacy_path)? {
+            return Err(Error::Validation(format!(
+                "state database '{}' is the same file as the legacy TypeScript database '{}'; remove the alias and use a separate state directory",
+                database_path.display(),
+                legacy_path.display(),
+            )));
+        }
+        let connection = Connection::open(database_path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch(SCHEMA)?;
         Ok(Self { connection })
@@ -222,4 +232,33 @@ fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<RepositoryRecord> {
         name: row.get(4)?,
         base_branch: row.get(5)?,
     })
+}
+
+fn aliases_legacy_database(database: &Path, legacy: &Path) -> Result<bool> {
+    if !path_exists(database)? || !path_exists(legacy)? {
+        return Ok(false);
+    }
+    same_file(database, legacy)
+}
+
+fn path_exists(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
+fn same_file(left: &Path, right: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let left = fs::metadata(left)?;
+    let right = fs::metadata(right)?;
+    Ok(left.dev() == right.dev() && left.ino() == right.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(left: &Path, right: &Path) -> Result<bool> {
+    Ok(fs::canonicalize(left)? == fs::canonicalize(right)?)
 }
