@@ -7,16 +7,10 @@ through isolated implementation, project checks, independent exact-SHA review,
 and credential-scoped GitHub delivery. Durable facts—not agent prose, hooks, or
 process state—decide lifecycle and completion.
 
-The active implementation is the Rust v2 R1-2 slice in [`src/`](src/): one
-`usine` binary with its own SQLite database. It registers and views
-Repositories, admits and views Tasks, validates full lowercase commit SHAs,
-holds one writer lease per Repository, and runs one isolated Implementer
-activation. An activation prepares a detached worktree and read-only
-task brief, starts a host-selected native CLI through `hc`, observes only the
-terminal state, freezes a clean descendant commit as the exact Candidate SHA,
-runs host checks in a separate exact-SHA checkout, and reclaims the terminal.
-The TypeScript tree under `apps/` and `packages/` is reference for later slices;
-the Rust binary never opens its `usine.sqlite` database.
+The Rust implementation of R1-1 and R1-2 has been removed; [`src/`](src/) is a
+minimal library crate pending a rewrite from the Issues. The TypeScript tree
+under `apps/` and `packages/` is reference for later slices; the Rust crate
+never opens its `usine.sqlite` database.
 
 GitHub Issues define the Rust design and authorize individual outcomes.
 Repo skills under `.agents/skills/` provide working methods.
@@ -120,7 +114,7 @@ cargo build --release
 `.github/workflows/verify.yml` keeps the existing `Verify` check name and runs
 `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and
 `cargo test --locked` on every pull request. `cargo build --release` is the local
-binary build. The TypeScript tree is reference only; its pnpm/Vite+ checks are
+release build. The TypeScript tree is reference only; its pnpm/Vite+ checks are
 not part of the default CI path.
 
 Use [codebase-design](.agents/skills/codebase-design/SKILL.md) for boundaries and
