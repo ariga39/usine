@@ -1,0 +1,1036 @@
+use std::env;
+use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const USINE: &str = env!("CARGO_BIN_EXE_usine");
+
+const MSB_SCRIPT: &str = r#"#!/bin/sh
+set -u
+dir="${FAKE_MSB_DIR:?}"
+log="${FAKE_MSB_LOG:?}"
+mkdir -p "$dir"
+printf 'invoke %s\n' "${1:-}" >> "$log"
+case "${1:-}" in
+  --version)
+    printf 'msb fake\n'
+    exit 0
+    ;;
+  list)
+    scenario="commit"
+    if [ -f "$dir/scenario" ]; then
+      scenario="$(cat "$dir/scenario")"
+    fi
+    if [ "$scenario" = "runtime_unavailable" ]; then
+      echo "runtime state is unreachable" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  rm|remove)
+    shift
+    name=""
+    for argument in "$@"; do
+      case "$argument" in
+        -*) ;;
+        *) name="$argument" ;;
+      esac
+    done
+    printf 'rm %s\n' "$name" >> "$log"
+    exit 0
+    ;;
+  run)
+    shift
+    name=""
+    mounts=""
+    envs=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --name)
+          name="$2"
+          shift 2
+          ;;
+        --max-duration)
+          shift 2
+          ;;
+        --no-tty|--quiet)
+          shift
+          ;;
+        --mount-dir)
+          mounts="$mounts$2
+"
+          shift 2
+          ;;
+        --env)
+          envs="$envs$2
+"
+          shift 2
+          ;;
+        --)
+          shift
+          break
+          ;;
+        *)
+          shift
+          ;;
+      esac
+    done
+    printf 'run %s\n' "$name" >> "$log"
+    old_ifs="$IFS"
+    IFS='
+'
+    for pair in $envs; do
+      key="${pair%%=*}"
+      value="${pair#*=}"
+      for mount in $mounts; do
+        host="${mount%%:*}"
+        guest="${mount#*:}"
+        case "$value" in
+          "$guest"|"$guest"/*) value="$host${value#"$guest"}" ;;
+        esac
+      done
+      export "$key=$value"
+    done
+    bash_path="$1"
+    script_path="$2"
+    for mount in $mounts; do
+      host="${mount%%:*}"
+      guest="${mount#*:}"
+      case "$script_path" in
+        "$guest"|"$guest"/*) script_path="$host${script_path#"$guest"}" ;;
+      esac
+    done
+    IFS="$old_ifs"
+    exec "$bash_path" "$script_path"
+    ;;
+esac
+exit 0
+"#;
+
+const OPENCODE_SCRIPT: &str = r#"#!/bin/sh
+set -u
+dir="${FAKE_MSB_DIR:?}"
+if [ -w "$USINE_BRIEF/brief.md" ]; then
+  echo "the brief must be read-only" >&2
+  exit 9
+fi
+scenario="commit"
+if [ -f "$dir/scenario" ]; then
+  scenario="$(cat "$dir/scenario")"
+fi
+commit_changes() {
+  printf 'implemented %s\n' "$USINE_EXCHANGE" >> implementation.txt
+  git add -A
+  git -c user.name='Usine Test' -c user.email='usine@example.invalid' commit -qm 'implement brief'
+}
+case "$scenario" in
+  commit)
+    commit_changes
+    ;;
+  empty)
+    ;;
+  dirty)
+    printf 'dirty\n' >> implementation.txt
+    ;;
+  fail)
+    echo "implementer failed" >&2
+    exit 7
+    ;;
+  non_descendant)
+    git checkout -q --orphan unrelated || exit 10
+    git rm -rqf . || true
+    printf 'unrelated\n' > unrelated.txt
+    git add unrelated.txt
+    git -c user.name='Usine Test' -c user.email='usine@example.invalid' commit -qm 'unrelated'
+    ;;
+  hold)
+    : > "$dir/hold-started"
+    while [ ! -f "$dir/release" ]; do
+      sleep 0.05
+    done
+    commit_changes
+    ;;
+  concurrent)
+    : > "$dir/concurrent-$$"
+    count=0
+    while [ "$count" -lt 2 ]; do
+      count="$(ls "$dir"/concurrent-* 2>/dev/null | wc -l | tr -d ' ')"
+      [ "$count" -ge 2 ] && break
+      sleep 0.05
+    done
+    [ "$count" -ge 2 ] || exit 8
+    commit_changes
+    ;;
+esac
+exit 0
+"#;
+
+struct Fake {
+    bin: PathBuf,
+    data: PathBuf,
+    log: PathBuf,
+}
+
+impl Fake {
+    fn new(root: &Path) -> Self {
+        let bin = root.join("bin");
+        let data = root.join("fake");
+        fs::create_dir_all(&bin).expect("fake bin");
+        fs::create_dir_all(&data).expect("fake data");
+        write_executable(&bin.join("msb"), MSB_SCRIPT);
+        write_executable(&bin.join("opencode"), OPENCODE_SCRIPT);
+        Self {
+            bin,
+            data,
+            log: root.join("msb.log"),
+        }
+    }
+
+    fn apply(&self, command: &mut Command) {
+        let path = format!(
+            "{}:{}",
+            self.bin.display(),
+            env::var("PATH").unwrap_or_default()
+        );
+        command
+            .env("USINE_MSB", self.bin.join("msb"))
+            .env("FAKE_MSB_DIR", &self.data)
+            .env("FAKE_MSB_LOG", &self.log)
+            .env("PATH", path);
+    }
+
+    fn scenario(&self, scenario: &str) {
+        fs::write(self.data.join("scenario"), scenario).expect("scenario");
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.log_text()
+            .lines()
+            .filter(|line| line.starts_with("run ") || line.starts_with("rm "))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn write_executable(path: &Path, contents: &str) {
+    fs::write(path, contents).expect("fake executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("fake executable mode");
+}
+
+struct Daemon {
+    child: Child,
+    state: PathBuf,
+    log: PathBuf,
+}
+
+impl Daemon {
+    fn start(state: &Path, fake: &Fake) -> Self {
+        fs::create_dir_all(state).expect("state directory");
+        let log = state.with_extension("daemon.log");
+        let log_file = File::create(&log).expect("daemon log");
+        let mut command = Command::new(USINE);
+        command
+            .arg("--state-dir")
+            .arg(state)
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+        fake.apply(&mut command);
+        let child = command.spawn().expect("start daemon");
+        let mut daemon = Self {
+            child,
+            state: state.to_path_buf(),
+            log,
+        };
+        daemon.wait_until_ready();
+        daemon
+    }
+
+    fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("inspect daemon") {
+                panic!("daemon exited with {status}:\n{}", self.log_text());
+            }
+            let output = usine(&self.state, &["repository", "get", "1"])
+                .output()
+                .expect("probe daemon");
+            if output.status.success()
+                || String::from_utf8_lossy(&output.stderr).contains("does not exist")
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!("daemon did not become ready:\n{}", self.log_text());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn stop(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn state_path(temporary: &TempDir, name: &str) -> PathBuf {
+    let state = temporary.path().join(name);
+    fs::create_dir_all(&state).expect("state directory");
+    state
+}
+
+fn usine(state: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(USINE);
+    command.arg("--state-dir").arg(state).args(arguments);
+    command
+}
+
+fn run_json(state: &Path, arguments: &[&str]) -> Value {
+    success(usine(state, arguments).output().expect("run usine"))
+}
+
+fn success(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "usine failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "usine did not return JSON: {error}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn failure(state: &Path, arguments: &[&str]) -> String {
+    failure_output(usine(state, arguments).output().expect("run usine"))
+}
+
+fn failure_output(output: Output) -> String {
+    assert!(
+        !output.status.success(),
+        "usine unexpectedly succeeded\nstdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn register(state: &Path, path: &Path) -> Value {
+    run_json(
+        state,
+        &[
+            "repository",
+            "register",
+            path.to_str().expect("repository path"),
+        ],
+    )
+}
+
+fn configure(
+    state: &Path,
+    repository: i64,
+    project_check: &str,
+    acceptance_checks: &[String],
+    max_duration_seconds: u64,
+) -> Value {
+    let repository = repository.to_string();
+    let max_duration = max_duration_seconds.to_string();
+    let mut command = usine(
+        state,
+        &[
+            "repository",
+            "configure",
+            &repository,
+            "--image",
+            "usine-test:latest",
+            "--project-check",
+            project_check,
+            "--max-duration-seconds",
+            &max_duration,
+        ],
+    );
+    for check in acceptance_checks {
+        command.arg("--acceptance-check").arg(check);
+    }
+    success(command.output().expect("configure repository"))
+}
+
+fn admit(state: &Path, repository: i64, base_sha: &str, acceptance: &[&str]) -> Value {
+    let repository = repository.to_string();
+    let mut command = usine(
+        state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository,
+            "--base-sha",
+            base_sha,
+        ],
+    );
+    for item in acceptance {
+        command.arg("--acceptance").arg(item);
+    }
+    success(command.output().expect("admit task"))
+}
+
+fn task_get(state: &Path, task: &Value) -> Value {
+    let id = task["id"].as_i64().expect("task id").to_string();
+    run_json(state, &["task", "get", &id])
+}
+
+fn job_get(state: &Path, job: &Value) -> Value {
+    let id = job["id"].as_i64().expect("job id").to_string();
+    run_json(state, &["job", "get", &id])
+}
+
+fn run_task(state: &Path, task: &Value) -> Value {
+    let id = task["id"].as_i64().expect("task id").to_string();
+    success(
+        usine(state, &["task", "run", &id])
+            .output()
+            .expect("run task"),
+    )
+}
+
+fn spawn_task_run(state: &Path, task: &Value) -> Child {
+    let id = task["id"].as_i64().expect("task id").to_string();
+    usine(state, &["task", "run", &id])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn task run")
+}
+
+fn child_json(child: Child) -> Value {
+    success(child.wait_with_output().expect("wait for task run"))
+}
+
+fn init_repository(path: &Path) {
+    fs::create_dir_all(path).expect("repository directory");
+    git(path, &["init", "-q"]);
+    fs::write(path.join("README.md"), "usine\n").expect("repository file");
+    git(path, &["add", "."]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Usine Test",
+            "-c",
+            "user.email=usine@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+}
+
+fn head_sha(path: &Path) -> String {
+    git_stdout(path, &["rev-parse", "HEAD"])
+}
+
+fn git(path: &Path, arguments: &[&str]) {
+    let output = git_output(path, arguments);
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn git_stdout(path: &Path, arguments: &[&str]) -> String {
+    let output = git_output(path, arguments);
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn git_output(path: &Path, arguments: &[&str]) -> Output {
+    Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(arguments)
+        .output()
+        .expect("run git")
+}
+
+fn wait_for_file(path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !path.exists() {
+        if Instant::now() >= deadline {
+            panic!("{} was not created", path.display());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn assert_only_implementer_vm(job: &Value, calls: &[String]) {
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+    assert_eq!(
+        calls,
+        &[format!("run {implementer}"), format!("rm {implementer}")],
+        "only the implementer VM may be created and removed"
+    );
+}
+
+#[test]
+fn runs_a_dual_vm_codejob_and_persists_check_evidence() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    let multiline = "if [ -f implementation.txt ]; then\n  echo implemented\nelse\n  exit 1\nfi";
+    let acceptance = format!("changed={multiline}");
+    configure(
+        &state,
+        repository_id,
+        "test -f implementation.txt",
+        &[acceptance],
+        60,
+    );
+    let task = admit(&state, repository_id, &base_sha, &["implement the brief"]);
+    let result = run_task(&state, &task);
+    let job = result["job"].clone();
+    let task = result["task"].clone();
+
+    assert_eq!(task["status"], "checked", "{job}");
+    assert_eq!(job["status"], "succeeded", "{job}");
+    let candidate = job["candidate_sha"].as_str().expect("candidate SHA");
+    assert_eq!(candidate.len(), 40);
+    assert_eq!(task["candidate_sha"], candidate);
+    assert_ne!(candidate, base_sha);
+
+    let checks = job["checks"].as_array().expect("check evidence");
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0]["id"], "project");
+    assert_eq!(checks[0]["kind"], "project");
+    assert_eq!(checks[0]["status"], "passed");
+    assert_eq!(checks[1]["id"], "changed");
+    assert_eq!(checks[1]["kind"], "acceptance");
+    assert_eq!(checks[1]["status"], "passed");
+    assert_eq!(checks[1]["command"], multiline);
+
+    let calls = fake.calls();
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    assert_eq!(
+        calls,
+        vec![
+            format!("run {implementer}"),
+            format!("rm {implementer}"),
+            format!("run {verifier}"),
+            format!("rm {verifier}"),
+        ],
+        "the implementer VM must be removed before verification starts"
+    );
+
+    let job_id = job["id"].as_i64().expect("job id").to_string();
+    assert!(
+        !state.join("runs").join(&job_id).exists(),
+        "exchange workspaces must be removed"
+    );
+
+    daemon.stop();
+    let daemon = Daemon::start(&state, &fake);
+    assert_eq!(job_get(&state, &job), job);
+    assert_eq!(task_get(&state, &task), task);
+    daemon.stop();
+}
+
+#[test]
+fn rejects_overlapping_runs_across_linked_worktrees() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    let linked = temporary.path().join("linked");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+    git(
+        &repository_path,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().expect("linked path"),
+            "HEAD",
+        ],
+    );
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let linked_repository = register(&state, &linked);
+    assert_eq!(
+        repository["id"], linked_repository["id"],
+        "linked worktrees share one canonical repository"
+    );
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let first = admit(&state, repository_id, &base_sha, &["first"]);
+    let second = admit(&state, repository_id, &base_sha, &["second"]);
+
+    fake.scenario("hold");
+    let first_run = spawn_task_run(&state, &first);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    let stderr = failure(
+        &state,
+        &[
+            "task",
+            "run",
+            &second["id"].as_i64().expect("task id").to_string(),
+        ],
+    );
+    assert!(stderr.contains("already has an active CodeJob"), "{stderr}");
+    assert!(
+        failure(&state, &["job", "get", "2"]).contains("does not exist"),
+        "a rejected overlapping run must not record a CodeJob"
+    );
+
+    fs::write(fake.data.join("release"), b"").expect("release first run");
+    let result = child_json(first_run);
+    assert_eq!(result["task"]["status"], "checked", "{}", result["job"]);
+    assert_eq!(result["job"]["status"], "succeeded");
+    let calls = fake.calls();
+    let job = &result["job"];
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        calls[0],
+        format!(
+            "run {}",
+            job["implementer_vm"].as_str().expect("implementer")
+        )
+    );
+    assert_eq!(
+        calls[1],
+        format!(
+            "rm {}",
+            job["implementer_vm"].as_str().expect("implementer")
+        )
+    );
+    assert_eq!(
+        calls[2],
+        format!("run {}", job["verifier_vm"].as_str().expect("verifier"))
+    );
+    assert_eq!(
+        calls[3],
+        format!("rm {}", job["verifier_vm"].as_str().expect("verifier"))
+    );
+
+    daemon.stop();
+}
+
+#[test]
+fn runs_independent_repositories_concurrently() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("concurrent");
+    let state = state_path(&temporary, "state");
+    let first_path = temporary.path().join("first");
+    let second_path = temporary.path().join("second");
+    init_repository(&first_path);
+    init_repository(&second_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let first_repository = register(&state, &first_path);
+    let second_repository = register(&state, &second_path);
+    let first_repository_id = first_repository["id"].as_i64().expect("repository id");
+    let second_repository_id = second_repository["id"].as_i64().expect("repository id");
+    configure(&state, first_repository_id, "true", &[], 20);
+    configure(&state, second_repository_id, "true", &[], 20);
+    let first = admit(
+        &state,
+        first_repository_id,
+        &head_sha(&first_path),
+        &["first"],
+    );
+    let second = admit(
+        &state,
+        second_repository_id,
+        &head_sha(&second_path),
+        &["second"],
+    );
+
+    let first_run = spawn_task_run(&state, &first);
+    let second_run = spawn_task_run(&state, &second);
+    let first_result = child_json(first_run);
+    let second_result = child_json(second_run);
+    assert_eq!(
+        first_result["task"]["status"], "checked",
+        "{}",
+        first_result["job"]
+    );
+    assert_eq!(
+        second_result["task"]["status"], "checked",
+        "{}",
+        second_result["job"]
+    );
+    assert_ne!(first_result["job"]["id"], second_result["job"]["id"]);
+
+    daemon.stop();
+}
+
+fn assert_implementer_failure(scenario: &str, expected: &str) {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario(scenario);
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(&state, repository_id, &base_sha, &["implement"]);
+    let result = run_task(&state, &task);
+    let job = &result["job"];
+    assert_eq!(result["task"]["status"], "failed");
+    assert_eq!(job["status"], "failed");
+    assert!(job["candidate_sha"].is_null());
+    assert_eq!(result["task"]["candidate_sha"], Value::Null);
+    let failure = job["failure"].as_str().expect("failure");
+    assert!(failure.contains(expected), "{failure}");
+    assert_eq!(job["checks"].as_array().expect("checks").len(), 0);
+    assert_only_implementer_vm(job, &fake.calls());
+
+    daemon.stop();
+}
+
+#[test]
+fn rejects_an_empty_implementer_run() {
+    assert_implementer_failure("empty", "empty implementer run");
+}
+
+#[test]
+fn rejects_a_dirty_guest_worktree() {
+    assert_implementer_failure("dirty", "dirty guest working tree");
+}
+
+#[test]
+fn rejects_a_failing_worker() {
+    assert_implementer_failure("fail", "implementer failed");
+}
+
+#[test]
+fn rejects_a_non_descendant_candidate() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("non_descendant");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(&state, repository_id, &base_sha, &["implement"]);
+    let result = run_task(&state, &task);
+    let job = &result["job"];
+    assert_eq!(result["task"]["status"], "failed");
+    assert_eq!(job["status"], "failed");
+    assert!(job["candidate_sha"].is_null());
+    let failure = job["failure"].as_str().expect("failure");
+    assert!(failure.contains("not a descendant"), "{failure}");
+    assert_eq!(
+        git_stdout(
+            &repository_path,
+            &["for-each-ref", "--format=%(refname)", "refs/usine/"]
+        ),
+        "",
+        "a rejected candidate must not leave a pinned ref"
+    );
+    assert_only_implementer_vm(job, &fake.calls());
+    daemon.stop();
+}
+
+#[test]
+fn preserves_fetch_head_and_isolates_candidates_across_state_directories() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("commit");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+    let fetch_head = repository_path.join(".git").join("FETCH_HEAD");
+    fs::write(&fetch_head, "operator fetch head\n").expect("FETCH_HEAD");
+
+    let first_state = state_path(&temporary, "state-first");
+    let second_state = state_path(&temporary, "state-second");
+    let first_daemon = Daemon::start(&first_state, &fake);
+    let second_daemon = Daemon::start(&second_state, &fake);
+
+    let mut candidates = Vec::new();
+    for state in [&first_state, &second_state] {
+        let repository = register(state, &repository_path);
+        let repository_id = repository["id"].as_i64().expect("repository id");
+        configure(state, repository_id, "true", &[], 60);
+        let task = admit(state, repository_id, &base_sha, &["implement"]);
+        let result = run_task(state, &task);
+        assert_eq!(result["task"]["status"], "checked", "{}", result["job"]);
+        candidates.push(
+            result["job"]["candidate_sha"]
+                .as_str()
+                .expect("candidate")
+                .to_owned(),
+        );
+    }
+    assert_ne!(candidates[0], candidates[1]);
+
+    assert_eq!(
+        fs::read_to_string(&fetch_head).expect("FETCH_HEAD remains"),
+        "operator fetch head\n"
+    );
+    let references = git_stdout(
+        &repository_path,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/usine/",
+        ],
+    );
+    let references = references.lines().collect::<Vec<_>>();
+    assert_eq!(references.len(), 2, "{references:?}");
+    assert!(
+        references
+            .iter()
+            .all(|reference| !reference.contains("/exports/")),
+        "{references:?}"
+    );
+    for candidate in &candidates {
+        assert!(
+            references
+                .iter()
+                .any(|reference| reference.ends_with(candidate)),
+            "{candidate}: {references:?}"
+        );
+    }
+
+    first_daemon.stop();
+    second_daemon.stop();
+}
+
+#[test]
+fn requires_configuration_source_and_runtime_before_recording_a_job() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("commit");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    let unconfigured = admit(&state, repository_id, &base_sha, &["implement"]);
+    let stderr = failure(
+        &state,
+        &[
+            "task",
+            "run",
+            &unconfigured["id"].as_i64().expect("task id").to_string(),
+        ],
+    );
+    assert!(
+        stderr.contains("no sandbox/check configuration"),
+        "{stderr}"
+    );
+    assert_eq!(task_get(&state, &unconfigured)["status"], "admitted");
+    assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
+
+    configure(&state, repository_id, "true", &[], 60);
+    let missing_source = admit(
+        &state,
+        repository_id,
+        "0123456789abcdef0123456789abcdef01234567",
+        &["implement"],
+    );
+    let stderr = failure(
+        &state,
+        &[
+            "task",
+            "run",
+            &missing_source["id"].as_i64().expect("task id").to_string(),
+        ],
+    );
+    assert!(stderr.contains("does not exist in repository"), "{stderr}");
+    assert_eq!(task_get(&state, &missing_source)["status"], "admitted");
+    assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
+
+    fake.scenario("runtime_unavailable");
+    let runtime_task = admit(&state, repository_id, &base_sha, &["implement"]);
+    let stderr = failure(
+        &state,
+        &[
+            "task",
+            "run",
+            &runtime_task["id"].as_i64().expect("task id").to_string(),
+        ],
+    );
+    assert!(stderr.contains("microsandbox runtime"), "{stderr}");
+    assert!(stderr.contains("not ready"), "{stderr}");
+    assert!(
+        fake.log_text().contains("invoke --version"),
+        "the version probe itself must succeed"
+    );
+    assert!(
+        !fake.log_text().contains("invoke run"),
+        "no VM may be created"
+    );
+    assert_eq!(task_get(&state, &runtime_task)["status"], "admitted");
+    assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
+
+    daemon.stop();
+}
+
+#[test]
+fn records_check_failure_evidence_durably() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("commit");
+    let state = state_path(&temporary, "state");
+    let daemon = Daemon::start(&state, &fake);
+
+    let first_path = temporary.path().join("first");
+    init_repository(&first_path);
+    let first_repository = register(&state, &first_path);
+    let first_repository_id = first_repository["id"].as_i64().expect("repository id");
+    configure(
+        &state,
+        first_repository_id,
+        "true",
+        &[
+            "present=test -f implementation.txt".to_owned(),
+            "missing=test -f not-there".to_owned(),
+        ],
+        60,
+    );
+    let first_task = admit(
+        &state,
+        first_repository_id,
+        &head_sha(&first_path),
+        &["implement"],
+    );
+    let first_result = run_task(&state, &first_task);
+    let first_job = first_result["job"].clone();
+    assert_eq!(first_result["task"]["status"], "failed");
+    assert_eq!(first_job["status"], "failed");
+    assert!(first_job["candidate_sha"].is_string());
+    let checks = first_job["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 3, "{first_job}");
+    assert_eq!(checks[0]["id"], "project");
+    assert_eq!(checks[0]["status"], "passed");
+    assert_eq!(checks[1]["id"], "present");
+    assert_eq!(checks[1]["status"], "passed");
+    assert_eq!(checks[2]["id"], "missing");
+    assert_eq!(checks[2]["status"], "failed");
+    assert_eq!(checks[2]["exit_code"], 1);
+
+    let second_path = temporary.path().join("second");
+    init_repository(&second_path);
+    let second_repository = register(&state, &second_path);
+    let second_repository_id = second_repository["id"].as_i64().expect("repository id");
+    configure(
+        &state,
+        second_repository_id,
+        "false",
+        &["never=test -f implementation.txt".to_owned()],
+        60,
+    );
+    let second_task = admit(
+        &state,
+        second_repository_id,
+        &head_sha(&second_path),
+        &["implement"],
+    );
+    let second_result = run_task(&state, &second_task);
+    let second_job = second_result["job"].clone();
+    assert_eq!(second_result["task"]["status"], "failed");
+    assert_eq!(second_job["status"], "failed");
+    assert!(second_job["candidate_sha"].is_string());
+    let checks = second_job["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["id"], "project");
+    assert_eq!(checks[0]["status"], "failed");
+
+    daemon.stop();
+    let daemon = Daemon::start(&state, &fake);
+    assert_eq!(job_get(&state, &first_job), first_job);
+    assert_eq!(job_get(&state, &second_job), second_job);
+    daemon.stop();
+}
+#[test]
+fn propagates_bundle_export_failure_before_launching_a_vm() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("commit");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["implement"],
+    );
+    fs::create_dir_all(
+        state
+            .join("runs")
+            .join("1")
+            .join("implementer")
+            .join("exchange")
+            .join("base.bundle"),
+    )
+    .expect("conflicting bundle path");
+
+    let result = run_task(&state, &task);
+    let job = &result["job"];
+    assert_eq!(result["task"]["status"], "failed");
+    assert_eq!(job["status"], "failed");
+    let failure = job["failure"].as_str().expect("failure");
+    assert!(failure.contains("cannot export source bundle"), "{failure}");
+    assert!(fake.calls().is_empty(), "no VM may be created");
+    daemon.stop();
+}

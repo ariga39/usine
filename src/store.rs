@@ -491,6 +491,16 @@ pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
             task.status.as_str()
         )));
     }
+    let active: i64 = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM code_jobs WHERE task_id = ?1 AND status = ?2)",
+        params![id, RUNNING],
+        |row| row.get(0),
+    )?;
+    if active != 0 {
+        return Err(Error::conflict(format!(
+            "task {id} has an active CodeJob and cannot be cancelled as queued"
+        )));
+    }
 
     transaction.execute(
         "UPDATE tasks SET status = ?1 WHERE id = ?2",
