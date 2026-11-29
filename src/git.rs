@@ -192,57 +192,120 @@ fn url_has_credentials(value: &str) -> bool {
     !userinfo.is_empty()
 }
 
-/// Confirm that a configured remote names the registered repository.
-/// A local path or any URL whose owner/name differ cannot carry this delivery.
+const DELIVERY_HOST: &str = "github.com";
+
+struct Destination {
+    host: String,
+    owner: String,
+    name: String,
+}
+
+/// Confirm every configured and effective push destination names the
+/// registered GitHub repository. All `pushurl` entries are checked.
 pub fn ensure_remote_identity(
     repository: &Path,
     remote: &str,
     owner: &str,
     name: &str,
 ) -> Result<()> {
-    let key = format!("remote.{remote}.url");
-    let configured = git_text(repository, &["config", "--get", &key])?;
-    let identity = remote_identity(configured.trim());
-    let declared_matches = identity.is_some_and(|(remote_owner, remote_name)| {
-        remote_owner.eq_ignore_ascii_case(owner) && remote_name.eq_ignore_ascii_case(name)
-    });
-    if !declared_matches {
+    let push_urls = git_config_all(repository, &format!("remote.{remote}.pushurl"))?;
+    let configured = if push_urls.is_empty() {
+        git_config_all(repository, &format!("remote.{remote}.url"))?
+    } else {
+        push_urls
+    };
+    if configured.is_empty() {
         return Err(Error::Validation(format!(
-            "remote '{remote}' does not identify the registered repository '{owner}/{name}'; refusing to push delivery elsewhere"
+            "remote '{remote}' has no push destination; refusing to deliver"
         )));
     }
-    // If a rewrite resolves to a different network repository, reject it. A
-    // local transport rewrite cannot claim a network identity by itself.
-    let resolved = git_text(repository, &["remote", "get-url", remote])?;
-    if let Some((resolved_owner, resolved_name)) = remote_identity(resolved.trim()) {
-        if !resolved_owner.eq_ignore_ascii_case(owner) || !resolved_name.eq_ignore_ascii_case(name)
-        {
-            return Err(Error::Validation(format!(
-                "remote '{remote}' resolves to '{resolved_owner}/{resolved_name}', not the registered repository '{owner}/{name}'; refusing to push delivery elsewhere"
-            )));
+    for url in &configured {
+        let destination = parse_destination(url).ok_or_else(|| {
+            Error::Validation(format!(
+                "remote '{remote}' has a push destination that is not a GitHub repository URL; refusing to push delivery elsewhere"
+            ))
+        })?;
+        validate_destination(remote, &destination, owner, name)?;
+    }
+    // A rewrite must not resolve to a different network repository. Local
+    // transport rewrites are already covered by the configured destinations.
+    let output = git_output(
+        repository,
+        &["remote", "get-url", "--push", "--all", remote],
+    )?;
+    if output.status.success() {
+        let resolved = String::from_utf8(output.stdout)
+            .map_err(|_| Error::Git("git returned non-UTF-8 output".to_owned()))?;
+        for url in resolved.lines().filter(|line| !line.trim().is_empty()) {
+            if let Some(destination) = parse_destination(url) {
+                validate_destination(remote, &destination, owner, name)?;
+            }
         }
     }
     Ok(())
 }
 
-fn remote_identity(url: &str) -> Option<(String, String)> {
+fn validate_destination(
+    remote: &str,
+    destination: &Destination,
+    owner: &str,
+    name: &str,
+) -> Result<()> {
+    if !destination.host.eq_ignore_ascii_case(DELIVERY_HOST)
+        || !destination.owner.eq_ignore_ascii_case(owner)
+        || !destination.name.eq_ignore_ascii_case(name)
+    {
+        return Err(Error::Validation(format!(
+            "remote '{remote}' pushes to '{}/{}' on '{}', not the registered repository '{owner}/{name}' on '{DELIVERY_HOST}'; refusing to push delivery elsewhere",
+            destination.owner, destination.name, destination.host
+        )));
+    }
+    Ok(())
+}
+
+fn git_config_all(repository: &Path, key: &str) -> Result<Vec<String>> {
+    let output = git_output(repository, &["config", "--get-all", key])?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| Error::Git("git returned non-UTF-8 output".to_owned()))?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn parse_destination(url: &str) -> Option<Destination> {
     let trimmed = url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
     }
-    let path = if let Some((scheme, rest)) = trimmed.split_once("://") {
+    let (host, path) = if let Some((scheme, rest)) = trimmed.split_once("://") {
         if scheme.eq_ignore_ascii_case("file") {
             return None;
         }
-        let (_, path) = rest.split_once('/')?;
-        path
-    } else if let Some((_, path)) = trimmed.rsplit_once(':') {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        (host, path)
+    } else {
+        let (authority, path) = trimmed.rsplit_once(':')?;
         if path.starts_with("//") {
             return None;
         }
-        path
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        (host, path)
+    };
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split_once(']')?.0
     } else {
-        return None;
+        host.split(':').next().unwrap_or(host)
     };
     let mut segments = path
         .split('/')
@@ -250,10 +313,14 @@ fn remote_identity(url: &str) -> Option<(String, String)> {
         .collect::<Vec<_>>();
     let name = segments.pop()?.trim_end_matches(".git");
     let owner = segments.pop()?;
-    if owner.is_empty() || name.is_empty() {
+    if host.is_empty() || owner.is_empty() || name.is_empty() {
         return None;
     }
-    Some((owner.to_owned(), name.to_owned()))
+    Some(Destination {
+        host: host.to_owned(),
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+    })
 }
 
 /// Push an exact commit to a branch without force. The remote decides whether the

@@ -33,6 +33,19 @@ pub fn serve(state_directory: &Path, listen: &str) -> Result<()> {
             "listen address '{listen}' is not loopback; the Usine service is local-only"
         )));
     }
+    let token = std::env::var("USINE_ORCHESTRATOR_TOKEN").map_err(|_| {
+        Error::Validation(
+            "the loopback decision endpoint requires USINE_ORCHESTRATOR_TOKEN for orchestrator authentication"
+                .to_owned(),
+        )
+    })?;
+    let token = token.trim();
+    if token.is_empty() || token.contains(['\r', '\n']) {
+        return Err(Error::Validation(
+            "USINE_ORCHESTRATOR_TOKEN must be a non-empty single-line credential".to_owned(),
+        ));
+    }
+    let token = token.to_owned();
     let listener = TcpListener::bind(address)?;
     let bound = listener.local_addr()?;
     {
@@ -52,8 +65,9 @@ pub fn serve(state_directory: &Path, listen: &str) -> Result<()> {
             }
         };
         let state = state_directory.clone();
+        let token = token.clone();
         thread::spawn(move || {
-            if let Err(error) = handle(stream, &state) {
+            if let Err(error) = handle(stream, &state, &token) {
                 eprintln!("warning: loopback request failed: {error}");
             }
         });
@@ -61,7 +75,7 @@ pub fn serve(state_directory: &Path, listen: &str) -> Result<()> {
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, state_directory: &Path) -> Result<()> {
+fn handle(mut stream: TcpStream, state_directory: &Path, token: &str) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -73,6 +87,8 @@ fn handle(mut stream: TcpStream, state_directory: &Path) -> Result<()> {
     let method = parts.next().unwrap_or_default().to_owned();
     let target = parts.next().unwrap_or_default().to_owned();
     let mut content_length = 0usize;
+    let mut authorization: Option<String> = None;
+    let mut origin: Option<String> = None;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 {
@@ -85,6 +101,10 @@ fn handle(mut stream: TcpStream, state_directory: &Path) -> Result<()> {
         if let Some((name, value)) = header.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.trim().to_owned());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin = Some(value.trim().to_owned());
             }
         }
     }
@@ -102,7 +122,15 @@ fn handle(mut stream: TcpStream, state_directory: &Path) -> Result<()> {
     let body = String::from_utf8_lossy(&body).into_owned();
     let path = target.split('?').next().unwrap_or(&target);
 
-    let response = route(&method, path, &body, state_directory);
+    let response = route(
+        &method,
+        path,
+        &body,
+        state_directory,
+        token,
+        authorization.as_deref(),
+        origin.as_deref(),
+    );
     match response {
         Ok((status, value)) => respond(&mut stream, status, &value),
         Err(error) => {
@@ -117,7 +145,15 @@ fn handle(mut stream: TcpStream, state_directory: &Path) -> Result<()> {
     }
 }
 
-fn route(method: &str, path: &str, body: &str, state_directory: &Path) -> Result<(u16, Value)> {
+fn route(
+    method: &str,
+    path: &str,
+    body: &str,
+    state_directory: &Path,
+    token: &str,
+    authorization: Option<&str>,
+    origin: Option<&str>,
+) -> Result<(u16, Value)> {
     if path == "/health" && method == "GET" {
         return Ok((200, json!({"status": "ok"})));
     }
@@ -150,6 +186,19 @@ fn route(method: &str, path: &str, body: &str, state_directory: &Path) -> Result
                 };
             }
             ("POST", "decision") => {
+                if origin.is_some_and(|origin| !trusted_origin(origin)) {
+                    return Ok((
+                        403,
+                        json!({"error": "decision origin is not a trusted loopback origin"}),
+                    ));
+                }
+                let expected = format!("Bearer {token}");
+                if authorization != Some(expected.as_str()) {
+                    return Ok((
+                        401,
+                        json!({"error": "decision request requires the orchestrator credential"}),
+                    ));
+                }
                 let input: DecisionInput = serde_json::from_str(body).map_err(|error| {
                     Error::Validation(format!("invalid decision JSON: {error}"))
                 })?;
@@ -170,11 +219,26 @@ fn route(method: &str, path: &str, body: &str, state_directory: &Path) -> Result
     Ok((404, json!({"error": "route was not found"})))
 }
 
+fn trusted_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map_or("", |(host, _)| host)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
 fn respond(stream: &mut TcpStream, status: u16, value: &Value) -> Result<()> {
     let body = serde_json::to_vec(value)?;
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",

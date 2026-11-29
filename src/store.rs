@@ -442,6 +442,21 @@ impl Store {
         row.map(|row| self.activation_record(row)).transpose()
     }
 
+    pub fn latest_activation_row(&self, task_id: &str) -> Result<Option<ActivationRow>> {
+        self.connection
+            .query_row(
+                "SELECT id, task_id, repository_id, state, terminal_name, owner_key,
+                        worktree_path, brief_path, candidate_sha, failure, purpose,
+                        source_sha, review_id
+                 FROM activations WHERE task_id = ?1
+                 ORDER BY id DESC LIMIT 1",
+                [task_id],
+                activation_row_from_row,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
     pub fn latest_accepted_activation(&self, task_id: &str) -> Result<Option<ActivationRow>> {
         self.connection
             .query_row(

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const TOKEN: &str = "DELIVERY_AUTH_MARKER";
+const ORCHESTRATOR_TOKEN: &str = "ORCHESTRATOR_AUTH_MARKER";
 
 struct Fixture {
     _temporary: TempDir,
@@ -594,6 +595,7 @@ impl Service {
             .arg(&fixture.state)
             .args(["serve", "--listen", "127.0.0.1:0"])
             .env("PATH", format!("{}:{path}", fixture.bin.display()))
+            .env("USINE_ORCHESTRATOR_TOKEN", ORCHESTRATOR_TOKEN)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -626,21 +628,49 @@ impl Service {
     }
 
     fn decide(&self, task_id: &str, sha: &str, review: i64, decision: &str) -> Value {
-        let mut response = ureq::post(&format!("http://{}/tasks/{task_id}/decision", self.address))
-            .send_json(json!({
-                "sha": sha,
-                "reviewId": review,
-                "decision": decision,
-                "rationale": "The bounded evidence supports this decision.",
-            }))
-            .expect("service decision");
-        serde_json::from_str(
-            &response
-                .body_mut()
-                .read_to_string()
-                .expect("service response"),
+        self.decide_with(
+            task_id,
+            sha,
+            review,
+            decision,
+            Some(ORCHESTRATOR_TOKEN),
+            None,
         )
-        .expect("service JSON")
+        .expect("service decision")
+    }
+
+    fn decide_with(
+        &self,
+        task_id: &str,
+        sha: &str,
+        review: i64,
+        decision: &str,
+        token: Option<&str>,
+        origin: Option<&str>,
+    ) -> std::result::Result<Value, u16> {
+        let mut request = ureq::post(&format!("http://{}/tasks/{task_id}/decision", self.address));
+        if let Some(token) = token {
+            request = request.header("Authorization", &format!("Bearer {token}"));
+        }
+        if let Some(origin) = origin {
+            request = request.header("Origin", origin);
+        }
+        match request.send_json(json!({
+            "sha": sha,
+            "reviewId": review,
+            "decision": decision,
+            "rationale": "The bounded evidence supports this decision.",
+        })) {
+            Ok(mut response) => Ok(serde_json::from_str(
+                &response
+                    .body_mut()
+                    .read_to_string()
+                    .expect("service response"),
+            )
+            .expect("service JSON")),
+            Err(ureq::Error::StatusCode(status)) => Err(status),
+            Err(error) => panic!("service decision failed: {error}"),
+        }
     }
 }
 
@@ -724,6 +754,16 @@ fn merge_requests(fixture: &Fixture) -> Vec<Value> {
         .collect()
 }
 
+fn mark_pull_merged(fixture: &Fixture) {
+    fixture.update_scenario(|scenario| {
+        for pull in scenario["pulls"].as_array_mut().expect("pulls") {
+            pull["state"] = json!("closed");
+            pull["merged"] = json!(true);
+            pull["derive_head"] = json!(true);
+        }
+    });
+}
+
 fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while std::time::Instant::now() < deadline {
@@ -795,6 +835,216 @@ fn derives_safe_deterministic_branches_for_every_admitted_task_id() {
         assert_eq!(merges.len(), 1);
         assert_eq!(merges[0]["body"]["sha"].as_str(), Some(candidate.as_str()));
     }
+}
+
+#[test]
+fn validates_every_push_destination_including_pushurl() {
+    for bad in [
+        "https://github.com/acme/other-project",
+        "https://evil.example/acme/project",
+    ] {
+        let fixture = Fixture::new();
+        fixture.register();
+        fixture.configure_checks();
+        fixture.configure_delivery(&fixture.trusted_actor(), &["ci/test"], None);
+        fixture.submit("task-1", true);
+        let _ = success(fixture.activate("task-1"));
+        git(
+            &fixture.repository,
+            &["config", "--add", "remote.origin.pushurl", bad],
+        );
+
+        let error = failure(fixture.deliver("task-1"));
+        assert!(
+            error.contains("refusing to push delivery elsewhere"),
+            "{bad}: {error}"
+        );
+        assert_eq!(fixture.remote_head("usine/task-1"), None);
+        assert!(fixture.requests().is_empty(), "{bad}");
+        assert_eq!(
+            fixture.delivery("task-1")["state"].as_str(),
+            Some("blocked")
+        );
+    }
+}
+
+#[test]
+fn delivers_through_a_validated_pushurl() {
+    let fixture = Fixture::new();
+    let candidate = fixture.prepare("task-1", true);
+    git(
+        &fixture.repository,
+        &[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            "https://github.com/acme/project",
+        ],
+    );
+    fixture.seed_pull(7, "usine/task-1", false, &candidate, true);
+    fixture.reviews(
+        7,
+        vec![review("approved", &candidate, &fixture.trusted_actor())],
+    );
+    fixture.check_runs(
+        &candidate,
+        vec![check("ci/test", &candidate, "completed", Some("success"))],
+    );
+
+    let delivery = success(fixture.deliver("task-1"));
+    assert_eq!(delivery["state"].as_str(), Some("merged"), "{delivery}");
+    assert_eq!(
+        fixture.remote_head("usine/task-1").as_deref(),
+        Some(candidate.as_str())
+    );
+}
+
+#[test]
+fn refuses_to_publish_an_older_accepted_candidate_after_a_newer_attempt() {
+    let fixture = Fixture::new();
+    fixture.prepare("task-1", false);
+    fixture.codex("cd \"$cd_path\"\nexit 0\n");
+    let newer = success(fixture.activate("task-1"));
+    assert_eq!(newer["state"].as_str(), Some("failed"), "{newer}");
+
+    let error = failure(fixture.deliver("task-1"));
+    assert!(
+        error.contains("refusing to publish an older accepted candidate"),
+        "{error}"
+    );
+    assert_eq!(fixture.remote_head("usine/task-1"), None);
+    assert_eq!(
+        fixture.delivery("task-1")["state"].as_str(),
+        Some("blocked")
+    );
+    assert!(fixture.delivery("task-1")["candidateSha"].is_null());
+}
+
+#[test]
+fn serializes_publishing_with_activation() {
+    let fixture = Fixture::new();
+    let candidate = fixture.prepare("task-1", false);
+    fixture.seed_pull(7, "usine/task-1", false, &candidate, true);
+    fixture.reviews(
+        7,
+        vec![review("approved", &candidate, &fixture.trusted_actor())],
+    );
+
+    let guard =
+        usine::activation::lock_repository(&fixture.state, "repo-main").expect("repository lock");
+    let error = failure(fixture.deliver("task-1"));
+    assert!(error.contains("publishing or activating"), "{error}");
+    assert_eq!(fixture.remote_head("usine/task-1"), None);
+    assert!(fixture.requests().is_empty());
+    drop(guard);
+
+    let delivery = success(fixture.deliver("task-1"));
+    assert_eq!(
+        delivery["state"].as_str(),
+        Some("reviewed_pr"),
+        "{delivery}"
+    );
+}
+
+#[test]
+fn an_external_merge_requires_the_same_authorization_gates_before_recording_merged() {
+    let fixture = Fixture::new();
+    let candidate = fixture.prepare("task-1", true);
+    let first = success(fixture.deliver("task-1"));
+    assert_eq!(first["state"].as_str(), Some("awaiting_review"), "{first}");
+    mark_pull_merged(&fixture);
+
+    let delivery = success(fixture.deliver("task-1"));
+    assert_eq!(delivery["state"].as_str(), Some("blocked"), "{delivery}");
+    assert!(
+        delivery["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("without a trusted exact-head approval")),
+        "{delivery}"
+    );
+
+    fixture.reviews(
+        7,
+        vec![review("approved", &candidate, &fixture.trusted_actor())],
+    );
+    fixture.check_runs(
+        &candidate,
+        vec![check("ci/test", &candidate, "completed", Some("success"))],
+    );
+    let delivery = success(fixture.deliver("task-1"));
+    assert_eq!(delivery["state"].as_str(), Some("merged"), "{delivery}");
+    assert!(
+        delivery["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("with verified review")),
+        "{delivery}"
+    );
+    assert!(merge_requests(&fixture).is_empty());
+}
+
+#[test]
+fn an_external_merge_without_task_authority_is_not_recorded_merged() {
+    let fixture = Fixture::new();
+    let candidate = fixture.prepare("task-1", false);
+    let first = success(fixture.deliver("task-1"));
+    assert_eq!(first["state"].as_str(), Some("awaiting_review"), "{first}");
+    mark_pull_merged(&fixture);
+    fixture.reviews(
+        7,
+        vec![review("approved", &candidate, &fixture.trusted_actor())],
+    );
+    fixture.check_runs(
+        &candidate,
+        vec![check("ci/test", &candidate, "completed", Some("success"))],
+    );
+
+    let delivery = success(fixture.deliver("task-1"));
+    assert_eq!(delivery["state"].as_str(), Some("blocked"), "{delivery}");
+    assert!(
+        delivery["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("without Task merge authority")),
+        "{delivery}"
+    );
+    assert!(merge_requests(&fixture).is_empty());
+}
+
+#[test]
+fn a_later_commented_review_does_not_cancel_changes_requested() {
+    let fixture = Fixture::new();
+    let candidate = fixture.prepare("task-1", false);
+    fixture.seed_pull(7, "usine/task-1", false, &candidate, true);
+    fixture.review_comments(&candidate);
+    fixture.reviews(
+        7,
+        vec![
+            review("changes_requested", &candidate, &fixture.trusted_actor()),
+            review("commented", &candidate, &fixture.trusted_actor()),
+        ],
+    );
+
+    let delivery = success(fixture.deliver("task-1"));
+    assert_eq!(
+        delivery["state"].as_str(),
+        Some("awaiting_review"),
+        "{delivery}"
+    );
+    let repaired = fixture.remote_head("usine/task-1").expect("repaired head");
+    assert_ne!(repaired, candidate);
+    assert!(
+        !fixture.path("hc-send.jsonl").exists(),
+        "a later COMMENTED must not replace the blocking review"
+    );
+    let brief =
+        fs::read_to_string(fixture.briefs().last().expect("repair brief")).expect("repair brief");
+    assert!(
+        brief.contains("The retry path drops the last error"),
+        "{brief}"
+    );
+    assert!(
+        !brief.contains("The retry path looks consistent"),
+        "{brief}"
+    );
 }
 
 #[test]
@@ -1199,10 +1449,7 @@ fn refuses_to_push_a_remote_that_does_not_name_the_registered_repository() {
     );
 
     let error = failure(fixture.deliver("task-1"));
-    assert!(
-        error.contains("does not identify the registered repository"),
-        "{error}"
-    );
+    assert!(error.contains("not the registered repository"), "{error}");
     assert_eq!(fixture.remote_head("usine/task-1"), None);
     assert!(fixture.requests().is_empty());
     assert_eq!(
@@ -1484,7 +1731,42 @@ fn loopback_service_accepts_a_repair_decision_and_preserves_the_commented_fact()
     assert_eq!(observed["state"], "awaiting_decision");
     let pending = service.get("/tasks/task-1/decision");
     assert_eq!(pending["reviewId"].as_i64(), Some(503));
-    let decision = service.decide("task-1", &candidate, 503, "repair");
+    assert_eq!(
+        service.decide_with("task-1", &candidate, 503, "repair", None, None),
+        Err(401)
+    );
+    assert_eq!(
+        service.decide_with(
+            "task-1",
+            &candidate,
+            503,
+            "repair",
+            Some("wrong-token"),
+            None
+        ),
+        Err(401)
+    );
+    assert_eq!(
+        service.decide_with(
+            "task-1",
+            &candidate,
+            503,
+            "repair",
+            Some(ORCHESTRATOR_TOKEN),
+            Some("https://evil.example")
+        ),
+        Err(403)
+    );
+    let decision = service
+        .decide_with(
+            "task-1",
+            &candidate,
+            503,
+            "repair",
+            Some(ORCHESTRATOR_TOKEN),
+            Some("http://127.0.0.1:7777"),
+        )
+        .expect("authorized decision");
     assert_eq!(decision["decision"], "repair");
     drop(service);
 

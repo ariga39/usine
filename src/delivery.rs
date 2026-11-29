@@ -128,7 +128,25 @@ pub fn deliver(
     }
 
     for _ in 0..MAX_DELIVERY_ROUNDS {
-        let activation = checked_activation(store, task_id)?;
+        let repository_lock = activation::lock_repository(state_directory, &repository.id)?;
+        let activation = match checked_activation(store, task_id) {
+            Ok(activation) => activation,
+            Err(error) => {
+                let candidate = store
+                    .latest_activation(task_id)?
+                    .and_then(|activation| activation.candidate_sha);
+                save_blocked(
+                    store,
+                    &task,
+                    &branch,
+                    last_pr,
+                    candidate.as_deref(),
+                    None,
+                    error.to_string(),
+                )?;
+                return Err(error);
+            }
+        };
         let candidate = activation.candidate_sha.clone().ok_or_else(|| {
             Error::Validation(format!(
                 "accepted activation {} for task '{}' has no candidate",
@@ -234,18 +252,30 @@ pub fn deliver(
             )?;
             return record(store, task_id);
         }
+        let head = pull.head.sha.clone();
+        store.save_delivery(
+            &task.id,
+            &repository.id,
+            &branch,
+            Some(pull.number),
+            Some(&candidate),
+            Some(&head),
+            delivery_state::PUSHED,
+            None,
+        )?;
+
         if pull.merged {
-            store.save_delivery(
-                &task.id,
-                &repository.id,
+            return finish_external_merge(
+                store,
+                &task,
+                &repository,
+                &forge,
+                &delivery,
                 &branch,
-                Some(pull.number),
-                Some(&candidate),
-                Some(&pull.head.sha),
-                delivery_state::MERGED,
-                Some("pull request was already merged at this exact head"),
-            )?;
-            return record(store, task_id);
+                &pull,
+                &head,
+                &candidate,
+            );
         }
         if pull.state != "open" {
             let detail = format!("pull request #{} is {}", pull.number, pull.state);
@@ -260,18 +290,6 @@ pub fn deliver(
             )?;
             return record(store, task_id);
         }
-
-        let head = pull.head.sha.clone();
-        store.save_delivery(
-            &task.id,
-            &repository.id,
-            &branch,
-            Some(pull.number),
-            Some(&candidate),
-            Some(&head),
-            delivery_state::PUSHED,
-            None,
-        )?;
 
         match observe(store, &task, &forge, &delivery, &pull, &head)? {
             Observation::AwaitingReview { detail } => {
@@ -301,6 +319,7 @@ pub fn deliver(
                 );
             }
             Observation::ChangesRequested(feedback) => {
+                drop(repository_lock);
                 match continue_repair(
                     store,
                     state_directory,
@@ -337,6 +356,7 @@ pub fn deliver(
                     }
                     Some(recorded) if recorded.decision == decision::REPAIR => {
                         let feedback = feedback_for(&forge, &pull, &head, &review)?;
+                        drop(repository_lock);
                         match continue_repair(
                             store,
                             state_directory,
@@ -390,14 +410,15 @@ pub fn deliver(
 }
 
 fn checked_activation(store: &Store, task_id: &str) -> Result<ActivationRow> {
-    let activation = store.latest_accepted_activation(task_id)?.ok_or_else(|| {
+    let activation = store.latest_activation_row(task_id)?.ok_or_else(|| {
         Error::Validation(format!(
             "task '{task_id}' has no accepted candidate with passing host checks"
         ))
     })?;
     if activation.state != activation_state::ACCEPTED {
         return Err(Error::Validation(format!(
-            "task '{task_id}' latest candidate has not passed host checks"
+            "task '{task_id}' latest activation {} is '{}'; refusing to publish an older accepted candidate",
+            activation.id, activation.state
         )));
     }
     if activation.candidate_sha.is_none() {
@@ -462,7 +483,7 @@ fn observe(
     head: &str,
 ) -> Result<Observation> {
     let reviews = forge.reviews(pull.number)?;
-    let mut latest = BTreeMap::<u64, NativeReview>::new();
+    let mut observed = Vec::new();
     let mut pending = false;
     for review in reviews {
         let trusted = trusted(&delivery.trusted_reviewers, &review);
@@ -494,35 +515,51 @@ fn observe(
             pending = true;
             continue;
         }
-        if review.state == "DISMISSED" {
-            continue;
-        }
         if !matches!(
             review.state.as_str(),
-            "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"
+            "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED"
         ) {
             continue;
         }
-        let replace = latest.get(&review.user.id).is_none_or(|existing| {
-            (
-                review.submitted_at.as_deref().unwrap_or_default(),
-                review.id,
-            ) > (
-                existing.submitted_at.as_deref().unwrap_or_default(),
-                existing.id,
-            )
-        });
-        if replace {
-            latest.insert(review.user.id, review);
-        }
+        observed.push(review);
     }
     if pending {
         return Ok(Observation::AwaitingReview {
             detail: Some("a trusted reviewer is still preparing a native review".to_owned()),
         });
     }
-    let mut changes = latest
+
+    observed.sort_by(|left, right| {
+        (left.submitted_at.as_deref().unwrap_or_default(), left.id)
+            .cmp(&(right.submitted_at.as_deref().unwrap_or_default(), right.id))
+    });
+    #[derive(Default)]
+    struct Reviewer {
+        decision: Option<NativeReview>,
+        commented: Option<NativeReview>,
+    }
+    let mut reviewers = BTreeMap::<u64, Reviewer>::new();
+    for review in observed {
+        let reviewer = reviewers.entry(review.user.id).or_default();
+        match review.state.as_str() {
+            "APPROVED" | "CHANGES_REQUESTED" => {
+                reviewer.decision = Some(review);
+                reviewer.commented = None;
+            }
+            "COMMENTED" => {
+                reviewer.commented = Some(review);
+            }
+            "DISMISSED" => {
+                reviewer.decision = None;
+                reviewer.commented = None;
+            }
+            _ => {}
+        }
+    }
+
+    let mut changes = reviewers
         .values()
+        .filter_map(|reviewer| reviewer.decision.as_ref())
         .filter(|review| review.state == "CHANGES_REQUESTED")
         .cloned()
         .collect::<Vec<_>>();
@@ -532,19 +569,24 @@ fn observe(
             forge, pull, head, &review,
         )?));
     }
-    if latest.values().any(|review| review.state == "APPROVED") {
+    if reviewers
+        .values()
+        .filter_map(|reviewer| reviewer.decision.as_ref())
+        .any(|review| review.state == "APPROVED")
+    {
         return Ok(Observation::Approved);
     }
-    let mut commented = latest
+    let mut commented = reviewers
         .values()
-        .filter(|review| review.state == "COMMENTED")
+        .filter(|reviewer| reviewer.decision.is_none())
+        .filter_map(|reviewer| reviewer.commented.as_ref())
         .cloned()
         .collect::<Vec<_>>();
     commented.sort_by_key(|review| review.id);
     if let Some(review) = commented.pop() {
         return Ok(Observation::Commented(review));
     }
-    if latest.is_empty() {
+    if reviewers.is_empty() {
         return Ok(Observation::AwaitingReview {
             detail: Some(format!(
                 "no trusted native review exists for exact head {head}"
@@ -682,6 +724,121 @@ fn continue_repair(
             Ok(RepairProgress::Settled)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_external_merge(
+    store: &mut Store,
+    task: &TaskRecord,
+    repository: &RepositoryRecord,
+    forge: &ForgeClient,
+    delivery: &RepositoryDeliveryRecord,
+    branch: &str,
+    pull: &PullRequest,
+    head: &str,
+    candidate: &str,
+) -> Result<DeliveryRecord> {
+    if !task.authorization.merge {
+        let detail = format!(
+            "pull request #{} was merged externally without Task merge authority",
+            pull.number
+        );
+        save_blocked(
+            store,
+            task,
+            branch,
+            Some(pull.number),
+            Some(candidate),
+            Some(head),
+            detail,
+        )?;
+        return record(store, &task.id);
+    }
+    let observation = observe(store, task, forge, delivery, pull, head)?;
+    let authorized = match observation {
+        Observation::Approved => true,
+        Observation::Commented(review) => store
+            .delivery_decision(&task.id, head, review.id)?
+            .is_some_and(|decision| decision.decision == decision::MERGE),
+        _ => false,
+    };
+    if !authorized {
+        let detail = format!(
+            "pull request #{} was merged externally without a trusted exact-head approval or orchestrator merge decision",
+            pull.number
+        );
+        save_blocked(
+            store,
+            task,
+            branch,
+            Some(pull.number),
+            Some(candidate),
+            Some(head),
+            detail,
+        )?;
+        return record(store, &task.id);
+    }
+    if delivery.required_checks.is_empty() {
+        let detail = format!(
+            "pull request #{} was merged externally without selected CI checks",
+            pull.number
+        );
+        save_blocked(
+            store,
+            task,
+            branch,
+            Some(pull.number),
+            Some(candidate),
+            Some(head),
+            detail,
+        )?;
+        return record(store, &task.id);
+    }
+    match check_assessment(forge, head, &delivery.required_checks)? {
+        Checks::Green => {}
+        Checks::Pending(detail) => {
+            store.save_delivery(
+                &task.id,
+                &repository.id,
+                branch,
+                Some(pull.number),
+                Some(candidate),
+                Some(head),
+                delivery_state::AWAITING_CHECKS,
+                Some(&format!(
+                    "pull request #{} was merged externally; {detail}",
+                    pull.number
+                )),
+            )?;
+            return record(store, &task.id);
+        }
+        Checks::Failed(detail) => {
+            save_blocked(
+                store,
+                task,
+                branch,
+                Some(pull.number),
+                Some(candidate),
+                Some(head),
+                format!(
+                    "pull request #{} was merged externally but {detail}",
+                    pull.number
+                ),
+            )?;
+            return record(store, &task.id);
+        }
+    }
+    store.save_delivery(
+        &task.id,
+        &repository.id,
+        branch,
+        Some(pull.number),
+        Some(candidate),
+        Some(head),
+        delivery_state::MERGED,
+        Some("already merged at this exact head with verified review, selected CI and Task merge authority"),
+    )?;
+    record(store, &task.id)
 }
 
 #[allow(clippy::too_many_arguments)]

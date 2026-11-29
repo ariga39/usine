@@ -20,6 +20,33 @@ use crate::model::{
 use crate::store::{ActivationRow, Store};
 use crate::terminal::{Terminal, TerminalIdentity, TerminalOutcome};
 
+pub struct RepositoryLock {
+    _file: File,
+}
+
+/// Serialize publishing and activation for one repository. A concurrent
+/// operation fails closed instead of observing or replacing a candidate
+/// mid-publication.
+pub fn lock_repository(state_directory: &Path, repository_id: &str) -> Result<RepositoryLock> {
+    let directory = state_directory.join("locks");
+    fs::create_dir_all(&directory)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(format!("repository-{repository_id}.lock")))?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(RepositoryLock { _file: file }),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(Error::Conflict(format!(
+                "repository '{repository_id}' is publishing or activating; retry after the current operation finishes"
+            )))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn activate(
     store: &mut Store,
     state_directory: &Path,
@@ -70,6 +97,7 @@ fn activate_round(
     let task = store.task(task_id)?;
     let repository = store.repository(&task.repository_id)?;
     let repository_path = PathBuf::from(&repository.path);
+    let _repository_lock = lock_repository(state_directory, &repository.id)?;
     launcher.validate()?;
     validate_native_cli(&launcher.kind)?;
     git::ensure_no_forge_credentials(&repository_path)?;
