@@ -5,13 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use http_body_util::{BodyExt, Full};
-use hyper::Method;
-use hyper::Request;
-use hyper::body::Bytes;
-use hyper::header::CONTENT_TYPE;
-use hyper_util::client::legacy::Client;
-use hyperlocal::{UnixClientExt, UnixConnector, Uri as UnixUri};
+use reqwest::{Client, Method};
 use serde_json::{Value, json};
 
 use crate::daemon::{self, SOCKET_FILE};
@@ -164,39 +158,27 @@ async fn request(
     path: &str,
     body: Option<Value>,
 ) -> Result<Value> {
-    let client: Client<UnixConnector, Full<Bytes>> = Client::unix();
-    let bytes = body
-        .map(|value| serde_json::to_vec(&value))
-        .transpose()?
-        .map(Bytes::from)
-        .unwrap_or_default();
-    let request = Request::builder()
-        .method(method)
-        .uri(UnixUri::new(state_dir.join(SOCKET_FILE), path))
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(bytes))
-        .map_err(|error| Error::internal(format!("cannot build HTTP request: {error}")))?;
-
-    let response = client.request(request).await.map_err(|error| {
+    let client = Client::builder()
+        .unix_socket(state_dir.join(SOCKET_FILE))
+        .build()
+        .map_err(|error| Error::internal(format!("cannot start HTTP client: {error}")))?;
+    let mut request = client.request(method, format!("http://usine{path}"));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.map_err(|error| {
         if error.is_connect() {
             Error::unavailable(format!(
                 "usine daemon is not running for {}",
                 state_dir.display()
             ))
         } else {
-            Error::internal(format!("HTTP request failed: {error}"))
+            Error::Http(error)
         }
     })?;
-    let status = response.status();
-    let bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|error| Error::internal(format!("cannot read HTTP response: {error}")))?
-        .to_bytes();
 
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|error| Error::internal(format!("daemon returned invalid JSON: {error}")))?;
+    let status = response.status();
+    let value: Value = response.json().await?;
     if !status.is_success() {
         let message = value
             .pointer("/error/message")

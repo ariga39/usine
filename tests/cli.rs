@@ -2,10 +2,14 @@ use std::fs::{self, File};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use assert_cmd::Command as CargoCommand;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use predicates::prelude::*;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -45,7 +49,9 @@ impl Daemon {
             if let Some(status) = self.child.try_wait().expect("inspect daemon") {
                 panic!("daemon exited with {status}:\n{}", self.log_text());
             }
-            let output = cli(&self.state, &["repository", "get", "1"]);
+            let output = cli(&self.state, &["repository", "get", "1"])
+                .output()
+                .expect("probe daemon");
             if output.status.success()
                 || String::from_utf8_lossy(&output.stderr).contains("does not exist")
             {
@@ -68,7 +74,7 @@ impl Daemon {
     }
 
     fn shutdown(mut self) -> ExitStatus {
-        self.signal("TERM");
+        self.signal(Signal::SIGTERM);
         self.child.wait().expect("wait for daemon shutdown")
     }
 
@@ -77,13 +83,9 @@ impl Daemon {
         self.child.wait().expect("wait for killed daemon")
     }
 
-    fn signal(&self, signal: &str) {
-        let status = Command::new("kill")
-            .arg(format!("-{signal}"))
-            .arg(self.child.id().to_string())
-            .status()
-            .expect("send signal to daemon");
-        assert!(status.success(), "cannot send {signal} to daemon");
+    fn signal(&self, signal: Signal) {
+        let pid = Pid::from_raw(i32::try_from(self.child.id()).expect("daemon pid"));
+        kill(pid, signal).expect("signal daemon");
     }
 }
 
@@ -94,17 +96,17 @@ impl Drop for Daemon {
     }
 }
 
-fn cli(state: &Path, arguments: &[&str]) -> Output {
+fn cli(state: &Path, arguments: &[&str]) -> CargoCommand {
     cli_in(state, None, arguments)
 }
 
-fn cli_in(state: &Path, cwd: Option<&Path>, arguments: &[&str]) -> Output {
-    let mut command = Command::new(USINE);
+fn cli_in(state: &Path, cwd: Option<&Path>, arguments: &[&str]) -> CargoCommand {
+    let mut command = CargoCommand::cargo_bin("usine").expect("usine binary");
     command.arg("--state-dir").arg(state).args(arguments);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    command.output().expect("run usine CLI")
+    command
 }
 
 fn run_json(state: &Path, arguments: &[&str]) -> Value {
@@ -112,8 +114,15 @@ fn run_json(state: &Path, arguments: &[&str]) -> Value {
 }
 
 fn run_json_in(state: &Path, cwd: Option<&Path>, arguments: &[&str]) -> Value {
-    let output = cli_in(state, cwd, arguments);
-    assert_success(&output);
+    let output = cli_in(state, cwd, arguments)
+        .output()
+        .expect("run usine CLI");
+    assert!(
+        output.status.success(),
+        "CLI failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(
             "CLI did not return JSON: {error}\nstdout: {}\nstderr: {}",
@@ -121,15 +130,6 @@ fn run_json_in(state: &Path, cwd: Option<&Path>, arguments: &[&str]) -> Value {
             String::from_utf8_lossy(&output.stderr)
         )
     })
-}
-
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "CLI failed\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn state_directory(temporary: &TempDir) -> PathBuf {
@@ -186,23 +186,14 @@ fn daemon_owns_the_state_directory_and_recovers_stale_sockets() {
     assert!(metadata.file_type().is_socket());
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
 
-    let second = Command::new(USINE)
+    CargoCommand::cargo_bin("usine")
+        .expect("usine binary")
         .arg("--state-dir")
         .arg(&state)
         .arg("daemon")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run a second daemon");
-    assert!(
-        !second.status.success(),
-        "a second daemon must not start for the same state directory"
-    );
-    assert!(
-        String::from_utf8_lossy(&second.stderr).contains("already running"),
-        "second daemon must report the ownership conflict: {}",
-        String::from_utf8_lossy(&second.stderr)
-    );
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already running"));
 
     let status = daemon.shutdown();
     assert!(
@@ -322,7 +313,7 @@ fn tasks_admit_cancel_and_survive_daemon_restart() {
         String::new(),
     ];
     for invalid in invalid_shas {
-        let output = cli(
+        cli(
             &state,
             &[
                 "task",
@@ -332,19 +323,13 @@ fn tasks_admit_cancel_and_survive_daemon_restart() {
                 "--base-sha",
                 &invalid,
             ],
-        );
-        assert!(
-            !output.status.success(),
-            "invalid SHA must be rejected: {invalid:?}"
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("lowercase hexadecimal"),
-            "invalid SHA error must name the contract: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        )
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("lowercase hexadecimal"));
     }
 
-    let output = cli(
+    cli(
         &state,
         &[
             "task",
@@ -356,16 +341,12 @@ fn tasks_admit_cancel_and_survive_daemon_restart() {
             "--acceptance",
             "   ",
         ],
-    );
-    assert!(
-        !output.status.success(),
-        "empty acceptance must be rejected"
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("acceptance items must not be empty"),
-        "empty acceptance error: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    )
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains(
+        "acceptance items must not be empty",
+    ));
 
     let cancelled = run_json(&state, &["task", "cancel", &task_id]);
     assert_eq!(cancelled["status"], "cancelled");
@@ -375,11 +356,10 @@ fn tasks_admit_cancel_and_survive_daemon_restart() {
     );
     assert_eq!(run_json(&state, &["task", "get", &task_id]), cancelled);
 
-    let output = cli(&state, &["task", "cancel", &task_id]);
-    assert!(
-        !output.status.success(),
-        "cancelling a cancelled task must be refused"
-    );
+    cli(&state, &["task", "cancel", &task_id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already cancelled"));
 
     assert!(daemon.shutdown().success());
     let daemon = Daemon::start(&state);
@@ -406,11 +386,8 @@ fn cli_fails_fast_without_a_running_daemon() {
     let temporary = TempDir::new().expect("temp directory");
     let state = temporary.path().join("state");
 
-    let output = cli(&state, &["repository", "get", "1"]);
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("usine daemon is not running"),
-        "missing-daemon error: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    cli(&state, &["repository", "get", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("usine daemon is not running"));
 }
