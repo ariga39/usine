@@ -2,7 +2,8 @@
 
 ## Project
 
-GitHub Issues define the Rust design and authorize individual outcomes.
+The [Rust design](docs/rust-v3-design.md) defines shared system behavior.
+GitHub Issues authorize individual outcomes from the [development plan](docs/rust-v3-plan.md).
 Repo skills under `.agents/skills/` provide working methods.
 
 ## Start work
