@@ -163,6 +163,40 @@ case "${1:-}" in
     if [ -f "$dir/scenario" ]; then
       scenario="$(cat "$dir/scenario")"
     fi
+    case "$scenario" in
+      verbose_msb_pass)
+        i=0
+        while [ "$i" -lt 4096 ]; do
+          printf 'msb stdout %s\n' "$i"
+          printf 'msb stderr %s\n' "$i" >&2
+          i=$((i + 1))
+        done
+        ;;
+      verbose_msb_fail_stdout)
+        case "$name" in
+          *-verifier)
+            i=0
+            while [ "$i" -lt 4096 ]; do
+              printf 'msb stdout %s\n' "$i"
+              i=$((i + 1))
+            done
+            status=7
+            ;;
+        esac
+        ;;
+      verbose_msb_fail_stderr)
+        case "$name" in
+          *-verifier)
+            i=0
+            while [ "$i" -lt 4096 ]; do
+              printf 'msb stderr %s\n' "$i" >&2
+              i=$((i + 1))
+            done
+            status=7
+            ;;
+        esac
+        ;;
+    esac
     if [ "$status" -eq 0 ]; then
       case "$scenario" in
         candidate_symlink)
@@ -1029,6 +1063,118 @@ fn bounds_large_evidence_reads() {
         output.len()
     );
     assert!(output.ends_with('…'), "truncation marker is missing");
+    daemon.stop();
+}
+
+fn verbose_check(exit_code: i32) -> String {
+    format!(
+        "i=0\nwhile [ \"$i\" -lt 4096 ]; do\n  printf 'check stdout %s\\n' \"$i\"\n  printf 'check stderr %s\\n' \"$i\" >&2\n  i=$((i + 1))\ndone\nexit {exit_code}\n"
+    )
+}
+
+#[test]
+fn bounds_verbose_check_output_and_preserves_exit_status() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("commit");
+    let state = state_path(&temporary, "state");
+    let daemon = Daemon::start(&state, &fake);
+
+    for (name, exit_code, task_status, job_status, check_status) in [
+        ("passing", 0, "checked", "succeeded", "passed"),
+        ("failing", 7, "failed", "failed", "failed"),
+    ] {
+        let repository_path = temporary.path().join(name);
+        init_repository(&repository_path);
+        let repository = register(&state, &repository_path);
+        let repository_id = repository["id"].as_i64().expect("repository id");
+        configure(&state, repository_id, &verbose_check(exit_code), &[], 60);
+        let task = admit(
+            &state,
+            repository_id,
+            &head_sha(&repository_path),
+            &["implement"],
+        );
+        let result = run_task(&state, &task);
+        let job = &result["job"];
+        assert_eq!(result["task"]["status"], task_status, "{job}");
+        assert_eq!(job["status"], job_status, "{job}");
+        let checks = job["checks"].as_array().expect("checks");
+        assert_eq!(checks.len(), 1, "{job}");
+        assert_eq!(checks[0]["exit_code"], exit_code, "{job}");
+        assert_eq!(checks[0]["status"], check_status, "{job}");
+        let output = checks[0]["output"].as_str().expect("output");
+        assert!(
+            output.len() <= 64 * 1024,
+            "verbose check output was not bounded: {} bytes",
+            output.len()
+        );
+        assert!(!output.is_empty());
+    }
+
+    daemon.stop();
+}
+
+#[test]
+fn bounds_verbose_vm_capture_and_preserves_exit_status() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+
+    let run_scenario = |scenario: &str| {
+        fake.scenario(scenario);
+        let task = admit(
+            &state,
+            repository_id,
+            &head_sha(&repository_path),
+            &["implement"],
+        );
+        run_task(&state, &task)
+    };
+
+    let passing = run_scenario("verbose_msb_pass");
+    assert_eq!(passing["task"]["status"], "checked", "{passing}");
+    assert_eq!(passing["job"]["status"], "succeeded", "{passing}");
+
+    let failing_stdout = run_scenario("verbose_msb_fail_stdout");
+    assert_eq!(
+        failing_stdout["task"]["status"], "failed",
+        "{failing_stdout}"
+    );
+    assert_eq!(
+        failing_stdout["job"]["status"], "failed",
+        "{failing_stdout}"
+    );
+    assert!(
+        failing_stdout["job"]["failure"]
+            .as_str()
+            .expect("failure")
+            .contains("exit code 7"),
+        "{failing_stdout}"
+    );
+
+    let failing_stderr = run_scenario("verbose_msb_fail_stderr");
+    assert_eq!(
+        failing_stderr["task"]["status"], "failed",
+        "{failing_stderr}"
+    );
+    assert_eq!(
+        failing_stderr["job"]["status"], "failed",
+        "{failing_stderr}"
+    );
+    let failure = failing_stderr["job"]["failure"].as_str().expect("failure");
+    assert!(
+        failure.len() <= 8192 + 64,
+        "diagnostic capture was not bounded: {} bytes",
+        failure.len()
+    );
+
     daemon.stop();
 }
 
