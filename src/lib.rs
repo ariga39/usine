@@ -1,2 +1,44 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+pub mod error;
+pub mod git;
+pub mod model;
+pub mod store;
+
+use std::env;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+pub use error::{Error, Result};
+pub use model::{RepositoryRecord, RepositoryRegistration, TaskContract, TaskRecord};
+pub use store::Store;
+
+/// The Rust state database. The retired TypeScript runtime uses `usine.sqlite`.
+pub const DATABASE_FILE_NAME: &str = "usine-rust.sqlite";
+
+/// Resolve the state directory from the CLI flag, environment, or user defaults.
+pub fn state_directory(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    if let Some(path) = non_empty_env("USINE_STATE_DIR") {
+        return Ok(PathBuf::from(path));
+    }
+    let base = non_empty_env("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            non_empty_env("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
+        })
+        .ok_or_else(|| {
+            Error::Validation(
+                "could not determine a state directory; set USINE_STATE_DIR or pass --state-dir"
+                    .to_owned(),
+            )
+        })?;
+    Ok(base.join("usine"))
+}
+
+fn non_empty_env(key: &str) -> Option<OsString> {
+    env::var_os(key).filter(|value| !value.is_empty())
+}
