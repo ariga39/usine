@@ -7,11 +7,6 @@ through isolated implementation, project checks, independent exact-SHA review,
 and credential-scoped GitHub delivery. Durable facts—not agent prose, hooks, or
 process state—decide lifecycle and completion.
 
-The Rust implementation of R1-1 and R1-2 has been removed; [`src/`](src/) is a
-minimal library crate pending a rewrite from the Issues. The TypeScript tree
-under `apps/` and `packages/` is reference for later slices; the Rust crate
-never opens its `usine.sqlite` database.
-
 GitHub Issues define the Rust design and authorize individual outcomes.
 Repo skills under `.agents/skills/` provide working methods.
 
@@ -110,12 +105,6 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release
 ```
-
-`.github/workflows/verify.yml` keeps the existing `Verify` check name and runs
-`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and
-`cargo test --locked` on every pull request. `cargo build --release` is the local
-release build. The TypeScript tree is reference only; its pnpm/Vite+ checks are
-not part of the default CI path.
 
 Use [codebase-design](.agents/skills/codebase-design/SKILL.md) for boundaries and
 ownership, [find-simplifications](.agents/skills/find-simplifications/SKILL.md)
