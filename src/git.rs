@@ -104,7 +104,6 @@ pub fn is_ancestor(repository: &Path, ancestor: &str, descendant: &str) -> Resul
 /// Reject repository-level Git configuration that could expose Forge credentials
 /// to a linked worktree. Such worktrees share this configuration.
 pub fn ensure_no_forge_credentials(directory: &Path) -> Result<()> {
-    let mut findings = Vec::new();
     for scope in ["--local", "--worktree"] {
         let output = git_output(directory, &["config", scope, "--null", "--list"])?;
         if !output.status.success() {
@@ -118,21 +117,14 @@ pub fn ensure_no_forge_credentials(directory: &Path) -> Result<()> {
                 .map_err(|_| Error::Git("Git configuration is not valid UTF-8".to_owned()))?;
             let (key, value) = text.split_once('\n').unwrap_or((text, ""));
             if forge_config_entry(key, value) {
-                findings.push(key.to_owned());
+                return Err(Error::Validation(format!(
+                    "repository '{}' carries repository-level Forge authentication configuration; refusing to expose it to an isolated activation",
+                    directory.display()
+                )));
             }
         }
     }
-    if findings.is_empty() {
-        Ok(())
-    } else {
-        findings.sort();
-        findings.dedup();
-        Err(Error::Validation(format!(
-            "repository '{}' carries repository-level Forge authentication configuration ({}); refusing to expose it to an isolated activation",
-            directory.display(),
-            findings.join(", ")
-        )))
-    }
+    Ok(())
 }
 
 fn forge_config_entry(key: &str, value: &str) -> bool {
@@ -147,14 +139,18 @@ fn forge_config_entry(key: &str, value: &str) -> bool {
 }
 
 fn url_has_credentials(value: &str) -> bool {
-    let Some((_, rest)) = value.split_once("://") else {
+    let Some((scheme, rest)) = value.split_once("://") else {
         return false;
     };
+    let scheme = scheme.rsplit('.').next().unwrap_or(scheme);
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
     let authority = rest.split('/').next().unwrap_or(rest);
     let Some((userinfo, _)) = authority.rsplit_once('@') else {
         return false;
     };
-    userinfo.contains(':')
+    !userinfo.is_empty()
 }
 
 fn git_text(directory: &Path, arguments: &[&str]) -> Result<String> {

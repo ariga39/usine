@@ -615,6 +615,40 @@ git commit -q -m 'worker commit'
 }
 
 #[test]
+fn rejects_authenticated_url_configuration_without_echoing_the_secret() {
+    let fixture = Fixture::new();
+    fixture.codex(
+        "cd \"$cd_path\"\nprintf ok > worker.txt\ngit add worker.txt\ngit commit -q -m worker\n",
+    );
+    let (repository, base) = fixture.repository();
+    git(
+        &repository,
+        &[
+            "config",
+            "url.https://AUTH_MARKER@example.invalid/.insteadOf",
+            "https://example.invalid/",
+        ],
+    );
+    fixture.register(&repository);
+    fixture.configure("printf project", &[]);
+    fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-url-credentials", &base, json!([])),
+    ]);
+
+    let error = failure(fixture.activate("task-url-credentials", None));
+    assert!(
+        error.contains("Forge authentication configuration"),
+        "{error}"
+    );
+    assert!(!error.contains("AUTH_MARKER"), "{error}");
+    assert!(!error.contains("example.invalid"), "{error}");
+    assert_eq!(fixture.hc_records(), Vec::<PathBuf>::new());
+    assert!(!fixture.state.join("activations").exists());
+}
+
+#[test]
 fn updated_repository_checks_apply_to_future_tasks_without_rewriting_results() {
     let fixture = Fixture::new();
     fixture.codex(
