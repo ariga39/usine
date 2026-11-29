@@ -13,9 +13,14 @@ use crate::model::{ActivationStatus, CheckStatus, RepositoryView, TaskStatus, Ta
 use crate::store;
 use crate::workspace;
 
-const IMPLEMENTER_PROMPT: &str = "Read brief.md in the current working directory and implement the Task it describes. \
-     Commit the completed change to HEAD, leaving the worktree clean. \
-     Do not push or open a pull request.";
+fn implementer_prompt(brief: &Path) -> String {
+    format!(
+        "Brief: {}\nRead the read-only Task brief and implement it. \
+         Commit the completed change to HEAD, leaving the worktree clean. \
+         Do not push or open a pull request.",
+        brief.display()
+    )
+}
 
 pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) -> Result<TaskView> {
     let Some(view) = store::get_task(connection, task_id)? else {
@@ -53,26 +58,18 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
         )
     })?;
     let worktree = PathBuf::from(&activation.worktree);
-    let implementer = match implementer_command(&worktree, IMPLEMENTER_PROMPT) {
-        Ok(implementer) => implementer,
-        Err(error) => {
-            let _ = store::finish_activation(
-                connection,
-                task_id,
-                activation.number,
-                ActivationStatus::Failed,
-                Some(error.code()),
-                None,
-            );
-            return Err(error);
-        }
-    };
+    let brief = state_dir
+        .join("briefs")
+        .join(task_id)
+        .join(activation.number.to_string())
+        .join("brief.md");
 
     if let Err(error) = workspace::prepare_writer(
         &repository_view.repository,
         &view.task,
         activation.number,
         &worktree,
+        &brief,
     ) {
         let _ = store::finish_activation(
             connection,
@@ -84,6 +81,22 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
         );
         return Err(error);
     }
+    let implementer = match implementer_command(&worktree, &implementer_prompt(&brief)) {
+        Ok(implementer) => implementer,
+        Err(error) => {
+            let _ =
+                workspace::cleanup_worktree(Path::new(&repository_view.repository.path), &worktree);
+            let _ = store::finish_activation(
+                connection,
+                task_id,
+                activation.number,
+                ActivationStatus::Failed,
+                Some(error.code()),
+                None,
+            );
+            return Err(error);
+        }
+    };
     if let Err(error) = herdr::run_implementer(
         &activation.terminal,
         &worktree,
@@ -220,7 +233,7 @@ pub fn settle(
             None,
             Some(TaskStatus::Checked),
         )?;
-        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree);
+        workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree)?;
         store::get_task(connection, task_id)?.ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))
     } else {
         store::finish_activation(
@@ -243,10 +256,10 @@ pub fn cancel(connection: &mut Connection, _state_dir: &Path, task_id: &str) -> 
         return Err(Error::TaskNotFound(task_id.to_owned()));
     };
     herdr::cleanup(&activation.terminal, task_id, activation.number)?;
-    let _ = workspace::cleanup_worktree(
+    workspace::cleanup_worktree(
         Path::new(&repository_view.repository.path),
         Path::new(&activation.worktree),
-    );
+    )?;
     if matches!(
         activation.status,
         ActivationStatus::Preparing | ActivationStatus::Running

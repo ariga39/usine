@@ -12,7 +12,7 @@ The active implementation is the Rust v2 R1-2 slice in [`src/`](src/): one
 Repositories, admits and views Tasks, validates full lowercase commit SHAs,
 holds one writer lease per Repository, and runs one isolated Implementer
 activation. An activation prepares a detached worktree and read-only
-`brief.md`, starts a host-selected native CLI through `hc`, observes only the
+task brief, starts a host-selected native CLI through `hc`, observes only the
 terminal state, freezes a clean descendant commit as the exact Candidate SHA,
 runs host checks in a separate exact-SHA checkout, and reclaims the terminal.
 The TypeScript tree under `apps/` and `packages/` is reference for later slices;

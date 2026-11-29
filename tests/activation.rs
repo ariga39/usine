@@ -152,6 +152,18 @@ impl Harness {
     fn activation_state(&self, terminal: &str) -> PathBuf {
         self.hc_state.join(terminal)
     }
+
+    fn brief_path(&self, task_id: &str, activation: i64) -> PathBuf {
+        self.state_dir
+            .join("briefs")
+            .join(task_id)
+            .join(activation.to_string())
+            .join("brief.md")
+    }
+
+    fn shared_exclude(&self) -> PathBuf {
+        self.repository.join(".git/info/exclude")
+    }
 }
 
 fn assert_success(output: &Output) {
@@ -223,6 +235,7 @@ fn activates_freezes_a_clean_candidate_runs_exact_checks_and_reclaims_the_termin
     let harness = Harness::new();
     harness.register("test -f agent-output.txt");
     harness.submit("task-1", "Create the implementation output and commit it.");
+    let exclude_before = fs::read(harness.shared_exclude()).expect("shared exclude");
 
     let activated = harness.run_json(&["--json", "task", "activate", "task-1"]);
     assert_eq!(activated["activation"]["status"], "running");
@@ -230,16 +243,18 @@ fn activates_freezes_a_clean_candidate_runs_exact_checks_and_reclaims_the_termin
     let terminal = activated["activation"]["terminal"].as_str().unwrap();
     let worktree = PathBuf::from(activated["activation"]["worktree"].as_str().unwrap());
     assert!(worktree.is_dir());
-    let brief = fs::read_to_string(worktree.join("brief.md")).expect("brief");
+    let brief_path = harness.brief_path("task-1", 1);
+    let brief = fs::read_to_string(&brief_path).expect("brief");
     assert!(brief.contains("Create the implementation output"));
     assert_eq!(
-        fs::metadata(worktree.join("brief.md"))
+        fs::metadata(&brief_path)
             .expect("brief metadata")
             .permissions()
             .mode()
             & 0o777,
         0o444
     );
+    assert!(!worktree.join("brief.md").exists());
 
     let terminal_state = harness.activation_state(terminal);
     let labels = fs::read_to_string(terminal_state.join("labels")).expect("labels");
@@ -289,6 +304,10 @@ fn activates_freezes_a_clean_candidate_runs_exact_checks_and_reclaims_the_termin
 
     assert!(!terminal_state.exists(), "terminal was not reclaimed");
     assert!(!worktree.exists(), "writer worktree was not reclaimed");
+    assert_eq!(
+        fs::read(harness.shared_exclude()).expect("shared exclude after"),
+        exclude_before
+    );
     let worktrees = git_output(&harness.repository, &["worktree", "list", "--porcelain"]);
     assert!(!worktrees.contains(worktree.to_str().unwrap()));
     git_checked(
@@ -323,6 +342,76 @@ fn rejects_an_activation_that_makes_no_commit() {
     assert!(task["activation"]["candidateSha"].is_null());
     assert!(task["checks"].as_array().unwrap().is_empty());
     assert!(!harness.activation_state("usine-task-1-1").exists());
+}
+
+#[test]
+fn preserves_a_project_owned_brief_and_shared_git_exclude() {
+    let mut harness = Harness::new();
+    fs::write(harness.repository.join("brief.md"), "project-owned brief\n").expect("project brief");
+    git_checked(&harness.repository, &["add", "brief.md"]);
+    git_checked(
+        &harness.repository,
+        &["commit", "-q", "-m", "Project brief"],
+    );
+    harness.base_sha = git_output(&harness.repository, &["rev-parse", "HEAD"]);
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+    let exclude_before = fs::read(harness.shared_exclude()).expect("shared exclude");
+
+    let activated = harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let worktree = PathBuf::from(activated["activation"]["worktree"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(worktree.join("brief.md")).expect("project brief"),
+        "project-owned brief\n"
+    );
+    let task_brief = fs::read_to_string(harness.brief_path("task-1", 1)).expect("task brief");
+    assert!(task_brief.contains("Create the implementation output"));
+
+    let settled = harness.run_json(&["--json", "task", "settle", "task-1"]);
+    let candidate = settled["activation"]["candidateSha"]
+        .as_str()
+        .expect("candidate");
+    let files = git_output(
+        &harness.repository,
+        &["show", "--name-only", "--format=", candidate],
+    );
+    assert!(!files.lines().any(|line| line == "brief.md"));
+    assert_eq!(
+        fs::read(harness.shared_exclude()).expect("shared exclude after"),
+        exclude_before
+    );
+}
+
+#[test]
+fn cleanup_leaves_an_unregistered_directory_untouched() {
+    let harness = Harness::new();
+    let unowned = harness.state_dir.join("unowned");
+    fs::create_dir_all(&unowned).expect("unowned directory");
+    fs::write(unowned.join("keep.txt"), "keep").expect("unowned content");
+
+    usine::workspace::cleanup_worktree(&harness.repository, &unowned).expect("cleanup");
+    assert_eq!(
+        fs::read_to_string(unowned.join("keep.txt")).expect("unowned content after"),
+        "keep"
+    );
+}
+
+#[test]
+fn cleanup_propagates_git_failures_without_deleting_the_directory() {
+    let harness = Harness::new();
+    let not_a_repository = harness.path("not-a-repository");
+    fs::create_dir_all(&not_a_repository).expect("not a repository");
+    let directory = harness.state_dir.join("directory");
+    fs::create_dir_all(&directory).expect("directory");
+    fs::write(directory.join("keep.txt"), "keep").expect("directory content");
+
+    let error = usine::workspace::cleanup_worktree(&not_a_repository, &directory)
+        .expect_err("git failure must propagate");
+    assert_eq!(error.code(), "git_error");
+    assert_eq!(
+        fs::read_to_string(directory.join("keep.txt")).expect("directory content after"),
+        "keep"
+    );
 }
 
 #[test]
@@ -520,11 +609,16 @@ if [ -z "$worktree" ]; then
   echo "missing worktree" >&2
   exit 21
 fi
+brief=$(printf '%s\n' "$prompt" | sed -n '1s/^Brief: //p')
+if [ -z "$brief" ]; then
+  echo "missing brief" >&2
+  exit 22
+fi
 env | sort > "$HOME/worker-env.txt"
-if grep -q 'NO_COMMIT' brief.md; then
+if grep -q 'NO_COMMIT' "$brief"; then
   exit 0
 fi
-if grep -q 'LEAVE_DIRTY' brief.md; then
+if grep -q 'LEAVE_DIRTY' "$brief"; then
   printf 'dirty\n' > agent-output.txt
   exit 0
 fi

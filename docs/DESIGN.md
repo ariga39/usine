@@ -40,12 +40,14 @@ default. The full command, schema examples, and error codes are in
 [USAGE](USAGE.md).
 
 `task activate` prepares `<state>/workspaces/<task>/<activation>` from the
-registered base SHA, writes a read-only `brief.md` excluded from Git, and starts
-one host-selected native CLI through `hc run --bg --no-parent`. The terminal has
-a deterministic name (`usine-<task-id>-<activation>`, bounded and hashed when
-necessary) and Usine labels. The worker receives only the credential-free
-environment whitelist, including Git settings that disable global configuration
-and terminal prompts. The Implementer command comes from `USINE_IMPLEMENTER`; it
+registered base SHA, writes a read-only task brief under the state directory,
+passes its absolute path in the prompt, and starts one host-selected native CLI
+through `hc run --bg --no-parent`. The terminal has a deterministic name
+(`usine-<task-id>-<activation>`, bounded and hashed when necessary) and Usine
+labels. The brief does not overwrite a project-owned file or change shared Git
+configuration. The worker receives only the credential-free environment
+whitelist, including Git settings that disable global configuration and terminal
+prompts. The Implementer command comes from `USINE_IMPLEMENTER`; it
 is a JSON `{program, args}` document with `{worktree}` and `{prompt}`
 placeholders and must declare `--sandbox workspace-write`. Usine has no default
 implementer, model, or provider profile and does not fall back to another

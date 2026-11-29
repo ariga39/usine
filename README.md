@@ -11,7 +11,7 @@ The active implementation is the Rust v2 R1-2 slice: one `usine` binary backed
 by its own SQLite database. It registers and views Repositories, admits and
 views Tasks, validates full lowercase commit SHAs, and enforces one writer lease
 per Repository. It also prepares an isolated Implementer worktree and read-only
-`brief.md`, starts a host-selected native CLI through `hc` with only its native
+task brief, starts a host-selected native CLI through `hc` with only its native
 write sandbox and a credential-free environment, freezes the Implementer's clean
 descendant commit as the exact Candidate SHA, and runs host checks in a separate
 exact-SHA checkout.

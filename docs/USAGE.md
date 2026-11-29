@@ -158,8 +158,8 @@ usine task cancel task-1
 ```
 
 `task activate` prepares an isolated detached worktree from the Task base SHA,
-writes a read-only `brief.md` that Git excludes, and starts
-`hc run --bg --no-parent` with:
+writes a read-only task brief under the state directory, passes its absolute path
+in the prompt, and starts `hc run --bg --no-parent` with:
 
 - a deterministic name `usine-<task-id>-<activation>`, bounded to 32 characters
   and hashed when the identifier is too long;
@@ -169,8 +169,9 @@ writes a read-only `brief.md` that Git excludes, and starts
   values, plus `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and
   `GIT_TERMINAL_PROMPT=0`.
 
-Forge tokens, SSH agents, Git askpass helpers, and Usine's own configuration are
-not passed to the worker or to host checks.
+The brief does not overwrite a project-owned file or change shared Git
+configuration. Forge tokens, SSH agents, Git askpass helpers, and Usine's own
+configuration are not passed to the worker or to host checks.
 
 `task settle` waits on `hc wait` as an observation only. It then removes its own
 labeled terminal and requires a clean worktree. A clean `HEAD` equal to the base

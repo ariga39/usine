@@ -1,8 +1,7 @@
 //! Isolated writer worktrees, exact-SHA freezing, and disposable host checks.
 
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -19,6 +18,7 @@ pub fn prepare_writer(
     task: &Task,
     activation: i64,
     worktree: &Path,
+    brief: &Path,
 ) -> Result<()> {
     let root = git(
         Path::new(&repository.path),
@@ -64,7 +64,7 @@ pub fn prepare_writer(
         "add writer worktree",
         &["worktree", "add", "--detach", worktree_text, &task.base_sha],
     )?;
-    write_brief(worktree, repository, task, activation)?;
+    write_brief(brief, repository, task, activation)?;
     let status = git(
         worktree,
         "inspect writer worktree",
@@ -194,8 +194,12 @@ pub fn run_checks(
         }
         Ok(results)
     })();
-    let _ = cleanup_worktree(Path::new(&repository.path), &checkout);
-    result
+    let cleanup = cleanup_worktree(Path::new(&repository.path), &checkout);
+    match (result, cleanup) {
+        (Ok(results), Ok(())) => Ok(results),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), _) => Err(error),
+    }
 }
 
 fn run_one(
@@ -338,67 +342,48 @@ pub fn cleanup_worktree(repository: &Path, worktree: &Path) -> Result<()> {
     if !worktree.exists() {
         return Ok(());
     }
+    let canonical = fs::canonicalize(worktree).map_err(|source| Error::Io {
+        action: "canonicalize worktree path",
+        path: worktree.to_path_buf(),
+        source,
+    })?;
+    let listing = git(
+        repository,
+        "list worktrees",
+        &["worktree", "list", "--porcelain"],
+    )?;
+    let registered = listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .any(|candidate| {
+            fs::canonicalize(candidate)
+                .map(|candidate| candidate == canonical)
+                .unwrap_or(false)
+        });
+    if !registered {
+        // The path exists but Git does not own it. Leave it alone.
+        return Ok(());
+    }
     let worktree_text = worktree.to_str().ok_or_else(|| Error::Git {
         action: "remove worktree",
         detail: "worktree path is not valid UTF-8".to_owned(),
     })?;
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(repository)
-        .args(["worktree", "remove", "--force", worktree_text]);
-    environment::apply_credential_free(&mut command);
-    let removed = command.output();
-    if !matches!(&removed, Ok(output) if output.status.success()) && worktree.exists() {
-        fs::remove_dir_all(worktree).map_err(|source| Error::Io {
-            action: "remove worktree directory",
-            path: worktree.to_path_buf(),
-            source,
-        })?;
-    }
+    git(
+        repository,
+        "remove worktree",
+        &["worktree", "remove", "--force", worktree_text],
+    )?;
     Ok(())
 }
 
-fn write_brief(
-    worktree: &Path,
-    repository: &Repository,
-    task: &Task,
-    activation: i64,
-) -> Result<()> {
-    let brief = worktree.join("brief.md");
-    let excluded = git(
-        worktree,
-        "find worktree exclude file",
-        &["rev-parse", "--git-path", "info/exclude"],
-    )?;
-    let excluded = PathBuf::from(excluded.trim());
-    let excluded = if excluded.is_absolute() {
-        excluded
-    } else {
-        worktree.join(excluded)
-    };
-    if let Some(parent) = excluded.parent() {
+fn write_brief(brief: &Path, repository: &Repository, task: &Task, activation: i64) -> Result<()> {
+    if let Some(parent) = brief.parent() {
         fs::create_dir_all(parent).map_err(|source| Error::Io {
-            action: "create Git exclude directory",
+            action: "create brief directory",
             path: parent.to_path_buf(),
             source,
         })?;
     }
-    let mut exclude_file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&excluded)
-        .map_err(|source| Error::Io {
-            action: "open Git exclude file",
-            path: excluded.clone(),
-            source,
-        })?;
-    writeln!(exclude_file, "/brief.md").map_err(|source| Error::Io {
-        action: "write Git exclude file",
-        path: excluded.clone(),
-        source,
-    })?;
-
     let mut body = String::new();
     body.push_str(&format!("# Usine brief for task {}\n\n", task.id));
     body.push_str(&format!(
@@ -424,12 +409,12 @@ fn write_brief(
            HEAD only when the worktree is clean and the commit descends from the base SHA.\n\
          - Do not push, open pull requests, or look for Forge credentials.\n",
     );
-    fs::write(&brief, body).map_err(|source| Error::Io {
-        action: "write brief.md",
-        path: brief.clone(),
+    fs::write(brief, body).map_err(|source| Error::Io {
+        action: "write task brief",
+        path: brief.to_path_buf(),
         source,
     })?;
-    set_read_only(&brief)?;
+    set_read_only(brief)?;
     Ok(())
 }
 
