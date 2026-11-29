@@ -475,8 +475,14 @@ impl Store {
     ) -> Result<()> {
         self.connection.execute(
             "UPDATE activations SET state = ?1, failure = ?2
-             WHERE id = ?3 AND state != ?4",
-            params![state, failure, activation_id, activation_state::CANCELLED],
+             WHERE id = ?3 AND state IN (?4, ?5)",
+            params![
+                state,
+                failure,
+                activation_id,
+                activation_state::RUNNING,
+                activation_state::CHECKING
+            ],
         )?;
         Ok(())
     }

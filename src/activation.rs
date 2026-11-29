@@ -56,7 +56,7 @@ pub fn activate(
 
     let identity =
         TerminalIdentity::for_activation(state_directory, &repository.id, task_id, activation.id);
-    run_activation(
+    match run_activation(
         store,
         &task,
         &repository_path,
@@ -64,7 +64,17 @@ pub fn activate(
         launcher,
         &activation,
         &identity,
-    )
+    ) {
+        Ok(record) => Ok(record),
+        Err(error) => {
+            cleanup_terminal_and_worktree(
+                &identity,
+                &repository_path,
+                Path::new(&activation.worktree_path),
+            );
+            fail(store, &task, &activation, error.to_string())
+        }
+    }
 }
 
 pub fn cancel(store: &mut Store, task_id: &str) -> Result<ActivationRecord> {
@@ -250,7 +260,15 @@ fn run_checks(
             "could not create host check checkout: {error}"
         )));
     }
-    let isolation = Isolation::prepare(&activation_root.join("check"))?;
+    let isolation = match Isolation::prepare(&activation_root.join("check")) {
+        Ok(isolation) => isolation,
+        Err(error) => {
+            let _ = git::remove_worktree(repository_path, &checkout);
+            return Ok(Some(format!(
+                "could not prepare the host check environment: {error}"
+            )));
+        }
+    };
     let environment = check_environment(&isolation);
     let mut specs = Vec::new();
     specs.push(("project", checks.project_check.clone()));
@@ -300,7 +318,10 @@ fn run_checks(
             stderr: outcome.stderr,
             tracked_changes: tracked_changes.clone(),
         };
-        store.record_check(activation_id, position, &result)?;
+        if let Err(error) = store.record_check(activation_id, position, &result) {
+            failure = Some(error.to_string());
+            break;
+        }
         if head != candidate {
             failure = Some(format!(
                 "host check moved HEAD from candidate {candidate} to {head}"
