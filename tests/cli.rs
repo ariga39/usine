@@ -4,10 +4,9 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use usine::DATABASE_FILE_NAME;
+use usine::{DATABASE_FILE_NAME, LEGACY_DATABASE_FILE_NAME};
 
 const VALID_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
-const LEGACY_DATABASE: &str = "usine.sqlite";
 
 struct Fixture {
     _temporary: TempDir,
@@ -156,6 +155,28 @@ fn failure(output: Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn create_legacy_database(path: &Path) {
+    let connection = rusqlite::Connection::open(path).expect("legacy database");
+    connection
+        .execute_batch(
+            "CREATE TABLE legacy_records (id TEXT PRIMARY KEY);
+             INSERT INTO legacy_records (id) VALUES ('keep');",
+        )
+        .expect("legacy schema");
+}
+
+fn table_names(path: &Path) -> Vec<String> {
+    let connection = rusqlite::Connection::open(path).expect("read database");
+    let mut statement = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .expect("table query");
+    statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("table rows")
+        .map(|row| row.expect("table name"))
+        .collect()
+}
+
 #[test]
 fn registers_and_reads_a_local_repository_without_github_fields() {
     let fixture = Fixture::new();
@@ -218,7 +239,7 @@ fn leaves_the_legacy_typescript_database_untouched() {
     let fixture = Fixture::new();
     let repository = fixture.repository("main");
     fs::create_dir_all(&fixture.state).expect("state directory");
-    let legacy = fixture.state.join(LEGACY_DATABASE);
+    let legacy = fixture.state.join(LEGACY_DATABASE_FILE_NAME);
     fs::write(&legacy, b"legacy-typescript-database").expect("legacy database");
 
     fixture.register("repo-main", &repository);
@@ -228,6 +249,33 @@ fn leaves_the_legacy_typescript_database_untouched() {
         b"legacy-typescript-database"
     );
     assert!(fixture.state.join(DATABASE_FILE_NAME).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlink_and_hard_link_aliases_to_the_legacy_database() {
+    for alias in ["symlink", "hardlink"] {
+        let fixture = Fixture::new();
+        fs::create_dir_all(&fixture.state).expect("state directory");
+        let legacy = fixture.state.join(LEGACY_DATABASE_FILE_NAME);
+        create_legacy_database(&legacy);
+        let before = table_names(&legacy);
+        let database = fixture.state.join(DATABASE_FILE_NAME);
+        match alias {
+            "symlink" => std::os::unix::fs::symlink(&legacy, &database).expect("database symlink"),
+            "hardlink" => fs::hard_link(&legacy, &database).expect("database hard link"),
+            unexpected => panic!("unexpected alias kind {unexpected}"),
+        }
+
+        let error = failure(fixture.usine(&["task", "get", "missing"]));
+        assert!(
+            error.contains("same file as the legacy TypeScript database"),
+            "{alias}: {error}"
+        );
+        let after = table_names(&legacy);
+        assert_eq!(after, before, "{alias}");
+        assert!(!after.contains(&"writer_leases".to_owned()), "{alias}");
+    }
 }
 
 #[test]
