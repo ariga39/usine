@@ -28,6 +28,17 @@ Continue through the authorized stopping condition; a plan, local commit, green 
 
 Keep one writer per repository, isolated workspaces, immutable candidate SHAs, independent exact-SHA evidence, and credential separation. Never put secrets, private keys, transcripts, usernames, hostnames, local absolute paths, or other machine-specific/private data in committed or GitHub-facing surfaces.
 
+## Avoiding over-engineering
+
+- Match defenses to the local coordinator's threat model. Protect Forge credentials, the single-writer lease, exact-SHA evidence, independent host checks, and explicit merge authorization. Keep ordinary configuration reads and diagnostic archives simple. A debug log needs a recovery protocol only if a documented contract depends on recovering it.
+- Reuse the system that owns each capability. For work using `herdr-core`, use its terminal lifecycle and operator view. For work using `compte-rendu`, consume its native GitHub review evidence. Keep task state and merge authority in Usine. Duplicating a sandbox, private CLI protocol, reviewer, or dashboard requires a concrete gap in the owning system.
+- Follow the stack decisions in [DECISIONS](docs/DECISIONS.md). Reuse the schema, cancellation model, and HTTP error format at the boundary being changed. Before adding a dependency, identify the code it replaces and weigh that saving against the integration and upgrade cost.
+- During v0.x, honor promised compatibility and preserve durable evidence. For an authorized format cutover, prefer a backed-up, verified offline conversion and a new migration baseline. Retire obsolete decoders and aliases once supported data has moved.
+- Build new offline evaluations, benchmarks, telemetry exports, and third-party bridges as tools that consume the public CLI or HTTP interface. The existing PostHog observer and its SQLite acknowledgements remain governed by D-037 until an authorized cutover. Give each durable fact one authoritative representation so reporting can read it directly.
+- Keep single-caller modules with their owner. Extract a workspace package when a dependency or credential boundary requires one. When a core file grows to roughly 800 lines, inspect which responsibilities change independently. Separate pure decisions from persistence where that makes each easier to change.
+
+At design and PR review, ask which observable workflow improves or which observed failure is fixed, and which old code, dependency, compatibility branch, or fixture can now be removed. If two successive fixes at the same point keep exposing new edge cases, revisit the underlying assumption before adding another fix.
+
 ## Commands
 
 ```sh
