@@ -115,6 +115,29 @@ pub fn check_values(home: &Path) -> Vec<(OsString, OsString)> {
     )
 }
 
+/// Worker values add a neutral, credential-free commit identity. The resolved
+/// rustup toolchain location is reused here so cargo/rustc shims work without
+/// host Git or Cargo configuration.
+pub fn worker_values(home: &Path) -> Vec<(OsString, OsString)> {
+    worker_values_with(
+        home,
+        resolve_rustup_home(std::env::var_os("RUSTUP_HOME"), std::env::var_os("HOME")),
+    )
+}
+
+fn worker_values_with(home: &Path, rustup_home: Option<OsString>) -> Vec<(OsString, OsString)> {
+    let mut values = check_values_with(home, rustup_home);
+    for (key, value) in [
+        ("GIT_AUTHOR_NAME", "Usine Implementer"),
+        ("GIT_AUTHOR_EMAIL", "usine@localhost"),
+        ("GIT_COMMITTER_NAME", "Usine Implementer"),
+        ("GIT_COMMITTER_EMAIL", "usine@localhost"),
+    ] {
+        values.push((OsString::from(key), OsString::from(value)));
+    }
+    values
+}
+
 fn check_values_with(home: &Path, rustup_home: Option<OsString>) -> Vec<(OsString, OsString)> {
     let mut values = isolated_values(home);
     if let Some(rustup_home) = rustup_home {

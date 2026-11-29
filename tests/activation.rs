@@ -26,7 +26,9 @@ impl Harness {
         let bin = temporary.path().join("bin");
         let host_home = temporary.path().join("host-home");
         let hc_state = temporary.path().join("hc");
+        let state_dir = temporary.path().join("state");
         fs::create_dir_all(&repository).expect("repository");
+        fs::create_dir_all(&state_dir).expect("state directory");
         fs::create_dir_all(&bin).expect("bin");
         fs::create_dir_all(&host_home).expect("host home");
         fs::create_dir_all(host_home.join(".config/gh")).expect("host gh config");
@@ -54,7 +56,7 @@ impl Harness {
         }))
         .expect("implementer config");
         Self {
-            state_dir: temporary.path().join("state"),
+            state_dir,
             repository,
             base_sha,
             bin,
@@ -170,6 +172,10 @@ impl Harness {
         self.hc_state.join(terminal)
     }
 
+    fn terminal(&self, task_id: &str, activation: i64) -> String {
+        usine::herdr::terminal_name(&self.state_dir, "alpha", task_id, activation)
+    }
+
     fn brief_path(&self, task_id: &str, activation: i64) -> PathBuf {
         self.state_dir
             .join("briefs")
@@ -281,7 +287,10 @@ fn activates_freezes_a_clean_candidate_runs_exact_checks_and_reclaims_the_termin
 
     let activated = harness.run_json(&["--json", "task", "activate", "task-1"]);
     assert_eq!(activated["activation"]["status"], "running");
-    assert_eq!(activated["activation"]["terminal"], "usine-task-1-1");
+    assert_eq!(
+        activated["activation"]["terminal"],
+        harness.terminal("task-1", 1)
+    );
     let terminal = activated["activation"]["terminal"].as_str().unwrap();
     let worktree = PathBuf::from(activated["activation"]["worktree"].as_str().unwrap());
     assert!(worktree.is_dir());
@@ -335,10 +344,17 @@ fn activates_freezes_a_clean_candidate_runs_exact_checks_and_reclaims_the_termin
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
     );
-    let candidate_ref = usine::workspace::candidate_ref("task-1", 1);
+    let candidate_ref = usine::workspace::candidate_ref(candidate);
     assert_eq!(
         git_output(&harness.repository, &["rev-parse", &candidate_ref]),
         candidate
+    );
+    assert_eq!(
+        git_output(
+            &harness.repository,
+            &["show", "-s", "--format=%an <%ae>", candidate]
+        ),
+        "Usine Implementer <usine@localhost>"
     );
     let checks = settled["checks"].as_array().expect("checks");
     assert_eq!(checks.len(), 2);
@@ -426,7 +442,11 @@ fn rejects_an_activation_that_makes_no_commit() {
     assert_eq!(task["activation"]["error"], "empty_candidate");
     assert!(task["activation"]["candidateSha"].is_null());
     assert!(task["checks"].as_array().unwrap().is_empty());
-    assert!(!harness.activation_state("usine-task-1-1").exists());
+    assert!(
+        !harness
+            .activation_state(&harness.terminal("task-1", 1))
+            .exists()
+    );
 }
 
 #[test]
@@ -514,6 +534,80 @@ fn cancellation_fences_late_activation_and_settle_transitions() {
 }
 
 #[test]
+fn maximum_length_task_id_uses_bounded_names_and_the_exact_sha_ref() {
+    let harness = Harness::new();
+    let task_id = format!("t{}", "a".repeat(127));
+    harness.register("test -f agent-output.txt");
+    harness.submit(&task_id, "Create the implementation output and commit it.");
+
+    let activated = harness.run_json(&["--json", "task", "activate", &task_id]);
+    let terminal = activated["activation"]["terminal"]
+        .as_str()
+        .expect("terminal");
+    assert!(terminal.len() <= 32);
+    let settled = harness.run_json(&["--json", "task", "settle", &task_id]);
+    let candidate = settled["activation"]["candidateSha"]
+        .as_str()
+        .expect("candidate");
+    let reference = usine::workspace::candidate_ref(candidate);
+    assert!(reference.len() < 255);
+    assert_eq!(
+        git_output(&harness.repository, &["rev-parse", &reference]),
+        candidate
+    );
+}
+
+#[test]
+fn candidate_ref_failure_preserves_the_only_candidate_worktree() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+    let activated = harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let worktree = PathBuf::from(
+        activated["activation"]["worktree"]
+            .as_str()
+            .expect("worktree"),
+    );
+    let candidate = git_output(&worktree, &["rev-parse", "HEAD"]);
+    let reference = usine::workspace::candidate_ref(&candidate);
+    assert!(reference.contains(&candidate));
+    fs::write(
+        harness.repository.join(".git/refs/usine"),
+        "blocked ref parent",
+    )
+    .expect("blocked ref parent");
+
+    let output = harness.run(&["--json", "task", "settle", "task-1"]);
+    assert_failure_code(&output, "candidate_retain_failed");
+    assert!(worktree.exists(), "the only candidate worktree was removed");
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["activation"]["error"], "candidate_retain_failed");
+    harness.run_json(&["--json", "task", "cancel", "task-1"]);
+}
+
+#[test]
+fn later_checks_do_not_see_tracked_changes_from_an_earlier_check() {
+    let harness = Harness::new();
+    harness.register("printf changed > README.md && test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+    harness.run_json(&["--json", "task", "activate", "task-1"]);
+
+    let output = harness.run(&["--json", "task", "settle", "task-1"]);
+    assert_failure_code(&output, "check_modified_candidate");
+    assert!(
+        !harness
+            .check_home("task-1", 1)
+            .join("check-head.txt")
+            .exists()
+    );
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["status"], "candidate");
+    assert_eq!(task["activation"]["status"], "failed");
+    assert_eq!(task["activation"]["error"], "check_modified_candidate");
+    harness.run_json(&["--json", "task", "cancel", "task-1"]);
+}
+
+#[test]
 fn cleanup_leaves_an_unregistered_directory_untouched() {
     let harness = Harness::new();
     let unowned = harness.state_dir.join("unowned");
@@ -562,7 +656,11 @@ fn rejects_a_dirty_worktree_and_cancel_reclaims_it() {
     let cleaned = harness.run_json(&["--json", "task", "cancel", "task-1"]);
     assert_eq!(cleaned["activation"]["status"], "failed");
     assert!(!worktree.exists());
-    assert!(!harness.activation_state("usine-task-1-1").exists());
+    assert!(
+        !harness
+            .activation_state(&harness.terminal("task-1", 1))
+            .exists()
+    );
 }
 
 #[test]
@@ -587,7 +685,11 @@ fn records_a_failed_check_without_accepting_the_candidate() {
     assert_eq!(checks[0]["name"], "project");
     assert_eq!(checks[0]["candidateSha"], candidate);
     assert_eq!(checks[0]["status"], "failed");
-    assert!(!harness.activation_state("usine-task-1-1").exists());
+    assert!(
+        !harness
+            .activation_state(&harness.terminal("task-1", 1))
+            .exists()
+    );
 }
 
 #[test]
@@ -655,7 +757,9 @@ fn concurrent_activate_and_cancel_share_the_task_critical_section() {
         .spawn()
         .expect("spawn activate");
     wait_until(Duration::from_secs(5), || {
-        harness.activation_state("usine-task-1-1").is_dir()
+        harness
+            .activation_state(&harness.terminal("task-1", 1))
+            .is_dir()
     });
     let mut cancel = harness
         .command()
@@ -675,7 +779,11 @@ fn concurrent_activate_and_cancel_share_the_task_critical_section() {
     let cancelled = cancel.wait_with_output().expect("cancel output");
     assert_success(&activated);
     assert_success(&cancelled);
-    assert!(!harness.activation_state("usine-task-1-1").exists());
+    assert!(
+        !harness
+            .activation_state(&harness.terminal("task-1", 1))
+            .exists()
+    );
     let task = harness.run_json(&["--json", "task", "get", "task-1"]);
     assert_eq!(task["activation"]["status"], "cancelled");
     let worktree = PathBuf::from(task["activation"]["worktree"].as_str().expect("worktree"));
@@ -745,7 +853,11 @@ fn cancel_reclaims_a_running_terminal_and_worktree() {
     assert_eq!(cancelled["activation"]["status"], "cancelled");
     assert_eq!(cancelled["status"], "admitted");
     assert!(!worktree.exists());
-    assert!(!harness.activation_state("usine-task-1-1").exists());
+    assert!(
+        !harness
+            .activation_state(&harness.terminal("task-1", 1))
+            .exists()
+    );
 }
 
 #[test]
@@ -763,7 +875,11 @@ fn refuses_to_start_an_implementer_without_the_native_write_sandbox() {
     assert_failure_code(&output, "implementer_unavailable");
     let task = harness.run_json(&["--json", "task", "get", "task-1"]);
     assert_eq!(task["activation"]["status"], "failed");
-    assert!(!harness.activation_state("usine-task-1-1").exists());
+    assert!(
+        !harness
+            .activation_state(&harness.terminal("task-1", 1))
+            .exists()
+    );
 }
 
 const FAKE_GH: &str = r#"#!/bin/sh
@@ -914,5 +1030,5 @@ if grep -q 'LEAVE_DIRTY' "$brief"; then
 fi
 printf 'agent output\n' > agent-output.txt
 git add -A
-git -c user.name='Usine Test' -c user.email='usine@example.test' commit -q -m 'Implement task'
+git commit -q -m 'Implement task'
 "#;

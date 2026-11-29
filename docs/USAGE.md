@@ -168,10 +168,12 @@ usine task cancel task-1
 writes a read-only task brief under the state directory, passes its absolute path
 in the prompt, and starts `hc run --bg --no-parent` with:
 
-- a deterministic name `usine-<task-id>-<activation>`, bounded to 32 characters
-  and hashed when the identifier is too long;
-- labels `usine=implementer`, `usine-task`, `usine-activation`, and
-  `usine-repository`;
+- a deterministic name bounded to 32 characters, derived from one hash of the
+  canonical state directory, Repository, Task, and activation, with a short task
+  prefix for recognition;
+- labels `usine=implementer`, `usine-state`, `usine-task`, `usine-activation`,
+  `usine-repository`, and `usine-repository-identity`; cleanup requires all of
+  them to match before touching the terminal;
 - only portable values such as `PATH`, user, shell, locale, and temporary
   directories, plus `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and
   `GIT_TERMINAL_PROMPT=0`;
@@ -183,8 +185,10 @@ Host checks use a separate empty home under
 inherits the host `HOME` or XDG configuration, so ordinary `gh` discovery through
 those default paths sees no host account credentials. Checks receive only the
 host rustup toolchain location: an explicit `RUSTUP_HOME`, otherwise an existing
-`$HOME/.rustup`. Cargo configuration and credentials remain isolated in the check
-home.
+`$HOME/.rustup`. The same toolchain path is provided to workers so cargo/rustc
+shims resolve. Cargo configuration and credentials remain isolated in the check
+home. Workers also receive a neutral credential-free commit identity
+(`Usine Implementer <usine@localhost>`) instead of host/global Git settings.
 
 The brief does not overwrite a project-owned file or change shared Git
 configuration. The host-selected Implementer may read provider settings only
@@ -200,16 +204,19 @@ labeled terminal and requires a clean worktree. A clean `HEAD` equal to the base
 SHA is rejected with `empty_candidate`; an uncommitted worktree fails with
 `dirty_worktree`; a non-descendant fails with `candidate_not_descendant`. The
 accepted commit is stored as the exact Candidate SHA and retained under the
-task-owned ref `refs/usine/candidates/<task-token>/<activation>` before the
-worktree is removed.
+task-owned ref `refs/usine/candidates/<full-candidate-sha>` before the worktree
+is removed. If ref creation fails, the candidate worktree is preserved.
 
 Checks run in a disposable detached checkout at that exact SHA, not in the
 writer worktree. `projectCheck` runs first. `acceptanceChecks` run in registration
 order only when the project check passes. Each command runs under the same
 credential-free environment with its registered timeout; stdout and stderr are
-read through a capped byte limit and stored bounded to 16,384 characters. A timed-out check's process group is stopped
-before its disposable checkout is removed. A passing project check and all
-acceptance checks move the Task to `checked`. Any failing or timed-out check
+read through a capped byte limit and stored bounded to 16,384 characters. After
+each command, Usine verifies that `HEAD` and tracked files still match the frozen
+Candidate; a later check never sees tracked changes from an earlier command. A
+timed-out check's process group is stopped before its disposable checkout is
+removed. A passing project check and all acceptance checks move the Task to
+`checked`. Any failing or timed-out check
 leaves it at `candidate` and `task settle` exits with `checks_failed`.
 
 Activation startup and cancel/cleanup share a real per-task lock. The lock is

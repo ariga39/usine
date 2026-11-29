@@ -5,6 +5,7 @@
 //! text and reported status are observations, never Candidate evidence.
 
 use std::ffi::OsString;
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -14,12 +15,15 @@ use crate::environment;
 use crate::error::{Error, Result};
 
 const NAME_PREFIX: &str = "usine-";
+#[cfg(test)]
 const MAX_TERMINAL_NAME: usize = 32;
 pub const LABEL_OWNER: &str = "usine";
 pub const LABEL_OWNER_VALUE: &str = "implementer";
 pub const LABEL_TASK: &str = "usine-task";
 pub const LABEL_ACTIVATION: &str = "usine-activation";
 pub const LABEL_REPOSITORY: &str = "usine-repository";
+pub const LABEL_REPOSITORY_IDENTITY: &str = "usine-repository-identity";
+pub const LABEL_STATE: &str = "usine-state";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitOutcome {
@@ -28,49 +32,68 @@ pub struct WaitOutcome {
     pub exit_code: Option<i64>,
 }
 
-/// A deterministic, `hc`-safe name bounded to 32 characters.
-pub fn terminal_name(task_id: &str, activation: i64) -> String {
-    let simple = format!("{NAME_PREFIX}{task_id}-{activation}");
-    if simple.len() <= MAX_TERMINAL_NAME
-        && simple.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
-        })
-    {
-        return simple;
-    }
-
-    let safe: String = task_id
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let hash = fnv1a32(task_id.as_bytes());
-    let activation = activation.to_string();
-    let reserved = NAME_PREFIX.len() + 1 + 8 + 1 + activation.len();
-    let available = MAX_TERMINAL_NAME.saturating_sub(reserved);
-    let prefix: String = safe.chars().take(available).collect();
-    format!("{NAME_PREFIX}{prefix}-{hash:08x}-{activation}")
+/// Stable token for one canonical state directory.
+pub fn state_token(state_dir: &Path) -> String {
+    let path = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    format!("{:016x}", fnv1a64(path.as_os_str().as_encoded_bytes()))
 }
 
-fn fnv1a32(bytes: &[u8]) -> u32 {
-    let mut hash = 0x811c_9dc5_u32;
+/// A deterministic, `hc`-safe name bounded to 32 characters. One hash covers
+/// the canonical state directory, Repository, Task, and activation; the short
+/// task prefix is only for operator recognition.
+pub fn terminal_name(
+    state_dir: &Path,
+    repository_id: &str,
+    task_id: &str,
+    activation: i64,
+) -> String {
+    let canonical = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    let mut input = canonical.as_os_str().as_encoded_bytes().to_vec();
+    for part in [repository_id, task_id] {
+        input.push(0);
+        input.extend_from_slice(part.as_bytes());
+    }
+    input.push(0);
+    input.extend_from_slice(activation.to_string().as_bytes());
+    let hash = fnv1a64(&input);
+    let prefix: String = task_id
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        .take(8)
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    if prefix.is_empty() {
+        format!("{NAME_PREFIX}{hash:016x}")
+    } else {
+        format!("{NAME_PREFIX}{prefix}-{hash:016x}")
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in bytes {
-        hash ^= u32::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0193);
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+pub struct TerminalIdentity<'a> {
+    pub terminal: &'a str,
+    pub state_token: &'a str,
+    pub repository_id: &'a str,
+    pub repository_identity: &'a str,
+    pub task_id: &'a str,
+    pub activation: i64,
 }
 
 pub struct ImplementerRun<'a> {
     pub terminal: &'a str,
     pub worktree: &'a Path,
     pub worker_home: &'a Path,
+    pub state_token: &'a str,
     pub repository_id: &'a str,
+    pub repository_identity: &'a str,
     pub task_id: &'a str,
     pub activation: i64,
 }
@@ -98,10 +121,16 @@ pub fn run_implementer(
         .arg(format!("{LABEL_ACTIVATION}={}", run.activation))
         .arg("--label")
         .arg(format!("{LABEL_REPOSITORY}={}", run.repository_id))
+        .arg("--label")
+        .arg(format!(
+            "{LABEL_REPOSITORY_IDENTITY}={}",
+            run.repository_identity
+        ))
+        .arg("--label")
+        .arg(format!("{LABEL_STATE}={}", run.state_token))
         .arg("--")
         .arg("/usr/bin/env");
-    for argument in
-        environment::env_command_arguments(&environment::isolated_values(run.worker_home))
+    for argument in environment::env_command_arguments(&environment::worker_values(run.worker_home))
     {
         command.arg(argument);
     }
@@ -170,8 +199,9 @@ pub fn wait(terminal: &str, seconds: u64) -> Result<WaitOutcome> {
     })
 }
 
-/// Remove only the terminal carrying this Task's activation labels.
-pub fn cleanup(terminal: &str, task_id: &str, activation: i64) -> Result<()> {
+/// Remove only the terminal carrying this state, Repository, and activation.
+pub fn cleanup(identity: &TerminalIdentity<'_>) -> Result<()> {
+    let terminal = identity.terminal;
     let output = Command::new("hc")
         .args(["get", terminal, "--json"])
         .output()
@@ -204,13 +234,26 @@ pub fn cleanup(terminal: &str, task_id: &str, activation: i64) -> Result<()> {
     let label_activation = labels
         .and_then(|labels| labels.get(LABEL_ACTIVATION))
         .and_then(Value::as_str);
+    let label_state = labels
+        .and_then(|labels| labels.get(LABEL_STATE))
+        .and_then(Value::as_str);
+    let label_repository = labels
+        .and_then(|labels| labels.get(LABEL_REPOSITORY))
+        .and_then(Value::as_str);
+    let label_repository_identity = labels
+        .and_then(|labels| labels.get(LABEL_REPOSITORY_IDENTITY))
+        .and_then(Value::as_str);
+    let expected_activation = identity.activation.to_string();
     if owner != Some(LABEL_OWNER_VALUE)
-        || label_task != Some(task_id)
-        || label_activation != Some(activation.to_string().as_str())
+        || label_task != Some(identity.task_id)
+        || label_activation != Some(expected_activation.as_str())
+        || label_state != Some(identity.state_token)
+        || label_repository != Some(identity.repository_id)
+        || label_repository_identity != Some(identity.repository_identity)
     {
         return Err(Error::TerminalOwnershipMismatch {
             terminal: terminal.to_owned(),
-            detail: "the terminal does not carry this Task activation's Usine labels".to_owned(),
+            detail: "the terminal does not carry this state, Repository, and activation".to_owned(),
         });
     }
 
@@ -269,17 +312,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terminal_names_are_deterministic_and_hc_safe() {
-        assert_eq!(terminal_name("task-1", 3), "usine-task-1-3");
-        let long = terminal_name(&"a".repeat(128), 12);
+    fn terminal_names_are_deterministic_and_scope_bound() {
+        let first = terminal_name(Path::new("/state/a"), "repo", "task-1", 3);
+        assert!(first.len() <= MAX_TERMINAL_NAME);
+        assert_eq!(
+            first,
+            terminal_name(Path::new("/state/a"), "repo", "task-1", 3)
+        );
+        assert_ne!(
+            first,
+            terminal_name(Path::new("/state/b"), "repo", "task-1", 3)
+        );
+        assert_ne!(
+            first,
+            terminal_name(Path::new("/state/a"), "other", "task-1", 3)
+        );
+        assert_ne!(
+            first,
+            terminal_name(Path::new("/state/a"), "repo", "task-2", 3)
+        );
+        assert_ne!(
+            first,
+            terminal_name(Path::new("/state/a"), "repo", "task-1", 4)
+        );
+        let long = terminal_name(Path::new("/state/a"), "repo", &"a".repeat(128), 12);
         assert!(long.len() <= MAX_TERMINAL_NAME);
-        assert_eq!(long, terminal_name(&"a".repeat(128), 12));
-        let upper = terminal_name("Task.One", 1);
-        assert!(upper.len() <= MAX_TERMINAL_NAME);
-        assert!(upper.bytes().all(|byte| byte.is_ascii_lowercase()
+        assert!(long.bytes().all(|byte| byte.is_ascii_lowercase()
             || byte.is_ascii_digit()
             || byte == b'-'
             || byte == b'_'));
-        assert_ne!(terminal_name("Task.One", 1), terminal_name("task-one", 1));
+    }
+
+    #[test]
+    fn maximum_state_token_is_bounded() {
+        let token = state_token(Path::new("/state/a"));
+        assert_eq!(token.len(), 16);
+        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 }

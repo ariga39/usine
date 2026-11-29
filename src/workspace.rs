@@ -77,7 +77,7 @@ pub fn prepare_writer(
     Ok(())
 }
 
-pub fn freeze(task_id: &str, activation: i64, worktree: &Path, base_sha: &str) -> Result<String> {
+pub fn freeze(task_id: &str, worktree: &Path, base_sha: &str) -> Result<String> {
     let status = git(
         worktree,
         "inspect candidate worktree",
@@ -117,20 +117,24 @@ pub fn freeze(task_id: &str, activation: i64, worktree: &Path, base_sha: &str) -
             candidate_sha: candidate,
         });
     }
-    let reference = candidate_ref(task_id, activation);
-    git(
+    let reference = candidate_ref(&candidate);
+    if let Err(error) = git(
         worktree,
         "retain candidate",
         &["update-ref", &reference, &candidate],
-    )?;
+    ) {
+        return Err(Error::CandidateRetainFailed {
+            candidate_sha: candidate,
+            detail: error.to_string(),
+        });
+    }
     Ok(candidate)
 }
 
-/// A deterministic, task-owned ref that keeps the Candidate object reachable
-/// after its writer worktree is removed.
-pub fn candidate_ref(task_id: &str, activation: i64) -> String {
-    let encoded: String = task_id.bytes().map(|byte| format!("{byte:02x}")).collect();
-    format!("refs/usine/candidates/{encoded}/{activation}")
+/// A ref pinned by the full Candidate SHA, keeping the object reachable after
+/// its writer worktree is removed.
+pub fn candidate_ref(candidate_sha: &str) -> String {
+    format!("refs/usine/candidates/{candidate_sha}")
 }
 
 pub fn run_checks(
@@ -198,11 +202,12 @@ pub fn run_checks(
             project_check,
             &checkout,
         )?;
+        verify_checkout_unchanged(&checkout, candidate_sha, "project")?;
         let project_passed = project.status == CheckStatus::Passed;
         results.push(project);
         if project_passed {
             for check in &repository.acceptance_checks {
-                results.push(run_one(
+                let result = run_one(
                     &context,
                     CheckKind::Acceptance,
                     &check.id,
@@ -211,7 +216,9 @@ pub fn run_checks(
                         timeout_ms: check.timeout_ms,
                     },
                     &checkout,
-                )?);
+                )?;
+                verify_checkout_unchanged(&checkout, candidate_sha, &check.id)?;
+                results.push(result);
             }
         }
         Ok(results)
@@ -222,6 +229,28 @@ pub fn run_checks(
         (Ok(_), Err(error)) => Err(error),
         (Err(error), _) => Err(error),
     }
+}
+
+fn verify_checkout_unchanged(checkout: &Path, candidate_sha: &str, name: &str) -> Result<()> {
+    let head = git(checkout, "verify check candidate", &["rev-parse", "HEAD"])?;
+    if head.trim() != candidate_sha {
+        return Err(Error::CheckModifiedCandidate(format!(
+            "{name} changed HEAD to {}",
+            head.trim()
+        )));
+    }
+    let status = git(
+        checkout,
+        "verify check tracked state",
+        &["status", "--porcelain", "--untracked-files=no"],
+    )?;
+    if !status.is_empty() {
+        return Err(Error::CheckModifiedCandidate(format!(
+            "{name} changed tracked files: {}",
+            status.chars().take(2000).collect::<String>()
+        )));
+    }
+    Ok(())
 }
 
 struct CheckContext<'a> {

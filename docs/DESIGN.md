@@ -42,16 +42,19 @@ default. The full command, schema examples, and error codes are in
 `task activate` prepares `<state>/workspaces/<task>/<activation>` from the
 registered base SHA, writes a read-only task brief under the state directory,
 passes its absolute path in the prompt, and starts one host-selected native CLI
-through `hc run --bg --no-parent`. The terminal has a deterministic name
-(`usine-<task-id>-<activation>`, bounded and hashed when necessary) and Usine
-labels. The brief does not overwrite a project-owned file or change shared Git
+through `hc run --bg --no-parent`. The terminal has a deterministic name bounded
+to 32 characters, derived from one hash of the canonical state directory,
+Repository, Task, and activation plus a short task prefix. Usine labels carry the
+full state token, Repository identity, Task, and activation for cleanup. The brief does not overwrite a project-owned file or change shared Git
 configuration. The worker receives an isolated home and XDG roots under the state
 directory plus only portable values and credential-free Git settings. Host checks
 use a separate empty home under the state directory. Neither environment
 inherits the host `HOME` or XDG configuration, so default `gh` discovery cannot
 see host account credentials. Checks receive only the host rustup toolchain
-location (explicit `RUSTUP_HOME` or existing `$HOME/.rustup`); Cargo
-configuration and credentials stay in the isolated check home. A host-selected implementer may read provider
+location (explicit `RUSTUP_HOME` or existing `$HOME/.rustup`), also provided to
+workers so cargo/rustc shims resolve; Cargo configuration and credentials stay
+in the isolated check home. Workers receive a neutral credential-free commit
+identity instead of host/global Git settings. A host-selected implementer may read provider
 settings only through what its own program provisions, such as a wrapper that
 sets a provider home; Usine forwards no host provider or Forge configuration.
 The Implementer command comes from `USINE_IMPLEMENTER`; it is a JSON
@@ -65,11 +68,13 @@ native CLI sandbox remains the worker sandbox.
 `task settle` treats `hc wait` as an observation only. After the terminal stops,
 Usine removes its own labeled terminal, requires a clean worktree, reads `HEAD`,
 rejects an unchanged base SHA as an empty run, verifies descent from the base,
-retains the Candidate under a task-owned `refs/usine/candidates/...` ref, and
-records the exact SHA. It then creates a disposable detached checkout at that
+retains the Candidate under `refs/usine/candidates/<full-candidate-sha>` and
+records the exact SHA; a ref failure preserves the only candidate worktree. It then creates a disposable detached checkout at that
 Candidate, runs the Repository `projectCheck`, runs `acceptanceChecks` only after
 the project check passes, reads check logs through a capped byte limit, stores
-bounded outputs, and removes the checkout. A timed-out check's process group is
+bounded outputs, and verifies `HEAD` and tracked files against the Candidate
+between commands so later checks cannot consume earlier tracked changes. It then
+removes the checkout. A timed-out check's process group is
 stopped before checkout removal. Failed
 checks leave the Task at `candidate`; passed checks move it to `checked`.
 Activation startup and cancel/cleanup share a real per-task lock; it is not held

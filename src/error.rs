@@ -78,7 +78,12 @@ pub enum Error {
         base_sha: String,
         candidate_sha: String,
     },
+    CandidateRetainFailed {
+        candidate_sha: String,
+        detail: String,
+    },
     ChecksFailed(String),
+    CheckModifiedCandidate(String),
     ActivationTimeout {
         task_id: String,
         seconds: u64,
@@ -119,7 +124,9 @@ impl Error {
             Self::DirtyWorktree(_) => "dirty_worktree",
             Self::EmptyCandidate { .. } => "empty_candidate",
             Self::CandidateNotDescendant { .. } => "candidate_not_descendant",
+            Self::CandidateRetainFailed { .. } => "candidate_retain_failed",
             Self::ChecksFailed(_) => "checks_failed",
+            Self::CheckModifiedCandidate(_) => "check_modified_candidate",
             Self::ActivationTimeout { .. } => "activation_timeout",
             Self::ImplementerUnavailable(_) => "implementer_unavailable",
         }
@@ -243,12 +250,23 @@ impl fmt::Display for Error {
                 formatter,
                 "candidate {candidate_sha} does not descend from base {base_sha}"
             ),
+            Self::CandidateRetainFailed {
+                candidate_sha,
+                detail,
+            } => write!(
+                formatter,
+                "candidate {candidate_sha} was not retained by a task ref: {detail}"
+            ),
             Self::ChecksFailed(task_id) => {
                 write!(
                     formatter,
                     "one or more host checks failed for task {task_id}"
                 )
             }
+            Self::CheckModifiedCandidate(detail) => write!(
+                formatter,
+                "a host check changed the frozen Candidate checkout: {detail}"
+            ),
             Self::ActivationTimeout { task_id, seconds } => write!(
                 formatter,
                 "task {task_id} activation exceeded {seconds} seconds"
