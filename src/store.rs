@@ -2,7 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 
 use crate::error::{Error, Result};
@@ -111,19 +111,20 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
 }
 
 /// Register a canonical common Git directory and return its durable identity.
-pub fn register_repository(connection: &Connection, common_dir: &str) -> Result<Repository> {
-    connection.execute(
+pub fn register_repository(connection: &mut Connection, common_dir: &str) -> Result<Repository> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
         "INSERT INTO repositories (common_dir) VALUES (?1) \
          ON CONFLICT(common_dir) DO NOTHING",
         [common_dir],
     )?;
-    connection
-        .query_row(
-            "SELECT id, common_dir FROM repositories WHERE common_dir = ?1",
-            [common_dir],
-            repository_row,
-        )
-        .map_err(Error::from)
+    let repository = transaction.query_row(
+        "SELECT id, common_dir FROM repositories WHERE common_dir = ?1",
+        [common_dir],
+        repository_row,
+    )?;
+    transaction.commit()?;
+    Ok(repository)
 }
 
 pub fn get_repository(connection: &Connection, id: i64) -> Result<Repository> {
@@ -146,26 +147,30 @@ fn repository_row(row: &Row<'_>) -> rusqlite::Result<Repository> {
 
 /// Validate and persist one admitted Task.
 pub fn admit_task(
-    connection: &Connection,
+    connection: &mut Connection,
     repository_id: i64,
     base_sha: &str,
     acceptance: Vec<String>,
 ) -> Result<Task> {
     validate_base_sha(base_sha)?;
     let acceptance = normalize_acceptance(acceptance)?;
-    get_repository(connection, repository_id)?;
+    let stored_acceptance = serde_json::to_string(&acceptance)?;
 
-    connection.execute(
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    get_repository(&transaction, repository_id)?;
+    transaction.execute(
         "INSERT INTO tasks (repository_id, base_sha, acceptance, status) \
          VALUES (?1, ?2, ?3, ?4)",
         params![
             repository_id,
             base_sha,
-            serde_json::to_string(&acceptance)?,
+            stored_acceptance,
             TaskStatus::Admitted.as_str()
         ],
     )?;
-    get_task(connection, connection.last_insert_rowid())
+    let task = get_task(&transaction, transaction.last_insert_rowid())?;
+    transaction.commit()?;
+    Ok(task)
 }
 
 fn validate_base_sha(base_sha: &str) -> Result<()> {
@@ -206,17 +211,20 @@ pub fn get_task(connection: &Connection, id: i64) -> Result<Task> {
 }
 
 /// Cancel a queued (admitted) Task and return its new durable state.
-pub fn cancel_task(connection: &Connection, id: i64) -> Result<Task> {
-    let task = get_task(connection, id)?;
+pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, id)?;
     if task.status == TaskStatus::Cancelled {
         return Err(Error::conflict(format!("task {id} is already cancelled")));
     }
 
-    connection.execute(
+    transaction.execute(
         "UPDATE tasks SET status = ?1 WHERE id = ?2",
         params![TaskStatus::Cancelled.as_str(), id],
     )?;
-    get_task(connection, id)
+    let task = get_task(&transaction, id)?;
+    transaction.commit()?;
+    Ok(task)
 }
 
 struct StoredTask {

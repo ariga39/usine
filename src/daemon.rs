@@ -165,12 +165,12 @@ struct AppState {
 }
 
 impl AppState {
-    fn with<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let connection = self
+    fn with<T>(&self, operation: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut connection = self
             .connection
             .lock()
             .map_err(|_| Error::internal("database lock is poisoned"))?;
-        operation(&connection)
+        operation(&mut connection)
     }
 }
 
