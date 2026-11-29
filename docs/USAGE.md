@@ -1,8 +1,8 @@
-# Usine Rust v2 usage (R1-1)
+# Usine Rust v2 usage (R1-2)
 
-This guide covers the R1-1 slice: local Repository registration and Task
-admission on a new Rust SQLite database. R1-1 does not create worktrees, start
-`hc`, call GitHub, review code, merge, or advance a Task beyond `admitted`.
+This guide covers the R1-2 slice: local Repository registration, Task admission,
+and one isolated Implementer activation on a new Rust SQLite database. R1-2 does
+not call GitHub, review code, deliver, merge, or migrate TypeScript data.
 
 ## Build
 
@@ -35,6 +35,11 @@ so SQLite resolves its own hot journal before the schema is verified. The
 TypeScript file beside it is not opened, so its bytes and journal mode remain
 untouched. The binary does not change journal mode.
 
+An R1-1 database at the fixed leaf with schema version 1 upgrades in place to
+version 2; its Repository and Task rows are preserved. Unrecognized or newer
+schemas are rejected rather than migrated, and unpublished intermediate schemas
+have no compatibility path.
+
 Use a separate state directory for experiments:
 
 ```sh
@@ -49,9 +54,26 @@ export USINE_STATE_DIR="$PWD/.tmp/usine-v2-state"
   "path": "/absolute/path/to/usine",
   "owner": "ariga39",
   "name": "usine",
-  "baseBranch": "main"
+  "baseBranch": "main",
+  "projectCheck": {
+    "command": "cargo test --locked",
+    "timeoutMs": 600000
+  },
+  "acceptanceChecks": [
+    {
+      "id": "help",
+      "command": "cargo run -- --help",
+      "timeoutMs": 120000
+    }
+  ]
 }
 ```
+
+`projectCheck` and `acceptanceChecks` are optional at registration so an R1-1
+Repository remains readable, but `task activate` requires a `projectCheck`.
+Check commands are nonblank strings bounded to 4096 bytes; each timeout is
+positive and at most 24 hours. Acceptance identifiers must be unique safe
+identifiers. Registration facts, including check configuration, are immutable.
 
 ```sh
 usine repository register repository.json
@@ -90,18 +112,84 @@ the existing Task, while different facts fail with `task_conflict`.
 ### Exact SHA
 
 `baseSha` must be exactly 40 lowercase hexadecimal characters. Abbreviations,
-uppercase hex, and non-hex values fail with `invalid_task_contract`. Later
-slices compare Candidate, check, review, and delivery facts to this complete
-SHA.
+uppercase hex, and non-hex values fail with `invalid_task_contract`. Candidate
+and check facts use the same complete SHA shape; later slices add review and
+delivery facts.
 
 ### One writer per Repository
 
 Admission reserves the Repository writer lease in the same SQLite transaction
 that inserts the Task. A second Task for the same Repository fails with
-`repository_busy` until a later slice provides a legal terminal transition.
-Different Repositories can hold leases concurrently. Concurrent processes
-serialize on an immediate transaction and a unique lease row; this does not
-require changing the database journal mode.
+`repository_busy`. R1-2 keeps the lease after a checked Candidate; R1-3 owns
+delivery and terminal release. Different Repositories can hold leases
+concurrently. Concurrent processes serialize on an immediate transaction and a
+unique lease row; this does not require changing the database journal mode.
+
+## Activate an Implementer
+
+The host selects one native Implementer CLI. There is no built-in default,
+model, provider profile, or fallback. Supply a JSON document in
+`USINE_IMPLEMENTER`:
+
+```sh
+export USINE_IMPLEMENTER='{
+  "program": "codex",
+  "args": [
+    "exec",
+    "-p", "<host-profile>",
+    "--sandbox", "workspace-write",
+    "--cd", "{worktree}",
+    "{prompt}"
+  ]
+}'
+```
+
+`program` is resolved from `PATH` unless it contains a path separator. Both
+`{worktree}` and `{prompt}` must appear in `args`. The arguments must declare
+`--sandbox workspace-write` (or `-s workspace-write`); a command that selects
+`danger-full-access` or disables the sandbox is refused with
+`implementer_unavailable` before a terminal starts. The profile and model remain
+host configuration and are not recorded by Usine.
+
+```sh
+usine task activate task-1
+usine task settle task-1 --timeout 3600
+usine task cancel task-1
+```
+
+`task activate` prepares an isolated detached worktree from the Task base SHA,
+writes a read-only `brief.md` that Git excludes, and starts
+`hc run --bg --no-parent` with:
+
+- a deterministic name `usine-<task-id>-<activation>`, bounded to 32 characters
+  and hashed when the identifier is too long;
+- labels `usine=implementer`, `usine-task`, `usine-activation`, and
+  `usine-repository`;
+- only `PATH`, `HOME`, user, locale, temporary-directory, XDG, and Rust/Cargo
+  values, plus `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and
+  `GIT_TERMINAL_PROMPT=0`.
+
+Forge tokens, SSH agents, Git askpass helpers, and Usine's own configuration are
+not passed to the worker or to host checks.
+
+`task settle` waits on `hc wait` as an observation only. It then removes its own
+labeled terminal and requires a clean worktree. A clean `HEAD` equal to the base
+SHA is rejected with `empty_candidate`; an uncommitted worktree fails with
+`dirty_worktree`; a non-descendant fails with `candidate_not_descendant`. The
+accepted commit is stored as the exact Candidate SHA.
+
+Checks run in a disposable detached checkout at that exact SHA, not in the
+writer worktree. `projectCheck` runs first. `acceptanceChecks` run in registration
+order only when the project check passes. Each command runs under the same
+credential-free environment with its registered timeout; stdout and stderr are
+stored bounded to 16,384 characters. A passing project check and all acceptance
+checks move the Task to `checked`. Any failing or timed-out check leaves it at
+`candidate` and `task settle` exits with `checks_failed`.
+
+`task cancel` stops and removes the current activation terminal and its
+worktree. It refuses to touch a terminal unless all Usine activation labels
+match. Starting the next activation also reclaims the previous terminal and
+worktree.
 
 ## Machine-readable output
 
@@ -134,6 +222,20 @@ when `--json` is present; they are not JSON command results.
 | `unrecognized_database` | The fixed leaf has a foreign or WIP schema. |
 | `database_version` | The schema version is newer than this binary supports. |
 | `state_directory_unavailable` | No state directory is available from `--state-dir`, `USINE_STATE_DIR`, `XDG_STATE_HOME`, or `HOME`. |
+| `checks_not_configured` | The Repository has no `projectCheck`; activation cannot start. |
+| `implementer_unavailable` | `USINE_IMPLEMENTER` is missing, invalid, unresolved, or lacks the native write sandbox. |
+| `not_git_repository` | The registered path is not the root of a usable Git repository. |
+| `git_error` | A Git command failed. |
+| `hc_error` | An `hc` command failed. |
+| `terminal_ownership_mismatch` | A named terminal does not carry this Task activation's Usine labels. |
+| `activation_not_found` | The Task has no activation. |
+| `activation_running` | The Task already has a preparing or running activation. |
+| `no_running_activation` | `task settle` found no running activation. |
+| `dirty_worktree` | The Implementer left uncommitted changes. |
+| `empty_candidate` | The Implementer produced no commit beyond the base SHA. |
+| `candidate_not_descendant` | The Implementer commit does not descend from the base SHA. |
+| `checks_failed` | A host check failed or timed out. |
+| `activation_timeout` | `task settle --timeout` expired; the terminal was reclaimed. |
 | `io_error` | A file or directory operation failed. |
 | `database_error` | SQLite reported a failure. |
 | `corrupt_state` | Persisted rows do not match the stored contract. |
@@ -149,5 +251,8 @@ cargo test --locked
 The test suite covers registration and views, Task admission and views, exact
 SHA rejection, same-Repository lease rejection, idempotent resubmission,
 concurrent admission by multiple connections in one process, adjacent legacy
-database isolation, schema rejection, and v2 hot-journal recovery. CI runs the
-same commands on every pull request.
+database isolation, schema rejection, R1-1 schema upgrade, v2 hot-journal
+recovery, clean Candidate freeze, empty and dirty run rejection,
+credential-free worker execution, exact-SHA checkouts, host check results,
+cancellation, and terminal reclamation. CI runs the same commands on every pull
+request.

@@ -431,7 +431,7 @@ fn refuses_a_newer_schema_version() {
     {
         let connection = Connection::open(&harness.database).expect("newer database");
         connection
-            .pragma_update(None, "user_version", 2)
+            .pragma_update(None, "user_version", 3)
             .expect("newer schema version");
     }
     let bytes_before = fs::read(&harness.database).expect("newer bytes");
@@ -535,6 +535,67 @@ fn concurrent_first_opens_initialize_one_schema() {
     for worker in workers {
         assert_eq!(worker.join().expect("worker").expect("open"), 2);
     }
+}
+
+#[test]
+fn upgrades_an_r1_1_database_to_the_r1_2_schema() {
+    let harness = Harness::new();
+    fs::create_dir_all(harness.database.parent().expect("database parent"))
+        .expect("database parent");
+    {
+        let connection = Connection::open(&harness.database).expect("r1-1 database");
+        connection
+            .execute_batch(
+                "CREATE TABLE repositories (\
+                     id TEXT PRIMARY KEY,\
+                     path TEXT NOT NULL UNIQUE,\
+                     owner TEXT NOT NULL,\
+                     name TEXT NOT NULL,\
+                     base_branch TEXT NOT NULL,\
+                     registered_at_ms INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE tasks (\
+                     id TEXT PRIMARY KEY,\
+                     repository_id TEXT NOT NULL REFERENCES repositories(id),\
+                     base_sha TEXT NOT NULL,\
+                     contract_json TEXT NOT NULL,\
+                     status TEXT NOT NULL,\
+                     admitted_at_ms INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE repository_leases (\
+                     repository_id TEXT PRIMARY KEY REFERENCES repositories(id),\
+                     task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),\
+                     acquired_at_ms INTEGER NOT NULL\
+                 );\
+                 CREATE INDEX tasks_by_repository ON tasks(repository_id);\
+                 INSERT INTO repositories \
+                     (id, path, owner, name, base_branch, registered_at_ms) \
+                     VALUES ('alpha', '/tmp/alpha', 'acme', 'alpha', 'main', 1);\
+                 PRAGMA user_version = 1;",
+            )
+            .expect("r1-1 schema");
+    }
+
+    let output = harness.run(&["--json", "repository", "list"]);
+    assert_success(&output);
+    let repositories = stdout_json(&output);
+    assert_eq!(repositories[0]["id"], "alpha");
+    assert!(repositories[0]["projectCheck"].is_null());
+    assert_eq!(repositories[0]["acceptanceChecks"], json!([]));
+
+    let connection = Connection::open(&harness.database).expect("upgraded database");
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("schema version");
+    assert_eq!(version, 2);
+    let activations: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'task_activations'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("activation table");
+    assert_eq!(activations, 1);
 }
 
 #[test]

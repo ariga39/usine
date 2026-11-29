@@ -7,18 +7,22 @@ through isolated implementation, project checks, independent exact-SHA review,
 and credential-scoped GitHub delivery. Durable facts—not agent prose, hooks, or
 process state—decide lifecycle and completion.
 
-The active implementation is the Rust v2 R1-1 slice in [`src/`](src/): one
+The active implementation is the Rust v2 R1-2 slice in [`src/`](src/): one
 `usine` binary with its own SQLite database. It registers and views
-Repositories, admits and views Tasks, validates full lowercase commit SHAs, and
-holds one writer lease per Repository. The TypeScript tree under `apps/` and
-`packages/` is reference for later slices; the Rust binary never opens its
-`usine.sqlite` database.
+Repositories, admits and views Tasks, validates full lowercase commit SHAs,
+holds one writer lease per Repository, and runs one isolated Implementer
+activation. An activation prepares a detached worktree and read-only
+`brief.md`, starts a host-selected native CLI through `hc`, observes only the
+terminal state, freezes a clean descendant commit as the exact Candidate SHA,
+runs host checks in a separate exact-SHA checkout, and reclaims the terminal.
+The TypeScript tree under `apps/` and `packages/` is reference for later slices;
+the Rust binary never opens its `usine.sqlite` database.
 
 The design authorities are [DESIGN](docs/DESIGN.md) and
 [DECISIONS](docs/DECISIONS.md). [USAGE](docs/USAGE.md) owns the current CLI
 surface. [DEVELOPMENT](docs/DEVELOPMENT.md) and
 [the agent quickstart](docs/AGENT_QUICKSTART.md) retain the TypeScript-era
-protocol as reference and are not the R1-1 build path. GitHub Issues authorize
+protocol as reference and are not the R1-2 build path. GitHub Issues authorize
 individual outcomes. Repo skills under `.agents/skills/` are on-demand methods,
 never competing authority.
 

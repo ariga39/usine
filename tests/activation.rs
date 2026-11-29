@@ -78,7 +78,7 @@ impl Harness {
             .env("GITHUB_TOKEN", "forge-secret-2")
             .env("SSH_AUTH_SOCK", "/tmp/agent.sock")
             .env("GIT_ASKPASS", "/tmp/askpass")
-            .env_remove("USINE_V2_DB")
+            .env_remove("USINE_STATE_DIR")
             .env_remove("XDG_STATE_HOME");
         command
     }

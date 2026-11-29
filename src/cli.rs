@@ -1,4 +1,4 @@
-//! Command-line surface for the R1-1 durable slice.
+//! Command-line surface for the R1-2 durable and activation slice.
 
 use std::fs;
 use std::io::{self, Write};
@@ -19,7 +19,7 @@ use crate::store;
 #[command(
     name = "usine",
     version,
-    about = "Usine local delivery coordinator (Rust v2, R1-1 slice)"
+    about = "Usine local delivery coordinator (Rust v2, R1-2 slice)"
 )]
 pub struct Cli {
     /// State directory containing the fixed usine-v2.sqlite3 file.
