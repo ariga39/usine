@@ -66,12 +66,17 @@ fn fnv1a32(bytes: &[u8]) -> u32 {
     hash
 }
 
+pub struct ImplementerRun<'a> {
+    pub terminal: &'a str,
+    pub worktree: &'a Path,
+    pub worker_home: &'a Path,
+    pub repository_id: &'a str,
+    pub task_id: &'a str,
+    pub activation: i64,
+}
+
 pub fn run_implementer(
-    terminal: &str,
-    worktree: &Path,
-    repository_id: &str,
-    task_id: &str,
-    activation: i64,
+    run: &ImplementerRun<'_>,
     program: &Path,
     arguments: &[OsString],
 ) -> Result<()> {
@@ -82,20 +87,22 @@ pub fn run_implementer(
         .arg("--json")
         .arg("--no-parent")
         .arg("--name")
-        .arg(terminal)
+        .arg(run.terminal)
         .arg("--cwd")
-        .arg(worktree)
+        .arg(run.worktree)
         .arg("--label")
         .arg(format!("{LABEL_OWNER}={LABEL_OWNER_VALUE}"))
         .arg("--label")
-        .arg(format!("{LABEL_TASK}={task_id}"))
+        .arg(format!("{LABEL_TASK}={}", run.task_id))
         .arg("--label")
-        .arg(format!("{LABEL_ACTIVATION}={activation}"))
+        .arg(format!("{LABEL_ACTIVATION}={}", run.activation))
         .arg("--label")
-        .arg(format!("{LABEL_REPOSITORY}={repository_id}"))
+        .arg(format!("{LABEL_REPOSITORY}={}", run.repository_id))
         .arg("--")
         .arg("/usr/bin/env");
-    for argument in environment::env_command_arguments() {
+    for argument in
+        environment::env_command_arguments(&environment::isolated_values(run.worker_home))
+    {
         command.arg(argument);
     }
     command.arg(program);
@@ -117,10 +124,10 @@ pub fn run_implementer(
         detail: "hc returned no readable JSON".to_owned(),
     })?;
     if let Some(name) = value.get("name").and_then(Value::as_str) {
-        if name != terminal {
+        if name != run.terminal {
             return Err(Error::Herdr {
                 action: "run",
-                detail: format!("hc reported terminal {name} instead of {terminal}"),
+                detail: format!("hc reported terminal {name} instead of {}", run.terminal),
             });
         }
     }

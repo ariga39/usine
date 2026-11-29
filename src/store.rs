@@ -75,16 +75,32 @@ pub fn register_repository(
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(existing) = repository_by_id(&transaction, &input.id)? {
-        let same = existing.repository.path == canonical
+        let same_identity = existing.repository.path == canonical
             && existing.repository.owner == input.owner
             && existing.repository.name == input.name
-            && existing.repository.base_branch == input.base_branch
-            && existing.repository.project_check == input.project_check
+            && existing.repository.base_branch == input.base_branch;
+        let same_checks = existing.repository.project_check == input.project_check
             && existing.repository.acceptance_checks == input.acceptance_checks;
-        if same {
+        if same_identity && same_checks {
             transaction.commit()?;
             return Ok(RegistrationOutcome {
                 repository: existing,
+                created: false,
+            });
+        }
+        let previously_unconfigured = existing.repository.project_check.is_none()
+            && existing.repository.acceptance_checks.is_empty();
+        if same_identity && previously_unconfigured && input.project_check.is_some() {
+            transaction.execute(
+                "UPDATE repositories SET project_check_json = ?1, acceptance_checks_json = ?2 \
+                 WHERE id = ?3",
+                params![&project_check_json, &acceptance_checks_json, input.id],
+            )?;
+            let repository = repository_by_id(&transaction, &input.id)?
+                .ok_or_else(|| Error::RepositoryNotFound(input.id.clone()))?;
+            transaction.commit()?;
+            return Ok(RegistrationOutcome {
+                repository,
                 created: false,
             });
         }
@@ -112,8 +128,8 @@ pub fn register_repository(
             input.owner,
             input.name,
             input.base_branch,
-            project_check_json,
-            acceptance_checks_json,
+            &project_check_json,
+            &acceptance_checks_json,
             registered_at_ms
         ],
     )?;
@@ -366,11 +382,16 @@ where
 
 pub fn mark_activation_running(connection: &Connection, task_id: &str, number: i64) -> Result<()> {
     let updated = connection.execute(
-        "UPDATE task_activations SET status = ?1, error = NULL WHERE task_id = ?2 AND activation = ?3",
-        params![ActivationStatus::Running.as_str(), task_id, number],
+        "UPDATE task_activations SET status = ?1, error = NULL          WHERE task_id = ?2 AND activation = ?3 AND status = ?4",
+        params![
+            ActivationStatus::Running.as_str(),
+            task_id,
+            number,
+            ActivationStatus::Preparing.as_str()
+        ],
     )?;
     if updated != 1 {
-        return Err(Error::ActivationNotFound(task_id.to_owned()));
+        return Err(Error::ActivationStateChanged(task_id.to_owned()));
     }
     Ok(())
 }
@@ -383,17 +404,17 @@ pub fn record_candidate(
 ) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let updated = transaction.execute(
-        "UPDATE task_activations SET status = ?1, candidate_sha = ?2, error = NULL \
-         WHERE task_id = ?3 AND activation = ?4",
+        "UPDATE task_activations SET status = ?1, candidate_sha = ?2, error = NULL          WHERE task_id = ?3 AND activation = ?4 AND status = ?5",
         params![
             ActivationStatus::Candidate.as_str(),
             candidate_sha,
             task_id,
-            number
+            number,
+            ActivationStatus::Running.as_str()
         ],
     )?;
     if updated != 1 {
-        return Err(Error::ActivationNotFound(task_id.to_owned()));
+        return Err(Error::ActivationStateChanged(task_id.to_owned()));
     }
     transaction.execute(
         "UPDATE tasks SET status = ?1 WHERE id = ?2",
@@ -407,6 +428,7 @@ pub fn finish_activation(
     connection: &mut Connection,
     task_id: &str,
     number: i64,
+    expected: ActivationStatus,
     status: ActivationStatus,
     error: Option<&str>,
     task_status: Option<TaskStatus>,
@@ -414,12 +436,18 @@ pub fn finish_activation(
     let finished_at_ms = now_ms()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let updated = transaction.execute(
-        "UPDATE task_activations SET status = ?1, error = ?2, finished_at_ms = ?3 \
-         WHERE task_id = ?4 AND activation = ?5",
-        params![status.as_str(), error, finished_at_ms, task_id, number],
+        "UPDATE task_activations SET status = ?1, error = ?2, finished_at_ms = ?3          WHERE task_id = ?4 AND activation = ?5 AND status = ?6",
+        params![
+            status.as_str(),
+            error,
+            finished_at_ms,
+            task_id,
+            number,
+            expected.as_str()
+        ],
     )?;
     if updated != 1 {
-        return Err(Error::ActivationNotFound(task_id.to_owned()));
+        return Err(Error::ActivationStateChanged(task_id.to_owned()));
     }
     if let Some(task_status) = task_status {
         transaction.execute(
@@ -429,6 +457,58 @@ pub fn finish_activation(
     }
     transaction.commit()?;
     Ok(())
+}
+
+/// Claim the current active activation for cancellation in one transaction.
+/// The returned row is the terminal/worktree that this cancel owns.
+pub fn cancel_activation(connection: &mut Connection, task_id: &str) -> Result<Option<Activation>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut activation) = latest_activation(&transaction, task_id)? else {
+        transaction.commit()?;
+        return Ok(None);
+    };
+    if matches!(
+        activation.status,
+        ActivationStatus::Preparing | ActivationStatus::Running | ActivationStatus::Candidate
+    ) {
+        let finished_at_ms = now_ms()?;
+        let updated = transaction.execute(
+            "UPDATE task_activations SET status = ?1, error = ?2, finished_at_ms = ?3              WHERE task_id = ?4 AND activation = ?5 AND status = ?6",
+            params![
+                ActivationStatus::Cancelled.as_str(),
+                "cancelled",
+                finished_at_ms,
+                task_id,
+                activation.number,
+                activation.status.as_str()
+            ],
+        )?;
+        if updated != 1 {
+            return Err(Error::ActivationStateChanged(task_id.to_owned()));
+        }
+        activation.status = ActivationStatus::Cancelled;
+        activation.error = Some("cancelled".to_owned());
+        activation.finished_at_ms = Some(finished_at_ms);
+    }
+    transaction.commit()?;
+    Ok(Some(activation))
+}
+
+pub fn activation_by_number(
+    connection: &Connection,
+    task_id: &str,
+    number: i64,
+) -> Result<Option<Activation>> {
+    connection
+        .query_row(
+            "SELECT task_id, activation, terminal, worktree, base_sha, status, candidate_sha, \
+                    error, started_at_ms, finished_at_ms \
+             FROM task_activations WHERE task_id = ?1 AND activation = ?2",
+            params![task_id, number],
+            activation_from_sql,
+        )
+        .optional()
+        .map_err(Error::from)
 }
 
 pub fn insert_check_result(connection: &Connection, check: &CheckResult) -> Result<()> {

@@ -67,6 +67,7 @@ pub enum Error {
     },
     ActivationNotFound(String),
     ActivationRunning(String),
+    ActivationStateChanged(String),
     NoRunningActivation(String),
     DirtyWorktree(PathBuf),
     EmptyCandidate {
@@ -113,6 +114,7 @@ impl Error {
             Self::TerminalOwnershipMismatch { .. } => "terminal_ownership_mismatch",
             Self::ActivationNotFound(_) => "activation_not_found",
             Self::ActivationRunning(_) => "activation_running",
+            Self::ActivationStateChanged(_) => "activation_state_changed",
             Self::NoRunningActivation(_) => "no_running_activation",
             Self::DirtyWorktree(_) => "dirty_worktree",
             Self::EmptyCandidate { .. } => "empty_candidate",
@@ -215,6 +217,10 @@ impl fmt::Display for Error {
                     "task {task_id} already has a running implementer activation"
                 )
             }
+            Self::ActivationStateChanged(task_id) => write!(
+                formatter,
+                "task {task_id} activation changed concurrently; retry the command"
+            ),
             Self::NoRunningActivation(task_id) => {
                 write!(
                     formatter,

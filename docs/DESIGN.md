@@ -27,7 +27,7 @@ The durable facts are deliberately small:
 
 | Fact | Meaning and owner |
 |---|---|
-| Repository registration | Immutable identifier, canonical local path, `owner`/`name`, base branch, optional `projectCheck`, `acceptanceChecks`, and registration time. A repository identifier, path, and fact set are unique. |
+| Repository registration | Immutable identifier, canonical local path, `owner`/`name`, base branch, optional `projectCheck`, `acceptanceChecks`, and registration time. A repository identifier, path, and fact set are unique. An R1-1 registration with both check fields absent may set `projectCheck` and acceptance checks once without changing identity. |
 | Task contract | Immutable identifier, registered Repository, full lowercase 40-character base SHA, instructions, acceptance items, and non-goals. |
 | Writer lease | One row per Repository naming the admitted writer Task and acquisition time. It is reserved in the same immediate SQLite transaction as admission. |
 | Activation | One implementer attempt with a monotonic number, deterministic `hc` terminal name, worktree path, status, and optional exact Candidate SHA. |
@@ -45,28 +45,40 @@ passes its absolute path in the prompt, and starts one host-selected native CLI
 through `hc run --bg --no-parent`. The terminal has a deterministic name
 (`usine-<task-id>-<activation>`, bounded and hashed when necessary) and Usine
 labels. The brief does not overwrite a project-owned file or change shared Git
-configuration. The worker receives only the credential-free environment
-whitelist, including Git settings that disable global configuration and terminal
-prompts. The Implementer command comes from `USINE_IMPLEMENTER`; it
-is a JSON `{program, args}` document with `{worktree}` and `{prompt}`
-placeholders and must declare `--sandbox workspace-write`. Usine has no default
-implementer, model, or provider profile and does not fall back to another
-adapter. A command that omits the native write sandbox is refused before any
-terminal starts.
+configuration. The worker receives an isolated home and XDG roots under the state
+directory plus only portable values and credential-free Git settings. Host checks
+use a separate empty home under the state directory. Neither environment
+inherits the host `HOME` or XDG configuration, so default `gh` discovery cannot
+see host account credentials. A host-selected implementer may read provider
+settings only through what its own program provisions, such as a wrapper that
+sets a provider home; Usine forwards no host provider or Forge configuration.
+The Implementer command comes from `USINE_IMPLEMENTER`; it is a JSON
+`{program, args}` document with `{worktree}` and `{prompt}` placeholders and
+must declare `--sandbox workspace-write`. Usine has no default implementer,
+model, or provider profile and does not fall back to another adapter. A command
+that omits the native write sandbox is refused before any terminal starts. The
+trusted boundary is the local host account and the host-selected Implementer; the
+native CLI sandbox remains the worker sandbox.
 
 `task settle` treats `hc wait` as an observation only. After the terminal stops,
 Usine removes its own labeled terminal, requires a clean worktree, reads `HEAD`,
 rejects an unchanged base SHA as an empty run, verifies descent from the base,
-and records the exact Candidate SHA. It then creates a disposable detached
-checkout at that Candidate, runs the Repository `projectCheck`, runs
-`acceptanceChecks` only after the project check passes, stores bounded outputs,
-and removes the checkout. Failed checks leave the Task at `candidate`; passed
-checks move it to `checked`. `task cancel` reclaims the current terminal and
-worktree without touching any terminal whose Usine labels do not match.
+retains the Candidate under a task-owned `refs/usine/candidates/...` ref, and
+records the exact SHA. It then creates a disposable detached checkout at that
+Candidate, runs the Repository `projectCheck`, runs `acceptanceChecks` only after
+the project check passes, stores bounded outputs, and removes the checkout. A
+timed-out check's process group is stopped before checkout removal. Failed
+checks leave the Task at `candidate`; passed checks move it to `checked`.
+Activation transitions are fenced by durable status: a committed cancellation
+prevents a late activate or settle from recording running, candidate, or checked
+state. `task cancel` reclaims the current terminal and worktree without touching
+any terminal whose Usine labels do not match.
 
 The Rust state directory is selected by `--state-dir`, `USINE_STATE_DIR`, or the
-Usine XDG state root. Its fixed leaf is `<state-dir>/usine-v2.sqlite3`; there is
-no arbitrary database path. The TypeScript `usine.sqlite` beside it is never
+Usine XDG state root. It is created and canonicalized before any database,
+worktree, brief, or implementer path is derived, so a relative entry resolves
+once and reaches Git and `hc` as an absolute path. Its fixed leaf is
+`<state-dir>/usine-v2.sqlite3`; there is no arbitrary database path. The TypeScript `usine.sqlite` beside it is never
 opened. A symlink at the fixed leaf is rejected with `database_leaf_symlink`.
 One SQLite connection and an immediate transaction perform initialization,
 reject a foreign or WIP schema and a newer version, and let SQLite recover an

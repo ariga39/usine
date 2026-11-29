@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::db::now_ms;
@@ -76,7 +76,7 @@ pub fn prepare_writer(
     Ok(())
 }
 
-pub fn freeze(task_id: &str, worktree: &Path, base_sha: &str) -> Result<String> {
+pub fn freeze(task_id: &str, activation: i64, worktree: &Path, base_sha: &str) -> Result<String> {
     let status = git(
         worktree,
         "inspect candidate worktree",
@@ -104,7 +104,7 @@ pub fn freeze(task_id: &str, worktree: &Path, base_sha: &str) -> Result<String> 
         .arg("-C")
         .arg(worktree)
         .args(["merge-base", "--is-ancestor", base_sha, &candidate]);
-    environment::apply_credential_free(&mut ancestor);
+    environment::apply_host_git(&mut ancestor);
     let status = ancestor.output().map_err(|source| Error::Io {
         action: "verify candidate ancestry",
         path: "git".into(),
@@ -116,7 +116,20 @@ pub fn freeze(task_id: &str, worktree: &Path, base_sha: &str) -> Result<String> 
             candidate_sha: candidate,
         });
     }
+    let reference = candidate_ref(task_id, activation);
+    git(
+        worktree,
+        "retain candidate",
+        &["update-ref", &reference, &candidate],
+    )?;
     Ok(candidate)
+}
+
+/// A deterministic, task-owned ref that keeps the Candidate object reachable
+/// after its writer worktree is removed.
+pub fn candidate_ref(task_id: &str, activation: i64) -> String {
+    let encoded: String = task_id.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("refs/usine/candidates/{encoded}/{activation}")
 }
 
 pub fn run_checks(
@@ -129,6 +142,12 @@ pub fn run_checks(
     let Some(project_check) = repository.project_check.as_ref() else {
         return Err(Error::ChecksNotConfigured(repository.id.clone()));
     };
+    let check_home = state_root
+        .join("runtime")
+        .join("check-home")
+        .join(&task.id)
+        .join(activation.to_string());
+    environment::prepare_isolated_home(&check_home)?;
     let checkout = state_root.join("checkouts").join(format!(
         "{}-{activation}-{}",
         task.id,
@@ -163,12 +182,16 @@ pub fn run_checks(
         });
     }
 
+    let context = CheckContext {
+        task,
+        activation,
+        candidate_sha,
+        check_home: &check_home,
+    };
     let result: Result<Vec<CheckResult>> = (|| {
         let mut results = Vec::new();
         let project = run_one(
-            task,
-            activation,
-            candidate_sha,
+            &context,
             CheckKind::Project,
             "project",
             project_check,
@@ -179,9 +202,7 @@ pub fn run_checks(
         if project_passed {
             for check in &repository.acceptance_checks {
                 results.push(run_one(
-                    task,
-                    activation,
-                    candidate_sha,
+                    &context,
                     CheckKind::Acceptance,
                     &check.id,
                     &ProjectCheck {
@@ -202,20 +223,25 @@ pub fn run_checks(
     }
 }
 
-fn run_one(
-    task: &Task,
+struct CheckContext<'a> {
+    task: &'a Task,
     activation: i64,
-    candidate_sha: &str,
+    candidate_sha: &'a str,
+    check_home: &'a Path,
+}
+
+fn run_one(
+    context: &CheckContext<'_>,
     kind: CheckKind,
     name: &str,
     check: &ProjectCheck,
     checkout: &Path,
 ) -> Result<CheckResult> {
-    let output = run_command(checkout, check)?;
+    let output = run_command(checkout, check, context.check_home)?;
     Ok(CheckResult {
-        task_id: task.id.clone(),
-        activation,
-        candidate_sha: candidate_sha.to_owned(),
+        task_id: context.task.id.clone(),
+        activation: context.activation,
+        candidate_sha: context.candidate_sha.to_owned(),
         kind,
         name: name.to_owned(),
         command: check.command.clone(),
@@ -236,7 +262,7 @@ struct CommandOutput {
     duration_ms: i64,
 }
 
-fn run_command(checkout: &Path, check: &ProjectCheck) -> Result<CommandOutput> {
+fn run_command(checkout: &Path, check: &ProjectCheck, check_home: &Path) -> Result<CommandOutput> {
     let temporary = tempfile::tempdir().map_err(|source| Error::Io {
         action: "create check output directory",
         path: "temporary".into(),
@@ -263,7 +289,8 @@ fn run_command(checkout: &Path, check: &ProjectCheck) -> Result<CommandOutput> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
-    environment::apply_credential_free(&mut command);
+    environment::apply_isolated(&mut command, check_home);
+    configure_check_process_group(&mut command);
     let started = Instant::now();
     let mut child = command.spawn().map_err(|source| Error::Io {
         action: "start check",
@@ -290,8 +317,7 @@ fn run_command(checkout: &Path, check: &ProjectCheck) -> Result<CommandOutput> {
                 );
             }
             None if started.elapsed() >= timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_check_process_group(&mut child);
                 break (CheckStatus::TimedOut, None);
             }
             None => std::thread::sleep(CHECK_POLL),
@@ -315,6 +341,49 @@ fn run_command(checkout: &Path, check: &ProjectCheck) -> Result<CommandOutput> {
         stderr,
         duration_ms,
     })
+}
+
+#[cfg(unix)]
+fn configure_check_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_check_process_group(_: &mut Command) {}
+
+/// Stop the timed-out check and its ordinary process-group children before the
+/// disposable checkout is removed. This uses the OS process group rather than
+/// tracking a process tree.
+fn stop_check_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let group = child.id();
+        let group_argument = format!("-{group}");
+        let _ = Command::new("kill")
+            .args(["-KILL", "--"])
+            .arg(&group_argument)
+            .status();
+        let _ = child.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let alive = Command::new("kill")
+                .args(["-0", "--"])
+                .arg(&group_argument)
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 fn read_bounded(path: &Path) -> Result<String> {
@@ -451,7 +520,7 @@ fn set_read_only(path: &Path) -> Result<()> {
 fn git(repository: &Path, action: &'static str, arguments: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     command.arg("-C").arg(repository).args(arguments);
-    environment::apply_credential_free(&mut command);
+    environment::apply_host_git(&mut command);
     let output = command.output().map_err(|source| Error::Io {
         action,
         path: "git".into(),

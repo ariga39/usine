@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Barrier};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -538,10 +538,11 @@ fn concurrent_first_opens_initialize_one_schema() {
 }
 
 #[test]
-fn upgrades_an_r1_1_database_to_the_r1_2_schema() {
+fn upgrades_an_r1_1_database_and_allows_one_initial_check_configuration() {
     let harness = Harness::new();
-    fs::create_dir_all(harness.database.parent().expect("database parent"))
-        .expect("database parent");
+    let repository = harness.repository_path("alpha");
+    let canonical = fs::canonicalize(&repository).expect("canonical repository");
+    let canonical_text = canonical.to_str().expect("utf-8 path");
     {
         let connection = Connection::open(&harness.database).expect("r1-1 database");
         connection
@@ -567,13 +568,20 @@ fn upgrades_an_r1_1_database_to_the_r1_2_schema() {
                      task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),\
                      acquired_at_ms INTEGER NOT NULL\
                  );\
-                 CREATE INDEX tasks_by_repository ON tasks(repository_id);\
-                 INSERT INTO repositories \
-                     (id, path, owner, name, base_branch, registered_at_ms) \
-                     VALUES ('alpha', '/tmp/alpha', 'acme', 'alpha', 'main', 1);\
-                 PRAGMA user_version = 1;",
+                 CREATE INDEX tasks_by_repository ON tasks(repository_id);",
             )
             .expect("r1-1 schema");
+        connection
+            .execute(
+                "INSERT INTO repositories \
+                     (id, path, owner, name, base_branch, registered_at_ms) \
+                     VALUES ('alpha', ?1, 'acme', 'alpha', 'main', 1)",
+                params![canonical_text],
+            )
+            .expect("r1-1 repository");
+        connection
+            .pragma_update(None, "user_version", 1)
+            .expect("r1-1 version");
     }
 
     let output = harness.run(&["--json", "repository", "list"]);
@@ -582,6 +590,92 @@ fn upgrades_an_r1_1_database_to_the_r1_2_schema() {
     assert_eq!(repositories[0]["id"], "alpha");
     assert!(repositories[0]["projectCheck"].is_null());
     assert_eq!(repositories[0]["acceptanceChecks"], json!([]));
+    let registered_at_ms = repositories[0]["registeredAtMs"].clone();
+
+    let configured_document = harness.write_document(
+        "configure.json",
+        &json!({
+            "id": "alpha",
+            "path": canonical_text,
+            "owner": "acme",
+            "name": "alpha",
+            "baseBranch": "main",
+            "projectCheck": {
+                "command": "test -f configured",
+                "timeoutMs": 1000
+            },
+            "acceptanceChecks": [{
+                "id": "configured",
+                "command": "test -f configured",
+                "timeoutMs": 1000
+            }]
+        }),
+    );
+    let output = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        configured_document.to_str().expect("configured path"),
+    ]);
+    assert_success(&output);
+    let configured = stdout_json(&output);
+    assert_eq!(configured["projectCheck"]["command"], "test -f configured");
+    assert_eq!(configured["acceptanceChecks"][0]["id"], "configured");
+    assert_eq!(configured["path"], canonical_text);
+    assert_eq!(configured["registeredAtMs"], registered_at_ms);
+
+    let repeated = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        configured_document.to_str().expect("configured path"),
+    ]);
+    assert_success(&repeated);
+    assert_eq!(
+        stdout_json(&repeated)["projectCheck"]["command"],
+        "test -f configured"
+    );
+
+    let changed = harness.write_document(
+        "changed.json",
+        &json!({
+            "id": "alpha",
+            "path": canonical_text,
+            "owner": "acme",
+            "name": "alpha",
+            "baseBranch": "main",
+            "projectCheck": {
+                "command": "test -f changed",
+                "timeoutMs": 1000
+            },
+            "acceptanceChecks": []
+        }),
+    );
+    let output = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        changed.to_str().expect("changed path"),
+    ]);
+    assert_failure_code(&output, "repository_conflict");
+
+    let cleared = harness.write_document(
+        "cleared.json",
+        &json!({
+            "id": "alpha",
+            "path": canonical_text,
+            "owner": "acme",
+            "name": "alpha",
+            "baseBranch": "main"
+        }),
+    );
+    let output = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        cleared.to_str().expect("cleared path"),
+    ]);
+    assert_failure_code(&output, "repository_conflict");
 
     let connection = Connection::open(&harness.database).expect("upgraded database");
     let version: i64 = connection

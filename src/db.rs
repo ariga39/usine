@@ -141,14 +141,24 @@ pub fn database_path(state_dir: &Path) -> PathBuf {
     state_dir.join(DATABASE_FILE)
 }
 
-pub fn open(state_dir: &Path) -> Result<Connection> {
+/// Create and canonicalize the state directory before any path is derived from
+/// it. A relative `--state-dir` must not reach Git or an implementer cwd.
+pub fn prepare_state_dir(state_dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(state_dir).map_err(|source| Error::Io {
         action: "create state directory",
         path: state_dir.to_path_buf(),
         source,
     })?;
+    fs::canonicalize(state_dir).map_err(|source| Error::Io {
+        action: "canonicalize state directory",
+        path: state_dir.to_path_buf(),
+        source,
+    })
+}
 
-    let path = database_path(state_dir);
+pub fn open(state_dir: &Path) -> Result<Connection> {
+    let state_dir = prepare_state_dir(state_dir)?;
+    let path = database_path(&state_dir);
     reject_symlink_leaf(&path)?;
 
     let connection = Connection::open(&path)?;
@@ -324,6 +334,27 @@ mod tests {
         );
         assert_ne!(DATABASE_FILE, "usine.sqlite");
         assert_eq!(SCHEMA_VERSION, 2);
+    }
+
+    #[test]
+    fn relative_state_directory_is_canonicalized_before_use() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let relative = PathBuf::from(format!(
+            "target/usine-relative-state-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&relative);
+        let canonical = prepare_state_dir(&relative).expect("canonical state directory");
+        assert!(canonical.is_absolute());
+        assert_eq!(
+            canonical,
+            fs::canonicalize(&relative).expect("canonical relative path")
+        );
+        assert!(database_path(&canonical).is_absolute());
+        fs::remove_dir_all(&relative).expect("cleanup relative state");
     }
 
     #[test]

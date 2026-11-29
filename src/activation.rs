@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use serde::Deserialize;
 
+use crate::environment;
 use crate::error::{Error, Result};
 use crate::herdr;
 use crate::model::{ActivationStatus, CheckStatus, RepositoryView, TaskStatus, TaskView};
@@ -63,6 +64,23 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
         .join(task_id)
         .join(activation.number.to_string())
         .join("brief.md");
+    let worker_home = state_dir
+        .join("runtime")
+        .join("worker-home")
+        .join(task_id)
+        .join(activation.number.to_string());
+    if let Err(error) = environment::prepare_isolated_home(&worker_home) {
+        let _ = store::finish_activation(
+            connection,
+            task_id,
+            activation.number,
+            ActivationStatus::Preparing,
+            ActivationStatus::Failed,
+            Some(error.code()),
+            None,
+        );
+        return Err(error);
+    }
 
     if let Err(error) = workspace::prepare_writer(
         &repository_view.repository,
@@ -75,6 +93,7 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
             connection,
             task_id,
             activation.number,
+            ActivationStatus::Preparing,
             ActivationStatus::Failed,
             Some(error.code()),
             None,
@@ -90,6 +109,7 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
                 connection,
                 task_id,
                 activation.number,
+                ActivationStatus::Preparing,
                 ActivationStatus::Failed,
                 Some(error.code()),
                 None,
@@ -97,28 +117,33 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
             return Err(error);
         }
     };
-    if let Err(error) = herdr::run_implementer(
-        &activation.terminal,
-        &worktree,
-        &view.task.repository_id,
+    let run = herdr::ImplementerRun {
+        terminal: &activation.terminal,
+        worktree: &worktree,
+        worker_home: &worker_home,
+        repository_id: &view.task.repository_id,
         task_id,
-        activation.number,
-        &implementer.program,
-        &implementer.arguments,
-    ) {
+        activation: activation.number,
+    };
+    if let Err(error) = herdr::run_implementer(&run, &implementer.program, &implementer.arguments) {
         let _ = herdr::cleanup(&activation.terminal, task_id, activation.number);
         let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), &worktree);
         let _ = store::finish_activation(
             connection,
             task_id,
             activation.number,
+            ActivationStatus::Preparing,
             ActivationStatus::Failed,
             Some(error.code()),
             None,
         );
         return Err(error);
     }
-    store::mark_activation_running(connection, task_id, activation.number)?;
+    if let Err(error) = store::mark_activation_running(connection, task_id, activation.number) {
+        let _ = herdr::cleanup(&activation.terminal, task_id, activation.number);
+        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), &worktree);
+        return Err(error);
+    }
     store::get_task(connection, task_id)?.ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))
 }
 
@@ -151,18 +176,21 @@ pub fn settle(
                         Path::new(&repository_view.repository.path),
                         Path::new(&activation.worktree),
                     );
-                    let _ = store::finish_activation(
+                    return match store::finish_activation(
                         connection,
                         task_id,
                         activation.number,
+                        ActivationStatus::Running,
                         ActivationStatus::TimedOut,
                         Some("activation_timeout"),
                         None,
-                    );
-                    return Err(Error::ActivationTimeout {
-                        task_id: task_id.to_owned(),
-                        seconds: timeout_seconds.unwrap_or(0),
-                    });
+                    ) {
+                        Ok(()) => Err(Error::ActivationTimeout {
+                            task_id: task_id.to_owned(),
+                            seconds: timeout_seconds.unwrap_or(0),
+                        }),
+                        Err(error) => Err(error),
+                    };
                 }
                 (deadline - now).as_secs().clamp(1, 30)
             }
@@ -175,28 +203,47 @@ pub fn settle(
     }
 
     herdr::cleanup(&activation.terminal, task_id, activation.number)?;
+    let current = store::activation_by_number(connection, task_id, activation.number)?
+        .ok_or_else(|| Error::ActivationNotFound(task_id.to_owned()))?;
+    if current.status != ActivationStatus::Running {
+        let _ = workspace::cleanup_worktree(
+            Path::new(&repository_view.repository.path),
+            Path::new(&activation.worktree),
+        );
+        return Err(Error::ActivationStateChanged(task_id.to_owned()));
+    }
+
     let worktree = Path::new(&activation.worktree);
-    let candidate = match workspace::freeze(task_id, worktree, &activation.base_sha) {
-        Ok(candidate) => candidate,
-        Err(error) => {
-            let _ = store::finish_activation(
-                connection,
-                task_id,
-                activation.number,
-                ActivationStatus::Failed,
-                Some(error.code()),
-                None,
-            );
-            if !matches!(error, Error::DirtyWorktree(_)) {
-                let _ = workspace::cleanup_worktree(
-                    Path::new(&repository_view.repository.path),
-                    worktree,
+    let candidate =
+        match workspace::freeze(task_id, activation.number, worktree, &activation.base_sha) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                let transition = store::finish_activation(
+                    connection,
+                    task_id,
+                    activation.number,
+                    ActivationStatus::Running,
+                    ActivationStatus::Failed,
+                    Some(error.code()),
+                    None,
                 );
+                if !matches!(error, Error::DirtyWorktree(_)) {
+                    let _ = workspace::cleanup_worktree(
+                        Path::new(&repository_view.repository.path),
+                        worktree,
+                    );
+                }
+                return match transition {
+                    Ok(()) => Err(error),
+                    Err(change) => Err(change),
+                };
             }
-            return Err(error);
-        }
-    };
-    store::record_candidate(connection, task_id, activation.number, &candidate)?;
+        };
+    if let Err(error) = store::record_candidate(connection, task_id, activation.number, &candidate)
+    {
+        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree);
+        return Err(error);
+    }
 
     let checks = match workspace::run_checks(
         &repository_view.repository,
@@ -207,15 +254,19 @@ pub fn settle(
     ) {
         Ok(checks) => checks,
         Err(error) => {
-            let _ = store::finish_activation(
+            let transition = store::finish_activation(
                 connection,
                 task_id,
                 activation.number,
+                ActivationStatus::Candidate,
                 ActivationStatus::Failed,
                 Some(error.code()),
                 Some(TaskStatus::Candidate),
             );
-            return Err(error);
+            return match transition {
+                Ok(()) => Err(error),
+                Err(change) => Err(change),
+            };
         }
     };
     for check in &checks {
@@ -225,14 +276,19 @@ pub fn settle(
         .iter()
         .all(|check| check.status == CheckStatus::Passed);
     if passed {
-        store::finish_activation(
+        if let Err(error) = store::finish_activation(
             connection,
             task_id,
             activation.number,
+            ActivationStatus::Candidate,
             ActivationStatus::Checked,
             None,
             Some(TaskStatus::Checked),
-        )?;
+        ) {
+            let _ =
+                workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree);
+            return Err(error);
+        }
         workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree)?;
         store::get_task(connection, task_id)?.ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))
     } else {
@@ -240,6 +296,7 @@ pub fn settle(
             connection,
             task_id,
             activation.number,
+            ActivationStatus::Candidate,
             ActivationStatus::Failed,
             Some("checks_failed"),
             Some(TaskStatus::Candidate),
@@ -249,7 +306,7 @@ pub fn settle(
 }
 
 pub fn cancel(connection: &mut Connection, _state_dir: &Path, task_id: &str) -> Result<TaskView> {
-    let Some(activation) = store::latest_activation(connection, task_id)? else {
+    let Some(activation) = store::cancel_activation(connection, task_id)? else {
         return Err(Error::ActivationNotFound(task_id.to_owned()));
     };
     let Some(repository_view) = repository_for_task(connection, task_id)? else {
@@ -260,19 +317,6 @@ pub fn cancel(connection: &mut Connection, _state_dir: &Path, task_id: &str) -> 
         Path::new(&repository_view.repository.path),
         Path::new(&activation.worktree),
     )?;
-    if matches!(
-        activation.status,
-        ActivationStatus::Preparing | ActivationStatus::Running
-    ) {
-        store::finish_activation(
-            connection,
-            task_id,
-            activation.number,
-            ActivationStatus::Cancelled,
-            Some("cancelled"),
-            None,
-        )?;
-    }
     store::get_task(connection, task_id)?.ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))
 }
 

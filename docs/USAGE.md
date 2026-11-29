@@ -24,6 +24,10 @@ Rust uses the fixed file `<state-dir>/usine-v2.sqlite3`:
 | `USINE_STATE_DIR` | The environment directory. |
 | Default | `$XDG_STATE_HOME/usine`, or `$HOME/.local/state/usine`. |
 
+The directory is created and canonicalized before any database, worktree, brief,
+or implementer path is derived. A relative `--state-dir` therefore resolves once
+and reaches Git and `hc` as an absolute path.
+
 The TypeScript `usine.sqlite` beside the fixed file is never opened. There is no
 option to select an arbitrary database file. The fixed leaf is rejected with
 `database_leaf_symlink` if it is a symlink, including a dangling symlink.
@@ -73,7 +77,10 @@ export USINE_STATE_DIR="$PWD/.tmp/usine-v2-state"
 Repository remains readable, but `task activate` requires a `projectCheck`.
 Check commands are nonblank strings bounded to 4096 bytes; each timeout is
 positive and at most 24 hours. Acceptance identifiers must be unique safe
-identifiers. Registration facts, including check configuration, are immutable.
+identifiers. Registration identity and configured checks are immutable. An
+R1-1 registration whose checks are both absent may set `projectCheck` and its
+acceptance checks once; after that, changing or clearing them fails with
+`repository_conflict`.
 
 ```sh
 usine repository register repository.json
@@ -165,27 +172,47 @@ in the prompt, and starts `hc run --bg --no-parent` with:
   and hashed when the identifier is too long;
 - labels `usine=implementer`, `usine-task`, `usine-activation`, and
   `usine-repository`;
-- only `PATH`, `HOME`, user, locale, temporary-directory, XDG, and Rust/Cargo
-  values, plus `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and
-  `GIT_TERMINAL_PROMPT=0`.
+- only portable values such as `PATH`, user, shell, locale, and temporary
+  directories, plus `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, and
+  `GIT_TERMINAL_PROMPT=0`;
+- an isolated home and XDG roots under
+  `<state-dir>/runtime/worker-home/<task>/<activation>`.
+
+Host checks use a separate empty home under
+`<state-dir>/runtime/check-home/<task>/<activation>`. Neither environment
+inherits the host `HOME` or XDG configuration, so ordinary `gh` discovery through
+those default paths sees no host account credentials.
 
 The brief does not overwrite a project-owned file or change shared Git
-configuration. Forge tokens, SSH agents, Git askpass helpers, and Usine's own
-configuration are not passed to the worker or to host checks.
+configuration. The host-selected Implementer may read provider settings only
+through what that program provisions itself, for example a wrapper that sets its
+own provider home. Usine does not forward host provider or Forge configuration.
+Forge tokens, SSH agents, Git askpass helpers, and Usine's own configuration are
+not passed to the worker or to host checks. This isolation assumes the local
+host account and the host-selected implementer are trusted; the native CLI
+sandbox remains the worker sandbox, and no additional Usine sandbox is added.
 
 `task settle` waits on `hc wait` as an observation only. It then removes its own
 labeled terminal and requires a clean worktree. A clean `HEAD` equal to the base
 SHA is rejected with `empty_candidate`; an uncommitted worktree fails with
 `dirty_worktree`; a non-descendant fails with `candidate_not_descendant`. The
-accepted commit is stored as the exact Candidate SHA.
+accepted commit is stored as the exact Candidate SHA and retained under the
+task-owned ref `refs/usine/candidates/<task-token>/<activation>` before the
+worktree is removed.
 
 Checks run in a disposable detached checkout at that exact SHA, not in the
 writer worktree. `projectCheck` runs first. `acceptanceChecks` run in registration
 order only when the project check passes. Each command runs under the same
 credential-free environment with its registered timeout; stdout and stderr are
-stored bounded to 16,384 characters. A passing project check and all acceptance
-checks move the Task to `checked`. Any failing or timed-out check leaves it at
-`candidate` and `task settle` exits with `checks_failed`.
+stored bounded to 16,384 characters. A timed-out check's process group is stopped
+before its disposable checkout is removed. A passing project check and all
+acceptance checks move the Task to `checked`. Any failing or timed-out check
+leaves it at `candidate` and `task settle` exits with `checks_failed`.
+
+Activation transitions are fenced by their durable status. Cancel commits the
+active activation as `cancelled` before cleanup; a concurrent activate or
+settle cannot later mark it running, candidate, or checked and receives
+`activation_state_changed`.
 
 `task cancel` stops and removes the current activation terminal and its
 worktree. It refuses to touch a terminal unless all Usine activation labels
@@ -231,6 +258,7 @@ when `--json` is present; they are not JSON command results.
 | `terminal_ownership_mismatch` | A named terminal does not carry this Task activation's Usine labels. |
 | `activation_not_found` | The Task has no activation. |
 | `activation_running` | The Task already has a preparing or running activation. |
+| `activation_state_changed` | A concurrent transition superseded this activation command. |
 | `no_running_activation` | `task settle` found no running activation. |
 | `dirty_worktree` | The Implementer left uncommitted changes. |
 | `empty_candidate` | The Implementer produced no commit beyond the base SHA. |

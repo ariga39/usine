@@ -2,9 +2,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use usine::model::{ActivationStatus, TaskStatus};
 
 struct Harness {
     temporary: TempDir,
@@ -12,7 +14,7 @@ struct Harness {
     repository: PathBuf,
     base_sha: String,
     bin: PathBuf,
-    home: PathBuf,
+    host_home: PathBuf,
     hc_state: PathBuf,
     implementer: String,
 }
@@ -22,17 +24,24 @@ impl Harness {
         let temporary = TempDir::new().expect("temp dir");
         let repository = temporary.path().join("repository");
         let bin = temporary.path().join("bin");
-        let home = temporary.path().join("home");
+        let host_home = temporary.path().join("host-home");
         let hc_state = temporary.path().join("hc");
         fs::create_dir_all(&repository).expect("repository");
         fs::create_dir_all(&bin).expect("bin");
-        fs::create_dir_all(&home).expect("home");
+        fs::create_dir_all(&host_home).expect("host home");
+        fs::create_dir_all(host_home.join(".config/gh")).expect("host gh config");
+        fs::write(
+            host_home.join(".config/gh/hosts.yml"),
+            "github.com:\n    user: synthetic-host\n    oauth_token: synthetic-host-token\n",
+        )
+        .expect("synthetic host credential");
         fs::create_dir_all(&hc_state).expect("hc state");
 
         init_repository(&repository);
         let base_sha = git_output(&repository, &["rev-parse", "HEAD"]);
         write_program(&bin.join("hc"), FAKE_HC);
         write_program(&bin.join("fake-agent"), FAKE_AGENT);
+        write_program(&bin.join("gh"), FAKE_GH);
         let implementer = serde_json::to_string(&json!({
             "program": "fake-agent",
             "args": [
@@ -49,7 +58,7 @@ impl Harness {
             repository,
             base_sha,
             bin,
-            home,
+            host_home,
             hc_state,
             implementer,
             temporary,
@@ -72,7 +81,11 @@ impl Harness {
             .arg(&self.state_dir)
             .env("USINE_IMPLEMENTER", &self.implementer)
             .env("HC_FAKE_STATE", &self.hc_state)
-            .env("HOME", &self.home)
+            .env("HOME", &self.host_home)
+            .env("XDG_CONFIG_HOME", self.host_home.join(".config"))
+            .env("XDG_CACHE_HOME", self.host_home.join(".cache"))
+            .env("XDG_DATA_HOME", self.host_home.join(".local/share"))
+            .env("XDG_STATE_HOME", self.host_home.join(".local/state"))
             .env("PATH", path)
             .env("GH_TOKEN", "forge-secret")
             .env("GITHUB_TOKEN", "forge-secret-2")
@@ -94,6 +107,10 @@ impl Harness {
     }
 
     fn register(&self, project_check: &str) {
+        self.register_with_timeout(project_check, 10_000);
+    }
+
+    fn register_with_timeout(&self, project_check: &str, timeout_ms: u64) {
         let document = self.path("repository.json");
         fs::write(
             &document,
@@ -105,7 +122,7 @@ impl Harness {
                 "baseBranch": "main",
                 "projectCheck": {
                     "command": project_check,
-                    "timeoutMs": 10000
+                    "timeoutMs": timeout_ms
                 },
                 "acceptanceChecks": [{
                     "id": "head",
@@ -159,6 +176,20 @@ impl Harness {
             .join(task_id)
             .join(activation.to_string())
             .join("brief.md")
+    }
+
+    fn worker_home(&self, task_id: &str, activation: i64) -> PathBuf {
+        self.state_dir
+            .join("runtime/worker-home")
+            .join(task_id)
+            .join(activation.to_string())
+    }
+
+    fn check_home(&self, task_id: &str, activation: i64) -> PathBuf {
+        self.state_dir
+            .join("runtime/check-home")
+            .join(task_id)
+            .join(activation.to_string())
     }
 
     fn shared_exclude(&self) -> PathBuf {
@@ -263,7 +294,8 @@ fn activates_freezes_a_clean_candidate_runs_exact_checks_and_reclaims_the_termin
     assert!(labels.contains("usine-activation=1"));
     assert!(terminal_state.join("finished").is_file());
 
-    let environment = fs::read_to_string(harness.home.join("worker-env.txt")).expect("worker env");
+    let environment = fs::read_to_string(harness.worker_home("task-1", 1).join("worker-env.txt"))
+        .expect("worker env");
     assert!(environment.contains("HOME="));
     for forbidden in [
         "GH_TOKEN",
@@ -292,11 +324,16 @@ fn activates_freezes_a_clean_candidate_runs_exact_checks_and_reclaims_the_termin
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
     );
+    let candidate_ref = usine::workspace::candidate_ref("task-1", 1);
+    assert_eq!(
+        git_output(&harness.repository, &["rev-parse", &candidate_ref]),
+        candidate
+    );
     let checks = settled["checks"].as_array().expect("checks");
     assert_eq!(checks.len(), 2);
     assert!(checks.iter().all(|check| check["status"] == "passed"));
     assert_eq!(
-        fs::read_to_string(harness.home.join("check-head.txt"))
+        fs::read_to_string(harness.check_home("task-1", 1).join("check-head.txt"))
             .expect("check head")
             .trim(),
         candidate
@@ -323,6 +360,43 @@ fn activates_freezes_a_clean_candidate_runs_exact_checks_and_reclaims_the_termin
         &["show", "--name-only", "--format=", candidate],
     );
     assert!(!files.lines().any(|line| line == "brief.md"));
+}
+
+#[test]
+fn workers_and_checks_do_not_discover_host_gh_credentials() {
+    let harness = Harness::new();
+    harness.register("gh && test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+
+    harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let worker_home = harness.worker_home("task-1", 1);
+    let environment =
+        fs::read_to_string(worker_home.join("worker-env.txt")).expect("worker environment");
+    assert!(environment.lines().any(|line| {
+        line.starts_with("HOME=") && line.ends_with("runtime/worker-home/task-1/1")
+    }));
+    assert!(environment.lines().any(|line| {
+        line.starts_with("XDG_CONFIG_HOME=")
+            && line.ends_with("runtime/worker-home/task-1/1/.config")
+    }));
+    assert!(!environment.contains(&harness.host_home.display().to_string()));
+    assert!(!environment.contains("synthetic-host-token"));
+    assert_eq!(
+        fs::read_to_string(worker_home.join("worker-gh.txt"))
+            .expect("worker gh check")
+            .trim(),
+        "allowed"
+    );
+
+    let settled = harness.run_json(&["--json", "task", "settle", "task-1"]);
+    assert_eq!(settled["status"], "checked");
+    assert_eq!(settled["checks"][0]["status"], "passed");
+    assert!(
+        !harness
+            .check_home("task-1", 1)
+            .join(".config/gh/hosts.yml")
+            .exists()
+    );
 }
 
 #[test]
@@ -380,6 +454,52 @@ fn preserves_a_project_owned_brief_and_shared_git_exclude() {
         fs::read(harness.shared_exclude()).expect("shared exclude after"),
         exclude_before
     );
+}
+
+#[test]
+fn cancellation_fences_late_activation_and_settle_transitions() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+    let mut connection = usine::db::open(&harness.state_dir).expect("database");
+    let activation = usine::store::begin_activation(&mut connection, "task-1", |task, number| {
+        (format!("terminal-fence-{number}"), task.id.clone())
+    })
+    .expect("begin activation");
+    assert_eq!(activation.status, ActivationStatus::Preparing);
+
+    let cancelled = usine::store::cancel_activation(&mut connection, "task-1")
+        .expect("cancel")
+        .expect("activation");
+    assert_eq!(cancelled.status, ActivationStatus::Cancelled);
+
+    let error = usine::store::mark_activation_running(&connection, "task-1", activation.number)
+        .expect_err("late running transition must fail");
+    assert_eq!(error.code(), "activation_state_changed");
+    let error = usine::store::record_candidate(
+        &mut connection,
+        "task-1",
+        activation.number,
+        &harness.base_sha,
+    )
+    .expect_err("late candidate transition must fail");
+    assert_eq!(error.code(), "activation_state_changed");
+    let error = usine::store::finish_activation(
+        &mut connection,
+        "task-1",
+        activation.number,
+        ActivationStatus::Candidate,
+        ActivationStatus::Checked,
+        None,
+        Some(TaskStatus::Checked),
+    )
+    .expect_err("late checked transition must fail");
+    assert_eq!(error.code(), "activation_state_changed");
+
+    let task = usine::store::get_task(&connection, "task-1")
+        .expect("task")
+        .expect("task exists");
+    assert_ne!(task.task.status, TaskStatus::Checked);
 }
 
 #[test]
@@ -460,6 +580,38 @@ fn records_a_failed_check_without_accepting_the_candidate() {
 }
 
 #[test]
+fn timeout_stops_the_check_process_group_before_checkout_cleanup() {
+    let harness = Harness::new();
+    harness.register_with_timeout(
+        "(sleep 1; printf late > \"$HOME/check-timeout-leak.txt\") & sleep 10",
+        200,
+    );
+    harness.submit("task-1", "Create the implementation output and commit it.");
+
+    harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let output = harness.run(&["--json", "task", "settle", "task-1"]);
+    assert_failure_code(&output, "checks_failed");
+
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(
+        !harness
+            .check_home("task-1", 1)
+            .join("check-timeout-leak.txt")
+            .exists(),
+        "a timed-out check left a process-group child running"
+    );
+    let checkouts = harness.state_dir.join("checkouts");
+    if checkouts.exists() {
+        assert_eq!(
+            fs::read_dir(&checkouts).expect("checkouts").count(),
+            0,
+            "the disposable checkout was not removed"
+        );
+    }
+    harness.run_json(&["--json", "task", "cancel", "task-1"]);
+}
+
+#[test]
 fn cancel_reclaims_a_running_terminal_and_worktree() {
     let harness = Harness::new();
     harness.register("test -f agent-output.txt");
@@ -493,6 +645,16 @@ fn refuses_to_start_an_implementer_without_the_native_write_sandbox() {
     assert_eq!(task["activation"]["status"], "failed");
     assert!(!harness.activation_state("usine-task-1-1").exists());
 }
+
+const FAKE_GH: &str = r#"#!/bin/sh
+if [ -f "$HOME/.config/gh/hosts.yml" ]; then
+  exit 42
+fi
+if [ -n "${XDG_CONFIG_HOME:-}" ] && [ -f "$XDG_CONFIG_HOME/gh/hosts.yml" ]; then
+  exit 42
+fi
+exit 0
+"#;
 
 const FAKE_HC: &str = r#"#!/bin/sh
 set -u
@@ -615,6 +777,11 @@ if [ -z "$brief" ]; then
   exit 22
 fi
 env | sort > "$HOME/worker-env.txt"
+if gh >/dev/null 2>&1; then
+  printf 'allowed\n' > "$HOME/worker-gh.txt"
+else
+  printf 'denied\n' > "$HOME/worker-gh.txt"
+fi
 if grep -q 'NO_COMMIT' "$brief"; then
   exit 0
 fi

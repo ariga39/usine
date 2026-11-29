@@ -131,6 +131,7 @@ pub fn run(cli: Cli) -> ExitCode {
 
 fn execute(cli: &Cli) -> Result<String> {
     let state_dir = db::resolve_state_dir(cli.state_dir.clone(), |name| std::env::var_os(name))?;
+    let state_dir = db::prepare_state_dir(&state_dir)?;
     let mut connection = db::open(&state_dir)?;
 
     match &cli.command {
