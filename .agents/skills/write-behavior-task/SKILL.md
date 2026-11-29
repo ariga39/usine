@@ -11,7 +11,7 @@ Frame one coherent result that an owner can deliver without returning for routin
 2. **Authority:** link the Issue or user decision, record the exact base when relevant, and name the behavior-cluster owner. State permitted external effects and decisions that still require new authority.
 3. **Current contract:** preserve applicable product invariants, compatibility promises, and known failure evidence. Link the relevant Issues.
 4. **Non-goals:** exclude independent outcomes and unauthorized effects. Do not use non-goals to freeze poor internals or prevent the owner from touching a layer required for coherence.
-5. **Evidence:** require the smallest shipped entry path or owning-interface observation that could disprove the outcome, plus applicable project checks and independent review. Do not substitute file count, test count, a commit, or agent completion prose.
+5. **Evidence:** require the smallest shipped entry path or owning-interface observation that could disprove the outcome, plus applicable project checks. Do not substitute file count, test count, a commit, or agent completion prose.
 6. **Checkpoints:** define the first checkable draft and the final stopping condition. Checkpoints report progress; they do not request routine user supervision.
 
 Give the outcome owner freedom to change every internal layer needed to deliver the behavior. Limit files only for a real permission, security, concurrent-ownership, destructive-action, or external-authority boundary. If a path list is useful for navigation, label it as expected evidence rather than writable scope.

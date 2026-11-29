@@ -10,7 +10,7 @@ Keep this audit bounded to the behavior owned by the current Issue, tracing ever
 1. Read the active Issue and trace the behavior in the code. Use `rg` to locate duplicate policy, pass-through exports, compatibility branches, and callers.
 2. For each candidate, classify one action: delete dead behavior; merge ownership; demote a non-authoritative observer; or replace custom infrastructure with the already-selected library/platform primitive.
 3. Require a current caller and an observable benefit: less caller knowledge, one owner for a fact, fewer recovery paths, or a smaller authority surface. Do not add a generic interface, adapter, package, or cleanup backlog for hypothetical variation.
-4. Preserve the Usine invariants: deterministic coordinator authority, one writer, isolated workspace, immutable exact SHA, credential separation, and independent review. Never simplify by making process exit, transcript text, hook state, or test count authoritative.
+4. Preserve the guarantees required by the active Issue.
 5. Implement only simplifications that belong to the current coherent outcome. Leave unrelated candidates as a concise later Issue with evidence, not as drive-by edits.
 
 Verify with the owning focused test plus `git diff --check`. Report the removed seam and the evidence that its behavior is covered.
