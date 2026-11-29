@@ -1,4 +1,4 @@
-//! Usine Rust v3 T1: one daemon and thin CLI over a Unix socket.
+//! Usine Rust v3 T2: one daemon, thin CLI, and ephemeral sandbox activations.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -6,6 +6,9 @@
 mod cli;
 mod daemon;
 mod error;
+mod git;
+mod runner;
+mod sandbox;
 mod store;
 
 use std::process::ExitCode;

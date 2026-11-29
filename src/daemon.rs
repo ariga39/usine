@@ -4,7 +4,6 @@ use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path as RoutePath, State};
 use axum::http::StatusCode;
@@ -12,13 +11,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use fs2::FileExt;
-use rusqlite::Connection;
 use serde::Deserialize;
 use tokio::net::{UnixListener, UnixSocket};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::error::{Error, Result};
-use crate::store::{self, Repository, Task};
+use crate::runner::AppState;
+use crate::sandbox::Msb;
+use crate::store::{self, Repository, SandboxConfig, Task};
 
 pub const LOCK_FILE: &str = "usine.lock";
 pub const SOCKET_FILE: &str = "usine.sock";
@@ -57,10 +57,12 @@ pub async fn run(state_dir: PathBuf) -> Result<()> {
         }
     })?;
 
-    let connection = Arc::new(Mutex::new(store::open(&state_dir)?));
+    let connection = store::open(&state_dir)?;
+    let state = AppState::new(connection, state_dir.clone(), Msb::from_environment())?;
+    state.recover().await?;
+
     let socket_path = state_dir.join(SOCKET_FILE);
     remove_stale_socket(&socket_path)?;
-
     let socket = UnixSocket::new_stream()
         .map_err(|error| Error::internal(format!("cannot create socket: {error}")))?;
     socket.bind(&socket_path).map_err(|error| {
@@ -83,31 +85,18 @@ pub async fn run(state_dir: PathBuf) -> Result<()> {
         ))
     })?;
 
-    let result = serve(listener, router(AppState { connection })).await;
+    let result = serve(listener, router(state.clone())).await;
+    state.shutdown().await;
     let _ = fs::remove_file(&socket_path);
     drop(lock);
     result
-}
-
-#[derive(Clone)]
-struct AppState {
-    connection: Arc<Mutex<Connection>>,
-}
-
-impl AppState {
-    fn with<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| Error::internal("database lock is poisoned"))?;
-        operation(&connection)
-    }
 }
 
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/repositories", post(register_repository))
         .route("/repositories/{id}", get(get_repository))
+        .route("/repositories/{id}/config", post(configure_repository))
         .route("/tasks", post(admit_task))
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/cancel", post(cancel_task))
@@ -123,7 +112,7 @@ async fn register_repository(
     State(state): State<AppState>,
     Json(input): Json<Register>,
 ) -> std::result::Result<Json<Repository>, Error> {
-    Ok(Json(state.with(|connection| {
+    Ok(Json(state.db(|connection| {
         store::register_repository(connection, Path::new(&input.path))
     })?))
 }
@@ -132,9 +121,19 @@ async fn get_repository(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
 ) -> std::result::Result<Json<Repository>, Error> {
-    Ok(Json(state.with(|connection| {
-        store::get_repository(connection, id)
-    })?))
+    Ok(Json(
+        state.db(|connection| store::get_repository(connection, id))?,
+    ))
+}
+
+async fn configure_repository(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    Json(config): Json<SandboxConfig>,
+) -> std::result::Result<Json<Repository>, Error> {
+    let repository = state.db(|connection| store::configure_repository(connection, id, config))?;
+    state.wake(id)?;
+    Ok(Json(repository))
 }
 
 #[derive(Deserialize)]
@@ -149,14 +148,16 @@ async fn admit_task(
     State(state): State<AppState>,
     Json(input): Json<Admit>,
 ) -> std::result::Result<Json<Task>, Error> {
-    Ok(Json(state.with(|connection| {
+    let task = state.db(|connection| {
         store::admit_task(
             connection,
             input.repository_id,
             &input.base_sha,
             input.acceptance,
         )
-    })?))
+    })?;
+    state.wake(task.repository_id)?;
+    Ok(Json(task))
 }
 
 async fn get_task(
@@ -164,7 +165,7 @@ async fn get_task(
     RoutePath(id): RoutePath<i64>,
 ) -> std::result::Result<Json<Task>, Error> {
     Ok(Json(
-        state.with(|connection| store::get_task(connection, id))?,
+        state.db(|connection| store::get_task(connection, id))?,
     ))
 }
 
@@ -172,9 +173,9 @@ async fn cancel_task(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
 ) -> std::result::Result<Json<Task>, Error> {
-    Ok(Json(
-        state.with(|connection| store::cancel_task(connection, id))?,
-    ))
+    let task = state.db(|connection| store::cancel_task(connection, id))?;
+    state.cancel(id)?;
+    Ok(Json(task))
 }
 
 impl IntoResponse for Error {
@@ -182,9 +183,10 @@ impl IntoResponse for Error {
         let status = match &self {
             Error::Invalid(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
-            Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::Cancelled(_) => StatusCode::CONFLICT,
             Error::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Error::Internal(_)
+            | Error::Cleanup(_)
             | Error::Io(_)
             | Error::Database(_)
             | Error::Json(_)

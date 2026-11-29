@@ -1,4 +1,4 @@
-//! Command-line surface and Unix-socket client for the T1 daemon.
+//! Command-line surface and Unix-socket client for the daemon.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 #[command(
     name = "usine",
     version,
-    about = "Usine local delivery coordinator (Rust v3 T1 slice)"
+    about = "Usine local delivery coordinator (Rust v3 T2 slice)"
 )]
 pub struct Cli {
     /// State directory holding usine.lock, usine.sock, and usine-v3.sqlite.
@@ -53,6 +53,29 @@ pub enum RepositoryCommand {
     Get {
         /// Durable repository identifier.
         repository_id: i64,
+    },
+    /// Configure sandbox and check settings for future activations.
+    Configure {
+        /// Durable repository identifier.
+        repository_id: i64,
+        /// Sandbox image understood by microsandbox.
+        #[arg(long)]
+        image: String,
+        /// Command that must pass inside the verification sandbox.
+        #[arg(long)]
+        project_check: String,
+        /// Additional verification command; repeat for several checks.
+        #[arg(long = "acceptance-check", value_name = "COMMAND")]
+        acceptance_checks: Vec<String>,
+        /// microsandbox maximum duration for each phase.
+        #[arg(long, default_value = "1h")]
+        max_duration: String,
+        /// microsandbox network file for the implementer; deny egress by default.
+        #[arg(long)]
+        network_config: Option<String>,
+        /// microsandbox secret-name map for the implementer.
+        #[arg(long)]
+        secret_config: Option<String>,
     },
 }
 
@@ -119,6 +142,26 @@ async fn execute(cli: &Cli, state_dir: &Path) -> Result<()> {
             RepositoryCommand::Get { repository_id } => {
                 (Method::GET, format!("/repositories/{repository_id}"), None)
             }
+            RepositoryCommand::Configure {
+                repository_id,
+                image,
+                project_check,
+                acceptance_checks,
+                max_duration,
+                network_config,
+                secret_config,
+            } => (
+                Method::POST,
+                format!("/repositories/{repository_id}/config"),
+                Some(json!({
+                    "image": image,
+                    "project_check": project_check,
+                    "acceptance_checks": acceptance_checks,
+                    "max_duration": max_duration,
+                    "network_config": network_config,
+                    "secret_config": secret_config,
+                })),
+            ),
         },
         Command::Task { command } => match command {
             TaskCommand::Admit {

@@ -26,6 +26,10 @@ struct Daemon {
 
 impl Daemon {
     fn start(state: &Path) -> Self {
+        Self::start_with_env(state, &[])
+    }
+
+    fn start_with_env(state: &Path, environment: &[(&str, &str)]) -> Self {
         let log = state.with_extension("daemon.log");
         let file = File::create(&log).expect("daemon log");
         let mut command = Command::new(USINE);
@@ -33,6 +37,7 @@ impl Daemon {
             .arg("--state-dir")
             .arg(state)
             .arg("daemon")
+            .envs(environment.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::from(file));
         // SAFETY: the closure only changes the child's umask before exec.
@@ -172,6 +177,8 @@ fn git(path: &Path, arguments: &[&str]) {
 fn init_repository(path: &Path) {
     fs::create_dir_all(path).expect("repository directory");
     git(path, &["init", "-q"]);
+    git(path, &["config", "user.name", "Usine Test"]);
+    git(path, &["config", "user.email", "usine@example.invalid"]);
     fs::write(path.join("README.md"), "usine\n").expect("repository file");
     git(path, &["add", "."]);
     git(
@@ -186,6 +193,138 @@ fn init_repository(path: &Path) {
             "initial",
         ],
     );
+}
+
+const FAKE_MSB: &str = r#"#!/bin/sh
+set -eu
+log="${USINE_FAKE_MSB_LOG:?}"
+cmd="$1"
+shift
+case "$cmd" in
+  doctor)
+    exit 0
+    ;;
+  create)
+    name=
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--name" ]; then name="$2"; shift 2; else shift; fi
+    done
+    printf 'create %s\n' "$name" >> "$log"
+    ;;
+  exec)
+    previous=
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "--" ]; then break; fi
+      previous="$1"
+      shift
+    done
+    printf 'exec-start %s\n' "$previous" >> "$log"
+    sleep "${USINE_FAKE_MSB_EXEC_SLEEP:-0}"
+    printf 'exec-end %s\n' "$previous" >> "$log"
+    ;;
+  copy)
+    if [ "$1" = "--quiet" ]; then shift; fi
+    src="$1"
+    dest="$2"
+    printf 'copy %s\n' "$src" >> "$log"
+    if [ -n "${USINE_FAKE_MSB_CANDIDATE:-}" ]; then
+      cp "$USINE_FAKE_MSB_CANDIDATE" "$dest"
+    else
+      exit 1
+    fi
+    ;;
+  remove)
+    name=
+    for argument in "$@"; do name="$argument"; done
+    printf 'remove %s\n' "$name" >> "$log"
+    ;;
+esac
+"#;
+
+fn write_fake_msb(root: &Path) -> (PathBuf, PathBuf) {
+    let script = root.join("fake-msb");
+    let log = root.join("fake-msb.log");
+    fs::write(&script, FAKE_MSB).expect("fake msb");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("fake msb mode");
+    (script, log)
+}
+
+fn git_stdout(path: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(arguments)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn candidate_bundle(temporary: &TempDir, repository: &Path) -> (String, PathBuf) {
+    let guest = temporary.path().join("candidate");
+    let output = Command::new("git")
+        .args(["clone", "-q"])
+        .arg(repository)
+        .arg(&guest)
+        .output()
+        .expect("clone repository");
+    assert!(
+        output.status.success(),
+        "clone failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    git(&guest, &["config", "user.name", "Usine Test"]);
+    git(&guest, &["config", "user.email", "usine@example.invalid"]);
+    fs::write(guest.join("candidate.txt"), "candidate\n").expect("candidate file");
+    git(&guest, &["add", "."]);
+    git(&guest, &["commit", "-qm", "candidate"]);
+    let sha = git_stdout(&guest, &["rev-parse", "HEAD"]);
+    let bundle = temporary.path().join("candidate.bundle");
+    git(
+        &guest,
+        &[
+            "bundle",
+            "create",
+            bundle.to_str().expect("bundle path"),
+            "HEAD",
+        ],
+    );
+    (sha, bundle)
+}
+
+fn wait_for(mut probe: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if probe() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("condition was not met before the deadline");
+}
+
+fn wait_for_task(state: &Path, task_id: &str) -> Value {
+    let mut last = Value::Null;
+    wait_for(|| {
+        last = run_json(state, &["task", "get", task_id]);
+        !matches!(
+            last["status"].as_str(),
+            Some("admitted" | "running" | "checking")
+        )
+    });
+    last
+}
+
+fn wait_for_log(log: &Path, needle: &str) {
+    wait_for(|| {
+        fs::read_to_string(log)
+            .map(|text| text.contains(needle))
+            .unwrap_or(false)
+    });
 }
 
 #[test]
@@ -427,4 +566,546 @@ fn cli_fails_fast_without_a_running_daemon() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("usine daemon is not running"));
+}
+
+#[test]
+fn repository_configuration_updates_future_activations() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json_in(
+        &state,
+        Some(temporary.path()),
+        &["repository", "register", "repository"],
+    );
+    let id = repository["id"].as_i64().expect("repository identifier");
+    let id = id.to_string();
+
+    let configured = run_json(
+        &state,
+        &[
+            "repository",
+            "configure",
+            &id,
+            "--image",
+            "usine-v3-opencode:arm64",
+            "--project-check",
+            "cargo test",
+            "--acceptance-check",
+            "cargo clippy",
+            "--max-duration",
+            "30m",
+            "--network-config",
+            "/protected/network.yaml",
+            "--secret-config",
+            "/protected/secrets.yaml",
+        ],
+    );
+    assert_eq!(configured["config"]["image"], "usine-v3-opencode:arm64");
+    assert_eq!(configured["config"]["project_check"], "cargo test");
+    assert_eq!(
+        configured["config"]["acceptance_checks"],
+        json!(["cargo clippy"])
+    );
+    assert_eq!(
+        configured["config"]["network_config"],
+        "/protected/network.yaml"
+    );
+    assert_eq!(
+        configured["config"]["secret_config"],
+        "/protected/secrets.yaml"
+    );
+
+    let updated = run_json(
+        &state,
+        &[
+            "repository",
+            "configure",
+            &id,
+            "--image",
+            "usine-v3-spike:arm64",
+            "--project-check",
+            "make check",
+        ],
+    );
+    assert_eq!(updated["config"]["image"], "usine-v3-spike:arm64");
+    assert_eq!(updated["config"]["acceptance_checks"], json!([]));
+    assert_eq!(updated["config"]["network_config"], Value::Null);
+
+    cli(
+        &state,
+        &[
+            "repository",
+            "configure",
+            &id,
+            "--image",
+            "image",
+            "--project-check",
+            "   ",
+        ],
+    )
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("project check must not be empty"));
+
+    assert!(daemon.shutdown().success());
+    let daemon = Daemon::start(&state);
+    assert_eq!(run_json(&state, &["repository", "get", &id]), updated);
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn freezes_the_candidate_before_running_checks_in_a_fresh_vm() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
+    let (candidate, bundle) = candidate_bundle(&temporary, &repository_path);
+    let (script, log) = write_fake_msb(temporary.path());
+    let log_text = log.to_str().expect("fake log path");
+    let script_text = script.to_str().expect("fake script path");
+    let bundle_text = bundle.to_str().expect("candidate bundle path");
+
+    let daemon = Daemon::start_with_env(
+        &state,
+        &[
+            ("USINE_MSB", script_text),
+            ("USINE_FAKE_MSB_LOG", log_text),
+            ("USINE_FAKE_MSB_CANDIDATE", bundle_text),
+        ],
+    );
+    let repository = run_json_in(
+        &state,
+        Some(temporary.path()),
+        &["repository", "register", "repository"],
+    );
+    let repository_id = repository["id"].as_i64().expect("repository identifier");
+    let repository_id = repository_id.to_string();
+    run_json(
+        &state,
+        &[
+            "repository",
+            "configure",
+            &repository_id,
+            "--image",
+            "usine-v3-opencode:arm64",
+            "--project-check",
+            "cargo test",
+            "--acceptance-check",
+            "cargo clippy",
+        ],
+    );
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            &base,
+        ],
+    );
+    let task_id = task["id"].as_i64().expect("task identifier").to_string();
+    let checked = wait_for_task(&state, &task_id);
+    assert_eq!(checked["status"], "checked");
+    assert_eq!(checked["activation"]["candidate_sha"], candidate);
+    assert_eq!(checked["activation"]["status"], "checked");
+    let checks = checked["activation"]["checks"]
+        .as_array()
+        .expect("check results");
+    assert_eq!(checks.len(), 2);
+    assert!(checks.iter().all(|check| check["passed"] == true));
+    assert_eq!(checks[0]["name"], "project");
+    assert_eq!(checks[1]["name"], "acceptance[1]");
+
+    let activation_id = checked["activation"]["id"]
+        .as_i64()
+        .expect("activation identifier");
+    assert_eq!(
+        git_stdout(
+            &repository_path,
+            &[
+                "rev-parse",
+                &format!("refs/usine/activations/{activation_id}")
+            ]
+        ),
+        candidate
+    );
+
+    let text = fs::read_to_string(&log).expect("fake log");
+    let implementer_create = text.find("-implementer").expect("implementer create");
+    let verifier_create = text.find("-verifier").expect("verifier create");
+    let first_remove = text.find("remove ").expect("implementer removal");
+    assert!(implementer_create < first_remove);
+    assert!(first_remove < verifier_create);
+
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn rejects_an_empty_run_without_freezing_a_candidate() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
+    let bundle = temporary.path().join("empty.bundle");
+    git(
+        &repository_path,
+        &[
+            "bundle",
+            "create",
+            bundle.to_str().expect("bundle path"),
+            "HEAD",
+        ],
+    );
+    let (script, log) = write_fake_msb(temporary.path());
+    let daemon = Daemon::start_with_env(
+        &state,
+        &[
+            ("USINE_MSB", script.to_str().expect("fake script path")),
+            ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
+            (
+                "USINE_FAKE_MSB_CANDIDATE",
+                bundle.to_str().expect("bundle path"),
+            ),
+        ],
+    );
+    let repository = run_json_in(
+        &state,
+        Some(temporary.path()),
+        &["repository", "register", "repository"],
+    );
+    let repository_id = repository["id"].as_i64().expect("repository identifier");
+    let repository_id = repository_id.to_string();
+    run_json(
+        &state,
+        &[
+            "repository",
+            "configure",
+            &repository_id,
+            "--image",
+            "image",
+            "--project-check",
+            "cargo test",
+        ],
+    );
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            &base,
+        ],
+    );
+    let task_id = task["id"].as_i64().expect("task identifier").to_string();
+    let failed = wait_for_task(&state, &task_id);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["activation"]["candidate_sha"], Value::Null);
+    assert!(
+        failed["activation"]["error"]
+            .as_str()
+            .expect("activation error")
+            .contains("empty runs are rejected")
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn cancelling_an_active_task_removes_its_vm() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
+    let (script, log) = write_fake_msb(temporary.path());
+    let daemon = Daemon::start_with_env(
+        &state,
+        &[
+            ("USINE_MSB", script.to_str().expect("fake script path")),
+            ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
+            ("USINE_FAKE_MSB_EXEC_SLEEP", "30"),
+        ],
+    );
+    let repository = run_json_in(
+        &state,
+        Some(temporary.path()),
+        &["repository", "register", "repository"],
+    );
+    let repository_id = repository["id"].as_i64().expect("repository identifier");
+    let repository_id = repository_id.to_string();
+    run_json(
+        &state,
+        &[
+            "repository",
+            "configure",
+            &repository_id,
+            "--image",
+            "image",
+            "--project-check",
+            "cargo test",
+        ],
+    );
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            &base,
+        ],
+    );
+    let task_id = task["id"].as_i64().expect("task identifier").to_string();
+    wait_for_log(&log, "exec-start");
+
+    let cancelled = run_json(&state, &["task", "cancel", &task_id]);
+    assert_eq!(cancelled["status"], "cancelled");
+    wait_for_log(&log, "remove ");
+    wait_for(|| {
+        let task = run_json(&state, &["task", "get", &task_id]);
+        task["activation"]["status"] == "cancelled" && task["activation"]["vm_name"] == Value::Null
+    });
+    let text = fs::read_to_string(&log).expect("fake log");
+    assert!(text.contains("-implementer"));
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn restart_removes_only_the_exact_recorded_vm() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
+    let (script, log) = write_fake_msb(temporary.path());
+    let environment = [
+        ("USINE_MSB", script.to_str().expect("fake script path")),
+        ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
+        ("USINE_FAKE_MSB_EXEC_SLEEP", "30"),
+    ];
+    let daemon = Daemon::start_with_env(&state, &environment);
+    let repository = run_json_in(
+        &state,
+        Some(temporary.path()),
+        &["repository", "register", "repository"],
+    );
+    let repository_id = repository["id"].as_i64().expect("repository identifier");
+    let repository_id = repository_id.to_string();
+    run_json(
+        &state,
+        &[
+            "repository",
+            "configure",
+            &repository_id,
+            "--image",
+            "image",
+            "--project-check",
+            "cargo test",
+        ],
+    );
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            &base,
+        ],
+    );
+    let task_id = task["id"].as_i64().expect("task identifier").to_string();
+    wait_for_log(&log, "exec-start");
+    let started = fs::read_to_string(&log).expect("fake log");
+    let vm_name = started
+        .lines()
+        .find_map(|line| line.strip_prefix("create "))
+        .expect("created VM")
+        .to_owned();
+    let _ = daemon.kill();
+
+    let daemon = Daemon::start_with_env(&state, &environment);
+    let text = fs::read_to_string(&log).expect("fake log");
+    assert!(
+        text.contains(&format!("remove {vm_name}")),
+        "restart must remove the exact recorded VM {vm_name}"
+    );
+    let interrupted = run_json(&state, &["task", "get", &task_id]);
+    assert_eq!(interrupted["status"], "interrupted");
+    assert_eq!(interrupted["activation"]["status"], "interrupted");
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn serializes_tasks_for_one_repository() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
+    let (script, log) = write_fake_msb(temporary.path());
+    let daemon = Daemon::start_with_env(
+        &state,
+        &[
+            ("USINE_MSB", script.to_str().expect("fake script path")),
+            ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
+            ("USINE_FAKE_MSB_EXEC_SLEEP", "1"),
+        ],
+    );
+    let repository = run_json_in(
+        &state,
+        Some(temporary.path()),
+        &["repository", "register", "repository"],
+    );
+    let repository_id = repository["id"].as_i64().expect("repository identifier");
+    let repository_id = repository_id.to_string();
+    run_json(
+        &state,
+        &[
+            "repository",
+            "configure",
+            &repository_id,
+            "--image",
+            "image",
+            "--project-check",
+            "cargo test",
+        ],
+    );
+    let first = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            &base,
+        ],
+    );
+    let second = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            &base,
+        ],
+    );
+    let first_id = first["id"].as_i64().expect("task identifier").to_string();
+    let second_id = second["id"].as_i64().expect("task identifier").to_string();
+    assert_eq!(wait_for_task(&state, &first_id)["status"], "failed");
+    assert_eq!(wait_for_task(&state, &second_id)["status"], "failed");
+
+    let text = fs::read_to_string(&log).expect("fake log");
+    let lines = text.lines().collect::<Vec<_>>();
+    let first_end = lines
+        .iter()
+        .position(|line| line.starts_with("exec-end "))
+        .expect("first exec end");
+    let second_start = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("exec-start "))
+        .nth(1)
+        .map(|(index, _)| index)
+        .expect("second exec start");
+    assert!(
+        first_end < second_start,
+        "the second task must not start before the first finishes:\n{text}"
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn different_repositories_run_concurrently() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let first_path = temporary.path().join("first");
+    let second_path = temporary.path().join("second");
+    init_repository(&first_path);
+    init_repository(&second_path);
+    let first_base = git_stdout(&first_path, &["rev-parse", "HEAD"]);
+    let second_base = git_stdout(&second_path, &["rev-parse", "HEAD"]);
+    let (script, log) = write_fake_msb(temporary.path());
+    let daemon = Daemon::start_with_env(
+        &state,
+        &[
+            ("USINE_MSB", script.to_str().expect("fake script path")),
+            ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
+            ("USINE_FAKE_MSB_EXEC_SLEEP", "2"),
+        ],
+    );
+    let first = run_json_in(
+        &state,
+        Some(temporary.path()),
+        &["repository", "register", "first"],
+    );
+    let second = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            second_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    for (repository, base) in [(&first, &first_base), (&second, &second_base)] {
+        let id = repository["id"].as_i64().expect("repository identifier");
+        let id = id.to_string();
+        run_json(
+            &state,
+            &[
+                "repository",
+                "configure",
+                &id,
+                "--image",
+                "image",
+                "--project-check",
+                "cargo test",
+            ],
+        );
+        run_json(
+            &state,
+            &["task", "admit", "--repository", &id, "--base-sha", base],
+        );
+    }
+    wait_for(|| {
+        fs::read_to_string(&log)
+            .map(|text| {
+                text.lines()
+                    .filter(|line| line.starts_with("exec-start "))
+                    .count()
+                    >= 2
+                    && text.lines().any(|line| line.starts_with("exec-end "))
+            })
+            .unwrap_or(false)
+    });
+    let text = fs::read_to_string(&log).expect("fake log");
+    let lines = text.lines().collect::<Vec<_>>();
+    let starts = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.starts_with("exec-start "))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let first_end = lines
+        .iter()
+        .position(|line| line.starts_with("exec-end "))
+        .expect("first exec end");
+    assert!(
+        starts[1] < first_end,
+        "separate repositories must run concurrently:\n{text}"
+    );
+    assert!(daemon.shutdown().success());
 }

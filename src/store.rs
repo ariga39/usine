@@ -1,18 +1,22 @@
-//! Repository identity, Task contract, and durable facts in the Rust-only database.
+//! Repository configuration, Task admission, and durable activation evidence.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::git;
 
 pub const DATABASE_FILE: &str = "usine-v3.sqlite";
-const ADMITTED: &str = "admitted";
-const CANCELLED: &str = "cancelled";
+pub const ADMITTED: &str = "admitted";
+pub const CANCELLED: &str = "cancelled";
+pub const RUNNING: &str = "running";
+pub const CHECKING: &str = "checking";
+pub const CHECKED: &str = "checked";
+pub const FAILED: &str = "failed";
+pub const INTERRUPTED: &str = "interrupted";
 const BASE_SHA_LENGTH: usize = 40;
-const TASK_COLUMNS: &str = "id, repository_id, base_sha, acceptance, status";
 
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -22,6 +26,11 @@ CREATE TABLE IF NOT EXISTS repositories (
     common_dir TEXT NOT NULL UNIQUE
 );
 
+CREATE TABLE IF NOT EXISTS repository_configs (
+    repository_id INTEGER PRIMARY KEY REFERENCES repositories(id),
+    config        TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id            INTEGER PRIMARY KEY,
     repository_id INTEGER NOT NULL REFERENCES repositories(id),
@@ -29,21 +38,69 @@ CREATE TABLE IF NOT EXISTS tasks (
     acceptance    TEXT NOT NULL,
     status        TEXT NOT NULL CHECK (status IN ('admitted', 'cancelled'))
 );
+
+CREATE TABLE IF NOT EXISTS activations (
+    id            INTEGER PRIMARY KEY,
+    task_id       INTEGER NOT NULL REFERENCES tasks(id),
+    status        TEXT NOT NULL,
+    vm_name       TEXT,
+    candidate_sha TEXT,
+    config        TEXT NOT NULL,
+    checks        TEXT NOT NULL DEFAULT '[]',
+    error         TEXT
+);
 "#;
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SandboxConfig {
+    pub image: String,
+    pub max_duration: String,
+    pub project_check: String,
+    #[serde(default)]
+    pub acceptance_checks: Vec<String>,
+    /// Optional microsandbox network configuration file for the implementer.
+    /// The file is expected to deny egress by default; without it the VM has no network.
+    #[serde(default)]
+    pub network_config: Option<String>,
+    /// Optional microsandbox secret-name map for the implementer.
+    #[serde(default)]
+    pub secret_config: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Repository {
     pub id: i64,
     pub common_dir: String,
+    pub config: Option<SandboxConfig>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct CheckResult {
+    pub name: String,
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Activation {
+    pub id: i64,
+    pub status: String,
+    pub vm_name: Option<String>,
+    pub candidate_sha: Option<String>,
+    pub checks: Vec<CheckResult>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Task {
     pub id: i64,
     pub repository_id: i64,
     pub base_sha: String,
     pub acceptance: Vec<String>,
     pub status: String,
+    pub activation: Option<Activation>,
 }
 
 /// Open the fixed Rust database after the daemon owns the state directory.
@@ -59,71 +116,109 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
 
 /// Register a repository by its canonical Git common directory.
 pub fn register_repository(connection: &Connection, path: &Path) -> Result<Repository> {
-    let path = path.canonicalize().map_err(|error| {
-        Error::invalid(format!(
-            "repository path {} is not accessible: {error}",
-            path.display()
-        ))
-    })?;
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&path)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-    if !output.status.success() {
-        return Err(Error::invalid(format!(
-            "{} is not a Git repository: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let reported = String::from_utf8(output.stdout)
-        .map_err(|_| Error::invalid("git returned a common directory that is not UTF-8"))?;
-    let reported = PathBuf::from(reported.trim());
-    let reported = if reported.is_absolute() {
-        reported
-    } else {
-        path.join(reported)
-    };
-    let common = reported.canonicalize().map_err(|error| {
-        Error::invalid(format!(
-            "repository common directory {} is not accessible: {error}",
-            reported.display()
-        ))
-    })?;
+    let common = git::common_dir(path)?;
     let common_dir = common
         .to_str()
         .ok_or_else(|| Error::invalid("repository common directory is not UTF-8"))?;
-
     connection.execute(
         "INSERT INTO repositories (common_dir) VALUES (?1) \
          ON CONFLICT(common_dir) DO NOTHING",
         [common_dir],
     )?;
-    Ok(connection.query_row(
-        "SELECT id, common_dir FROM repositories WHERE common_dir = ?1",
+    let id: i64 = connection.query_row(
+        "SELECT id FROM repositories WHERE common_dir = ?1",
         [common_dir],
-        repository,
-    )?)
+        |row| row.get(0),
+    )?;
+    get_repository(connection, id)
 }
 
 pub fn get_repository(connection: &Connection, id: i64) -> Result<Repository> {
     connection
         .query_row(
-            "SELECT id, common_dir FROM repositories WHERE id = ?1",
+            "SELECT r.id, r.common_dir, c.config \
+             FROM repositories r \
+             LEFT JOIN repository_configs c ON c.repository_id = r.id \
+             WHERE r.id = ?1",
             [id],
-            repository,
+            |row| {
+                let config = row
+                    .get::<_, Option<String>>(2)?
+                    .map(|text| serde_json::from_str(&text))
+                    .transpose()
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                Ok(Repository {
+                    id: row.get(0)?,
+                    common_dir: row.get(1)?,
+                    config,
+                })
+            },
         )
         .optional()?
         .ok_or_else(|| Error::not_found(format!("repository {id} does not exist")))
 }
 
-fn repository(row: &Row<'_>) -> rusqlite::Result<Repository> {
-    Ok(Repository {
-        id: row.get(0)?,
-        common_dir: row.get(1)?,
-    })
+/// Replace the sandbox and check settings used by future activations.
+pub fn configure_repository(
+    connection: &Connection,
+    id: i64,
+    mut config: SandboxConfig,
+) -> Result<Repository> {
+    get_repository(connection, id)?;
+    config.image = config.image.trim().to_owned();
+    config.max_duration = config.max_duration.trim().to_owned();
+    config.project_check = config.project_check.trim().to_owned();
+    config.acceptance_checks = config
+        .acceptance_checks
+        .into_iter()
+        .map(|item| item.trim().to_owned())
+        .collect();
+    config.network_config = optional_path(config.network_config, "network config")?;
+    config.secret_config = optional_path(config.secret_config, "secret config")?;
+    if config.image.is_empty() {
+        return Err(Error::invalid("sandbox image must not be empty"));
+    }
+    if config.max_duration.is_empty() {
+        return Err(Error::invalid("max duration must not be empty"));
+    }
+    if config.project_check.is_empty() {
+        return Err(Error::invalid("project check must not be empty"));
+    }
+    if config.acceptance_checks.iter().any(String::is_empty) {
+        return Err(Error::invalid("acceptance checks must not be empty"));
+    }
+    connection.execute(
+        "INSERT INTO repository_configs (repository_id, config) VALUES (?1, ?2) \
+         ON CONFLICT(repository_id) DO UPDATE SET config = excluded.config",
+        params![id, serde_json::to_string(&config)?],
+    )?;
+    get_repository(connection, id)
+}
+
+fn optional_path(value: Option<String>, name: &str) -> Result<Option<String>> {
+    match value {
+        Some(value) => {
+            let value = value.trim().to_owned();
+            if value.is_empty() {
+                Err(Error::invalid(format!("{name} must not be empty")))
+            } else {
+                Ok(Some(value))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn repository_config(connection: &Connection, id: i64) -> Result<Option<SandboxConfig>> {
+    connection
+        .query_row(
+            "SELECT config FROM repository_configs WHERE repository_id = ?1",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|text| serde_json::from_str(&text).map_err(Error::from))
+        .transpose()
 }
 
 /// Validate and persist one admitted Task.
@@ -165,45 +260,357 @@ pub fn admit_task(
 }
 
 pub fn get_task(connection: &Connection, id: i64) -> Result<Task> {
-    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1");
-    let stored = connection
-        .query_row(&sql, [id], stored_task)
+    connection
+        .query_row(
+            "SELECT t.id, t.repository_id, t.base_sha, t.acceptance, t.status, \
+                    a.id, a.status, a.vm_name, a.candidate_sha, a.checks, a.error \
+             FROM tasks t \
+             LEFT JOIN activations a ON a.id = \
+                 (SELECT MAX(id) FROM activations WHERE task_id = t.id) \
+             WHERE t.id = ?1",
+            [id],
+            task,
+        )
         .optional()?
-        .ok_or_else(|| Error::not_found(format!("task {id} does not exist")))?;
-    into_task(stored)
+        .ok_or_else(|| Error::not_found(format!("task {id} does not exist")))
 }
 
-/// Cancel a queued Task and return its new durable state.
+fn task(row: &Row<'_>) -> rusqlite::Result<Task> {
+    let stored_status: String = row.get(4)?;
+    let activation = match row.get::<_, Option<i64>>(5)? {
+        Some(id) => Some(Activation {
+            id,
+            status: row.get(6)?,
+            vm_name: row.get(7)?,
+            candidate_sha: row.get(8)?,
+            checks: serde_json::from_str(&row.get::<_, String>(9)?).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    9,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
+            error: row.get(10)?,
+        }),
+        None => None,
+    };
+    let status = if stored_status == CANCELLED {
+        CANCELLED.to_owned()
+    } else {
+        activation
+            .as_ref()
+            .map_or_else(|| stored_status.clone(), |record| record.status.clone())
+    };
+    Ok(Task {
+        id: row.get(0)?,
+        repository_id: row.get(1)?,
+        base_sha: row.get(2)?,
+        acceptance: serde_json::from_str(&row.get::<_, String>(3)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+        status,
+        activation,
+    })
+}
+
+/// The next admitted Task for a repository that has never had an activation.
+pub fn pending_task(connection: &Connection, repository_id: i64) -> Result<Option<Task>> {
+    let id = connection
+        .query_row(
+            "SELECT t.id FROM tasks t \
+             WHERE t.repository_id = ?1 AND t.status = ?2 \
+               AND NOT EXISTS (SELECT 1 FROM activations a WHERE a.task_id = t.id) \
+             ORDER BY t.id LIMIT 1",
+            params![repository_id, ADMITTED],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    id.map(|id| get_task(connection, id)).transpose()
+}
+
+/// Insert the one durable activation record for an admitted Task.
+pub fn start_activation(
+    connection: &mut Connection,
+    task_id: i64,
+    config: &SandboxConfig,
+) -> Result<Option<Activation>> {
+    let transaction = connection.transaction()?;
+    let eligible: Option<i64> = transaction
+        .query_row(
+            "SELECT id FROM tasks \
+             WHERE id = ?1 AND status = ?2 \
+               AND NOT EXISTS (SELECT 1 FROM activations WHERE task_id = ?1)",
+            params![task_id, ADMITTED],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(_) = eligible else {
+        transaction.commit()?;
+        return Ok(None);
+    };
+    transaction.execute(
+        "INSERT INTO activations (task_id, status, config) VALUES (?1, ?2, ?3)",
+        params![task_id, RUNNING, serde_json::to_string(config)?],
+    )?;
+    let id = transaction.last_insert_rowid();
+    transaction.commit()?;
+    activation(connection, id).map(Some)
+}
+
+pub fn set_vm(connection: &Connection, activation_id: i64, vm_name: &str) -> Result<()> {
+    connection.execute(
+        "UPDATE activations SET vm_name = ?1 WHERE id = ?2",
+        params![vm_name, activation_id],
+    )?;
+    Ok(())
+}
+
+pub fn clear_vm(connection: &Connection, activation_id: i64) -> Result<()> {
+    connection.execute(
+        "UPDATE activations SET vm_name = NULL WHERE id = ?1",
+        [activation_id],
+    )?;
+    Ok(())
+}
+
+pub fn mark_checking(
+    connection: &Connection,
+    activation_id: i64,
+    candidate_sha: &str,
+) -> Result<()> {
+    connection.execute(
+        "UPDATE activations SET status = ?1, candidate_sha = ?2 WHERE id = ?3",
+        params![CHECKING, candidate_sha, activation_id],
+    )?;
+    Ok(())
+}
+
+pub fn finish_activation(
+    connection: &mut Connection,
+    activation_id: i64,
+    task_id: i64,
+    status: &str,
+    checks: &[CheckResult],
+    error: Option<&str>,
+) -> Result<Activation> {
+    let transaction = connection.transaction()?;
+    let stored_status: String =
+        transaction.query_row("SELECT status FROM tasks WHERE id = ?1", [task_id], |row| {
+            row.get(0)
+        })?;
+    let status = if stored_status == CANCELLED {
+        CANCELLED
+    } else {
+        status
+    };
+    transaction.execute(
+        "UPDATE activations SET status = ?1, checks = ?2, error = ?3 WHERE id = ?4",
+        params![status, serde_json::to_string(checks)?, error, activation_id],
+    )?;
+    transaction.commit()?;
+    activation(connection, activation_id)
+}
+
 pub fn cancel_task(connection: &Connection, id: i64) -> Result<Task> {
     let task = get_task(connection, id)?;
-    if task.status != ADMITTED {
-        return Err(Error::conflict(format!("task {id} is already cancelled")));
+    match task.status.as_str() {
+        CANCELLED => Err(Error::conflict(format!("task {id} is already cancelled"))),
+        ADMITTED | RUNNING | CHECKING => {
+            connection.execute(
+                "UPDATE tasks SET status = ?1 WHERE id = ?2",
+                params![CANCELLED, id],
+            )?;
+            get_task(connection, id)
+        }
+        other => Err(Error::conflict(format!(
+            "task {id} is {other} and is no longer active"
+        ))),
     }
+}
+
+pub fn active_activation(connection: &Connection, task_id: i64) -> Result<Option<Activation>> {
+    let id = connection
+        .query_row(
+            "SELECT id FROM activations WHERE task_id = ?1 AND status IN (?2, ?3) \
+             ORDER BY id DESC LIMIT 1",
+            params![task_id, RUNNING, CHECKING],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    id.map(|id| activation(connection, id)).transpose()
+}
+
+pub fn activation(connection: &Connection, id: i64) -> Result<Activation> {
+    connection
+        .query_row(
+            "SELECT id, status, vm_name, candidate_sha, checks, error \
+             FROM activations WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(Activation {
+                    id: row.get(0)?,
+                    status: row.get(1)?,
+                    vm_name: row.get(2)?,
+                    candidate_sha: row.get(3)?,
+                    checks: serde_json::from_str(&row.get::<_, String>(4)?).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            4,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
+                    error: row.get(5)?,
+                })
+            },
+        )
+        .map_err(Error::from)
+}
+
+/// Mark every activation that was still executing as interrupted on restart.
+pub fn interrupt_active(connection: &Connection) -> Result<()> {
     connection.execute(
-        "UPDATE tasks SET status = ?1 WHERE id = ?2",
-        params![CANCELLED, id],
+        "UPDATE activations SET status = ?1 WHERE status IN (?2, ?3)",
+        params![INTERRUPTED, RUNNING, CHECKING],
     )?;
-    get_task(connection, id)
+    Ok(())
 }
 
-type StoredTask = (i64, i64, String, String, String);
-
-fn stored_task(row: &Row<'_>) -> rusqlite::Result<StoredTask> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-    ))
+/// Exact VM names still recorded on durable activations.
+pub fn recorded_vms(connection: &Connection) -> Result<Vec<(i64, String)>> {
+    let mut statement =
+        connection.prepare("SELECT id, vm_name FROM activations WHERE vm_name IS NOT NULL")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn into_task((id, repository_id, base_sha, acceptance, status): StoredTask) -> Result<Task> {
-    Ok(Task {
-        id,
-        repository_id,
-        base_sha,
-        acceptance: serde_json::from_str(&acceptance)?,
-        status,
-    })
+pub fn pending_repository_ids(connection: &Connection) -> Result<Vec<i64>> {
+    let mut statement = connection.prepare(
+        "SELECT DISTINCT t.repository_id FROM tasks t \
+         WHERE t.status = ?1 \
+           AND NOT EXISTS (SELECT 1 FROM activations a WHERE a.task_id = t.id) \
+         ORDER BY t.repository_id",
+    )?;
+    let rows = statement.query_map([ADMITTED], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn connection() -> Connection {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        connection.execute_batch(SCHEMA).expect("schema");
+        connection
+    }
+
+    #[test]
+    fn activation_keeps_the_configuration_used_at_start() {
+        let connection = connection();
+        connection
+            .execute(
+                "INSERT INTO repositories (id, common_dir) VALUES (1, '/repo')",
+                [],
+            )
+            .expect("repository");
+        let first = SandboxConfig {
+            image: "image:one".to_owned(),
+            max_duration: "1h".to_owned(),
+            project_check: "cargo test".to_owned(),
+            acceptance_checks: vec![],
+            network_config: None,
+            secret_config: None,
+        };
+        let mut connection = connection;
+        let task = {
+            let connection = &connection;
+            connection
+                .execute(
+                    "INSERT INTO tasks (id, repository_id, base_sha, acceptance, status) \
+                     VALUES (1, 1, ?1, '[]', ?2)",
+                    params!["0".repeat(40), ADMITTED],
+                )
+                .expect("task");
+            get_task(connection, 1).expect("task")
+        };
+        let activation =
+            start_activation(&mut connection, task.id, &first).expect("start activation");
+        assert!(activation.is_some());
+        let stored = start_activation(&mut connection, task.id, &first).expect("duplicate");
+        assert!(stored.is_none(), "a task is activated only once");
+    }
+
+    #[test]
+    fn keeps_t1_rows_when_t2_tables_are_added() {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE repositories (id INTEGER PRIMARY KEY, common_dir TEXT NOT NULL UNIQUE);
+                 CREATE TABLE tasks (
+                     id INTEGER PRIMARY KEY,
+                     repository_id INTEGER NOT NULL REFERENCES repositories(id),
+                     base_sha TEXT NOT NULL,
+                     acceptance TEXT NOT NULL,
+                     status TEXT NOT NULL CHECK (status IN ('admitted', 'cancelled'))
+                 );",
+            )
+            .expect("T1 schema");
+        connection
+            .execute(
+                "INSERT INTO repositories (id, common_dir) VALUES (1, '/repo')",
+                [],
+            )
+            .expect("repository");
+        connection
+            .execute(
+                "INSERT INTO tasks (id, repository_id, base_sha, acceptance, status) \
+                 VALUES (1, 1, ?1, '[\"kept\"]', 'admitted')",
+                params!["1".repeat(40)],
+            )
+            .expect("task");
+        connection.execute_batch(SCHEMA).expect("T2 schema");
+
+        let task = get_task(&connection, 1).expect("preserved task");
+        assert_eq!(task.status, ADMITTED);
+        assert_eq!(task.acceptance, vec!["kept".to_owned()]);
+        assert_eq!(
+            get_repository(&connection, 1)
+                .expect("preserved repository")
+                .id,
+            1
+        );
+    }
+
+    #[test]
+    fn task_status_follows_its_latest_activation() {
+        let connection = connection();
+        connection
+            .execute(
+                "INSERT INTO repositories (id, common_dir) VALUES (1, '/repo')",
+                [],
+            )
+            .expect("repository");
+        connection
+            .execute(
+                "INSERT INTO tasks (id, repository_id, base_sha, acceptance, status) \
+                 VALUES (1, 1, ?1, '[]', ?2)",
+                params!["0".repeat(40), ADMITTED],
+            )
+            .expect("task");
+        connection
+            .execute(
+                "INSERT INTO activations (task_id, status, config) \
+                 VALUES (1, 'checked', '{}')",
+                [],
+            )
+            .expect("activation");
+        assert_eq!(get_task(&connection, 1).expect("task").status, CHECKED);
+    }
 }

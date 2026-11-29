@@ -13,6 +13,10 @@ pub enum Error {
     #[error("{0}")]
     Unavailable(String),
     #[error("{0}")]
+    Cancelled(String),
+    #[error("{0}")]
+    Cleanup(String),
+    #[error("{0}")]
     Internal(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -41,6 +45,10 @@ impl Error {
         Self::Unavailable(message.into())
     }
 
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::Cancelled(message.into())
+    }
+
     pub fn internal(message: impl fmt::Display) -> Self {
         Self::Internal(message.to_string())
     }
@@ -49,11 +57,14 @@ impl Error {
         match self {
             Self::Invalid(_) => "invalid_request",
             Self::NotFound(_) => "not_found",
-            Self::Conflict(_) => "conflict",
+            Self::Conflict(_) | Self::Cancelled(_) => "conflict",
             Self::Unavailable(_) => "unavailable",
-            Self::Internal(_) | Self::Io(_) | Self::Database(_) | Self::Json(_) | Self::Http(_) => {
-                "internal"
-            }
+            Self::Internal(_)
+            | Self::Cleanup(_)
+            | Self::Io(_)
+            | Self::Database(_)
+            | Self::Json(_)
+            | Self::Http(_) => "internal",
         }
     }
 }
