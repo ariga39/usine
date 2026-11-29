@@ -335,7 +335,7 @@ where
     if let Some(activation) = latest_activation(&transaction, task_id)? {
         if matches!(
             activation.status,
-            ActivationStatus::Preparing | ActivationStatus::Running
+            ActivationStatus::Preparing | ActivationStatus::Running | ActivationStatus::Checking
         ) {
             return Err(Error::ActivationRunning(task_id.to_owned()));
         }
@@ -424,6 +424,27 @@ pub fn record_candidate(
     Ok(())
 }
 
+pub fn mark_activation_checking(
+    connection: &mut Connection,
+    task_id: &str,
+    number: i64,
+) -> Result<()> {
+    let updated = connection.execute(
+        "UPDATE task_activations SET status = ?1, error = NULL \
+         WHERE task_id = ?2 AND activation = ?3 AND status = ?4",
+        params![
+            ActivationStatus::Checking.as_str(),
+            task_id,
+            number,
+            ActivationStatus::Candidate.as_str()
+        ],
+    )?;
+    if updated != 1 {
+        return Err(Error::ActivationStateChanged(task_id.to_owned()));
+    }
+    Ok(())
+}
+
 pub fn finish_activation(
     connection: &mut Connection,
     task_id: &str,
@@ -469,7 +490,10 @@ pub fn cancel_activation(connection: &mut Connection, task_id: &str) -> Result<O
     };
     if matches!(
         activation.status,
-        ActivationStatus::Preparing | ActivationStatus::Running | ActivationStatus::Candidate
+        ActivationStatus::Preparing
+            | ActivationStatus::Running
+            | ActivationStatus::Candidate
+            | ActivationStatus::Checking
     ) {
         let finished_at_ms = now_ms()?;
         let updated = transaction.execute(

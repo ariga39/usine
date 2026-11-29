@@ -1,8 +1,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -259,6 +259,17 @@ fn write_program(path: &Path, body: &str) {
     let mut permissions = fs::metadata(path).expect("program metadata").permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(path, permissions).expect("program permissions");
+}
+
+fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while started.elapsed() < timeout {
+        if predicate() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("condition was not reached within {timeout:?}");
 }
 
 #[test]
@@ -612,6 +623,115 @@ fn timeout_stops_the_check_process_group_before_checkout_cleanup() {
 }
 
 #[test]
+fn invalid_task_ids_do_not_create_lock_files_outside_the_lock_directory() {
+    let harness = Harness::new();
+    let cancel = harness.run(&["--json", "task", "cancel", "../escape"]);
+    assert_failure_code(&cancel, "task_not_found");
+    let activate = harness.run(&["--json", "task", "activate", "../../escape"]);
+    assert_failure_code(&activate, "task_not_found");
+    assert!(!harness.state_dir.join("escape.lock").exists());
+    assert!(
+        !harness
+            .state_dir
+            .parent()
+            .expect("state parent")
+            .join("escape.lock")
+            .exists()
+    );
+}
+
+#[test]
+fn concurrent_activate_and_cancel_share_the_task_critical_section() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+    fs::write(harness.hc_state.join("run-gate"), "wait").expect("run gate");
+
+    let activate = harness
+        .command()
+        .args(["--json", "task", "activate", "task-1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn activate");
+    wait_until(Duration::from_secs(5), || {
+        harness.activation_state("usine-task-1-1").is_dir()
+    });
+    let mut cancel = harness
+        .command()
+        .args(["--json", "task", "cancel", "task-1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cancel");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        cancel.try_wait().expect("cancel status").is_none(),
+        "cancel returned while activation startup held the task lock"
+    );
+    fs::write(harness.hc_state.join("run-gate-release"), "run").expect("release run gate");
+
+    let activated = activate.wait_with_output().expect("activate output");
+    let cancelled = cancel.wait_with_output().expect("cancel output");
+    assert_success(&activated);
+    assert_success(&cancelled);
+    assert!(!harness.activation_state("usine-task-1-1").exists());
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["activation"]["status"], "cancelled");
+    let worktree = PathBuf::from(task["activation"]["worktree"].as_str().expect("worktree"));
+    assert!(!worktree.exists());
+}
+
+#[test]
+fn running_host_check_prevents_activation_replacement() {
+    let harness = Harness::new();
+    harness.register_with_timeout(
+        "while [ ! -f \"$HOME/check-release\" ]; do sleep 0.05; done; test -f agent-output.txt",
+        10_000,
+    );
+    harness.submit("task-1", "Create the implementation output and commit it.");
+    harness.run_json(&["--json", "task", "activate", "task-1"]);
+
+    let settle = harness
+        .command()
+        .args(["--json", "task", "settle", "task-1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn settle");
+    wait_until(Duration::from_secs(5), || {
+        let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+        task["activation"]["status"] == "checking"
+    });
+
+    let replacement = harness.run(&["--json", "task", "activate", "task-1"]);
+    assert_failure_code(&replacement, "activation_running");
+
+    let mut cancel = harness
+        .command()
+        .args(["--json", "task", "cancel", "task-1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cancel");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        cancel.try_wait().expect("cancel status").is_none(),
+        "cancel returned before the bounded host check finished"
+    );
+
+    let release = harness.check_home("task-1", 1).join("check-release");
+    fs::write(&release, "run").expect("release check");
+    let settled = settle.wait_with_output().expect("settle output");
+    assert_success(&settled);
+    let cancelled = cancel.wait_with_output().expect("cancel output");
+    assert_success(&cancelled);
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["status"], "checked");
+    assert_eq!(task["activation"]["status"], "checked");
+}
+
+#[test]
 fn cancel_reclaims_a_running_terminal_and_worktree() {
     let harness = Harness::new();
     harness.register("test -f agent-output.txt");
@@ -681,6 +801,9 @@ run)
   mkdir -p "$dir"
   mv "$state/.labels.$$" "$dir/labels"
   printf '%s' "$cwd" > "$dir/cwd"
+  if [ -f "$state/run-gate" ]; then
+    while [ ! -f "$state/run-gate-release" ]; do sleep 0.05; done
+  fi
   ( cd "$cwd" && "$@" ) > "$dir/output" 2>&1
   code=$?
   printf '%s' "$code" > "$dir/exit"

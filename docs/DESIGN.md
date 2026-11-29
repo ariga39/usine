@@ -69,9 +69,15 @@ Candidate, runs the Repository `projectCheck`, runs `acceptanceChecks` only afte
 the project check passes, stores bounded outputs, and removes the checkout. A
 timed-out check's process group is stopped before checkout removal. Failed
 checks leave the Task at `candidate`; passed checks move it to `checked`.
-Activation transitions are fenced by durable status: a committed cancellation
-prevents a late activate or settle from recording running, candidate, or checked
-state. `task cancel` reclaims the current terminal and worktree without touching
+Activation startup and cancel/cleanup share a real per-task lock; it is not held
+while waiting for the Implementer. Host checks hold the lock and mark the
+activation `checking`, which prevents a replacement activation while checks run.
+A cancel during checking waits for that check's existing timeout before cleanup;
+there is no in-process cancellation mechanism. Activation transitions are also
+fenced by durable status: a committed
+cancellation prevents a late activate or settle from recording running,
+candidate, or checking state. Failed checks leave the Task at `candidate` so a
+later activation can retry. `task cancel` reclaims the current terminal and worktree without touching
 any terminal whose Usine labels do not match.
 
 The Rust state directory is selected by `--state-dir`, `USINE_STATE_DIR`, or the

@@ -209,10 +209,17 @@ before its disposable checkout is removed. A passing project check and all
 acceptance checks move the Task to `checked`. Any failing or timed-out check
 leaves it at `candidate` and `task settle` exits with `checks_failed`.
 
-Activation transitions are fenced by their durable status. Cancel commits the
-active activation as `cancelled` before cleanup; a concurrent activate or
-settle cannot later mark it running, candidate, or checked and receives
-`activation_state_changed`.
+Activation startup and cancel/cleanup share a real per-task lock. The lock is
+held through worktree preparation, `hc` startup, and terminal cleanup, but not
+while waiting for the Implementer. A running host check holds the same lock and
+moves the activation to `checking`; `task activate` is refused while it runs. A `task cancel` started during host
+checking waits for that check's existing timeout before cleanup; Usine adds no
+separate in-process cancellation mechanism.
+Activation transitions are also fenced by durable status. Cancel commits the
+active activation as `cancelled` before cleanup; a concurrent or late activate
+or settle cannot later mark it running, candidate, or checked and receives
+`activation_state_changed`. Failed checks return the activation to `failed` and
+the Task to `candidate`, so a later activation can retry.
 
 `task cancel` stops and removes the current activation terminal and its
 worktree. It refuses to touch a terminal unless all Usine activation labels

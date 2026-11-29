@@ -1,6 +1,7 @@
 //! One implementer activation: worktree, `hc` terminal, exact Candidate, checks.
 
 use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,52 @@ use crate::model::{ActivationStatus, CheckStatus, RepositoryView, TaskStatus, Ta
 use crate::store;
 use crate::workspace;
 
+struct TaskLock {
+    file: File,
+}
+
+impl Drop for TaskLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+fn acquire_task_lock(state_dir: &Path, task_id: &str) -> Result<TaskLock> {
+    crate::model::validate_identifier(task_id)
+        .map_err(|_| Error::TaskNotFound(task_id.to_owned()))?;
+    let directory = state_dir.join("locks");
+    std::fs::create_dir_all(&directory).map_err(|source| Error::Io {
+        action: "create task lock directory",
+        path: directory.clone(),
+        source,
+    })?;
+    let path = directory.join(format!("{task_id}.lock"));
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|source| Error::Io {
+            action: "open task lock",
+            path: path.clone(),
+            source,
+        })?;
+    fs2::FileExt::lock_exclusive(&file).map_err(|source| Error::Io {
+        action: "lock task",
+        path,
+        source,
+    })?;
+    Ok(TaskLock { file })
+}
+
+fn activation_is_active(status: ActivationStatus) -> bool {
+    matches!(
+        status,
+        ActivationStatus::Preparing | ActivationStatus::Running | ActivationStatus::Checking
+    )
+}
+
 fn implementer_prompt(brief: &Path) -> String {
     format!(
         "Brief: {}\nRead the read-only Task brief and implement it. \
@@ -24,6 +71,12 @@ fn implementer_prompt(brief: &Path) -> String {
 }
 
 pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) -> Result<TaskView> {
+    if let Some(prior) = store::latest_activation(connection, task_id)? {
+        if activation_is_active(prior.status) {
+            return Err(Error::ActivationRunning(task_id.to_owned()));
+        }
+    }
+    let _lock = acquire_task_lock(state_dir, task_id)?;
     let Some(view) = store::get_task(connection, task_id)? else {
         return Err(Error::TaskNotFound(task_id.to_owned()));
     };
@@ -34,10 +87,7 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
         return Err(Error::ChecksNotConfigured(view.task.repository_id.clone()));
     }
     if let Some(prior) = store::latest_activation(connection, task_id)? {
-        if matches!(
-            prior.status,
-            ActivationStatus::Preparing | ActivationStatus::Running
-        ) {
+        if activation_is_active(prior.status) {
             return Err(Error::ActivationRunning(task_id.to_owned()));
         }
         herdr::cleanup(&prior.terminal, task_id, prior.number)?;
@@ -171,6 +221,17 @@ pub fn settle(
             Some(deadline) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    let _lock = acquire_task_lock(state_dir, task_id)?;
+                    let current =
+                        store::activation_by_number(connection, task_id, activation.number)?
+                            .ok_or_else(|| Error::ActivationNotFound(task_id.to_owned()))?;
+                    if current.status != ActivationStatus::Running {
+                        let _ = workspace::cleanup_worktree(
+                            Path::new(&repository_view.repository.path),
+                            Path::new(&activation.worktree),
+                        );
+                        return Err(Error::ActivationStateChanged(task_id.to_owned()));
+                    }
                     let _ = herdr::cleanup(&activation.terminal, task_id, activation.number);
                     let _ = workspace::cleanup_worktree(
                         Path::new(&repository_view.repository.path),
@@ -202,6 +263,7 @@ pub fn settle(
         }
     }
 
+    let _lock = acquire_task_lock(state_dir, task_id)?;
     herdr::cleanup(&activation.terminal, task_id, activation.number)?;
     let current = store::activation_by_number(connection, task_id, activation.number)?
         .ok_or_else(|| Error::ActivationNotFound(task_id.to_owned()))?;
@@ -244,6 +306,10 @@ pub fn settle(
         let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree);
         return Err(error);
     }
+    if let Err(error) = store::mark_activation_checking(connection, task_id, activation.number) {
+        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree);
+        return Err(error);
+    }
 
     let checks = match workspace::run_checks(
         &repository_view.repository,
@@ -258,7 +324,7 @@ pub fn settle(
                 connection,
                 task_id,
                 activation.number,
-                ActivationStatus::Candidate,
+                ActivationStatus::Checking,
                 ActivationStatus::Failed,
                 Some(error.code()),
                 Some(TaskStatus::Candidate),
@@ -280,7 +346,7 @@ pub fn settle(
             connection,
             task_id,
             activation.number,
-            ActivationStatus::Candidate,
+            ActivationStatus::Checking,
             ActivationStatus::Checked,
             None,
             Some(TaskStatus::Checked),
@@ -296,7 +362,7 @@ pub fn settle(
             connection,
             task_id,
             activation.number,
-            ActivationStatus::Candidate,
+            ActivationStatus::Checking,
             ActivationStatus::Failed,
             Some("checks_failed"),
             Some(TaskStatus::Candidate),
@@ -305,7 +371,8 @@ pub fn settle(
     }
 }
 
-pub fn cancel(connection: &mut Connection, _state_dir: &Path, task_id: &str) -> Result<TaskView> {
+pub fn cancel(connection: &mut Connection, state_dir: &Path, task_id: &str) -> Result<TaskView> {
+    let _lock = acquire_task_lock(state_dir, task_id)?;
     let Some(activation) = store::cancel_activation(connection, task_id)? else {
         return Err(Error::ActivationNotFound(task_id.to_owned()));
     };
