@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 
@@ -89,20 +91,30 @@ pub fn ensure_commit(repository: &Path, sha: &str) -> Result<()> {
     }
 }
 
+static SEED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 /// Create a self-contained bundle for one commit so a fresh guest can fetch it.
-pub fn seed_bundle(repository: &Path, sha: &str, destination: &Path) -> Result<()> {
-    run(repository, &["update-ref", "refs/usine/seed", sha])?;
+/// The bundle carries an isolated temporary ref, never a reusable fixed ref.
+pub fn seed_bundle(repository: &Path, sha: &str, destination: &Path) -> Result<String> {
+    let sequence = SEED_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let reference = format!("refs/usine/seeds/{}-{nanos}-{sequence}", std::process::id());
+    run(repository, &["update-ref", &reference, sha, ""])?;
     let destination = path_arg(destination)?;
     let result = run(
         repository,
-        &["bundle", "create", destination.as_str(), "refs/usine/seed"],
+        &["bundle", "create", destination.as_str(), &reference],
     );
     let _ = Command::new("git")
         .arg("-C")
         .arg(repository)
-        .args(["update-ref", "-d", "refs/usine/seed"])
+        .args(["update-ref", "-d", &reference])
         .output();
-    result.map(|_| ())
+    result?;
+    Ok(reference)
 }
 
 pub fn ref_bundle(repository: &Path, reference: &str, destination: &Path) -> Result<()> {
@@ -203,57 +215,56 @@ mod tests {
 
     use super::*;
 
+    fn git(path: &Path, arguments: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(arguments)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {arguments:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn configure_identity(path: &Path) {
+        git(path, &["config", "user.name", "Usine Test"]);
+        git(path, &["config", "user.email", "usine@example.invalid"]);
+    }
+
     fn repository() -> (TempDir, PathBuf) {
         let temporary = TempDir::new().expect("temporary directory");
         let path = temporary.path().join("repository");
         fs::create_dir_all(&path).expect("repository directory");
-        Command::new("git")
-            .args(["init", "-q"])
-            .arg(&path)
-            .status()
-            .expect("git init");
-        Command::new("git")
-            .arg("-C")
-            .arg(&path)
-            .args(["config", "user.name", "Usine Test"])
-            .status()
-            .expect("git config");
-        Command::new("git")
-            .arg("-C")
-            .arg(&path)
-            .args(["config", "user.email", "usine@example.invalid"])
-            .status()
-            .expect("git config");
+        git(&path, &["init", "-q"]);
+        configure_identity(&path);
         fs::write(path.join("README.md"), "base\n").expect("write file");
-        Command::new("git")
-            .arg("-C")
-            .arg(&path)
-            .args(["add", "."])
-            .status()
-            .expect("git add");
-        Command::new("git")
-            .arg("-C")
-            .arg(&path)
-            .args(["commit", "-qm", "base"])
-            .status()
-            .expect("git commit");
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-qm", "base"]);
         (temporary, path)
+    }
+
+    fn clone(repository: &Path, destination: &Path) {
+        let output = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(repository)
+            .arg(destination)
+            .output()
+            .expect("clone");
+        assert!(
+            output.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        configure_identity(destination);
     }
 
     fn commit_descendant(path: &Path) {
         fs::write(path.join("candidate.txt"), "candidate\n").expect("write candidate");
-        Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .args(["add", "."])
-            .status()
-            .expect("git add");
-        Command::new("git")
-            .arg("-C")
-            .arg(path)
-            .args(["commit", "-qm", "candidate"])
-            .status()
-            .expect("git commit");
+        git(path, &["add", "."]);
+        git(path, &["commit", "-qm", "candidate"]);
     }
 
     #[test]
@@ -261,12 +272,7 @@ mod tests {
         let (temporary, repository_path) = repository();
         let base = rev_parse(&repository_path, "HEAD").expect("base");
         let guest = temporary.path().join("guest");
-        Command::new("git")
-            .args(["clone", "-q"])
-            .arg(&repository_path)
-            .arg(&guest)
-            .status()
-            .expect("clone");
+        clone(&repository_path, &guest);
         commit_descendant(&guest);
         let candidate = rev_parse(&guest, "HEAD").expect("candidate");
         let bundle = temporary.path().join("candidate.bundle");
@@ -293,11 +299,18 @@ mod tests {
     }
 
     #[test]
-    fn seed_bundle_carries_the_exact_base() {
+    fn seed_bundle_carries_the_exact_base_without_keeping_a_ref() {
         let (temporary, repository_path) = repository();
         let base = rev_parse(&repository_path, "HEAD").expect("base");
+        git(&repository_path, &["update-ref", "refs/usine/seed", &base]);
         let bundle = temporary.path().join("seed.bundle");
-        seed_bundle(&repository_path, &base, &bundle).expect("seed bundle");
+        let reference = seed_bundle(&repository_path, &base, &bundle).expect("seed bundle");
+        assert_ne!(reference, "refs/usine/seed");
+        assert_eq!(
+            rev_parse(&repository_path, "refs/usine/seed").expect("existing ref"),
+            base,
+            "seed_bundle must not clobber an existing ref"
+        );
         let list = Command::new("git")
             .args(["bundle", "list-heads"])
             .arg(&bundle)
@@ -306,7 +319,14 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&list.stdout)
                 .lines()
-                .any(|line| line.ends_with(" refs/usine/seed"))
+                .any(|line| line.ends_with(&format!(" {reference}")))
         );
+        let stored = Command::new("git")
+            .arg("-C")
+            .arg(&repository_path)
+            .args(["show-ref", "--verify", "--quiet", &reference])
+            .status()
+            .expect("show ref");
+        assert!(!stored.success(), "the temporary seed ref must be removed");
     }
 }

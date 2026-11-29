@@ -165,14 +165,14 @@ pub fn result(name: &str, command: &str, output: &Output) -> CheckResult {
     }
 }
 
-pub fn implementer_script(base_sha: &str, task_id: i64) -> String {
+pub fn implementer_script(base_sha: &str, task_id: i64, seed_reference: &str) -> String {
     format!(
         r#"set -eu
 test -f {EXCHANGE_MOUNT}/brief.md
 rm -rf {WORK_REPO}
 git init -q {WORK_REPO}
 cd {WORK_REPO}
-git fetch -q {EXCHANGE_MOUNT}/seed.bundle refs/usine/seed:refs/heads/base
+git fetch -q {EXCHANGE_MOUNT}/seed.bundle {seed_reference}:refs/heads/base
 git checkout -q base
 git config user.name "$GIT_AUTHOR_NAME"
 git config user.email "$GIT_AUTHOR_EMAIL"
@@ -251,9 +251,13 @@ mod tests {
 
     #[test]
     fn scripts_seed_the_guest_from_the_exchange() {
-        let implementer = implementer_script("0123456789abcdef0123456789abcdef01234567", 4);
+        let implementer = implementer_script(
+            "0123456789abcdef0123456789abcdef01234567",
+            4,
+            "refs/usine/seeds/seed-reference",
+        );
         assert!(implementer.contains("/exchange/seed.bundle"));
-        assert!(implementer.contains("refs/usine/seed"));
+        assert!(implementer.contains("refs/usine/seeds/seed-reference"));
         assert!(implementer.contains("git status --porcelain"));
         let verifier = verifier_setup_script("refs/usine/activations/4");
         assert!(verifier.contains("refs/usine/activations/4"));

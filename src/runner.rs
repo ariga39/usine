@@ -267,12 +267,12 @@ impl AppState {
         let path = Path::new(&repository.common_dir);
         let implementer = self.exchange("implementer-")?;
         write_brief(&implementer.path().join("brief.md"), task)?;
-        git::seed_bundle(
+        let seed_reference = git::seed_bundle(
             path,
             &task.base_sha,
             &implementer.path().join("seed.bundle"),
         )?;
-        let script = sandbox::implementer_script(&task.base_sha, task.id);
+        let script = sandbox::implementer_script(&task.base_sha, task.id, &seed_reference);
         let bundle = implementer.path().join("candidate.bundle");
         let copy_target = bundle.clone();
         let environment = [

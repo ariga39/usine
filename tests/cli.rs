@@ -568,6 +568,66 @@ fn cli_fails_fast_without_a_running_daemon() {
         .stderr(predicate::str::contains("usine daemon is not running"));
 }
 
+fn durable_id(value: &Value) -> String {
+    value["id"]
+        .as_i64()
+        .expect("durable identifier")
+        .to_string()
+}
+
+fn register_repository(state: &Path, cwd: Option<&Path>, path: &str) -> Value {
+    run_json_in(state, cwd, &["repository", "register", path])
+}
+
+fn configure_repository(
+    state: &Path,
+    repository_id: &str,
+    image: &str,
+    project_check: &str,
+    acceptance_checks: &[&str],
+    extra: &[&str],
+) -> Value {
+    let mut arguments = vec![
+        "repository",
+        "configure",
+        repository_id,
+        "--image",
+        image,
+        "--project-check",
+        project_check,
+    ];
+    for check in acceptance_checks {
+        arguments.push("--acceptance-check");
+        arguments.push(check);
+    }
+    arguments.extend_from_slice(extra);
+    run_json(state, &arguments)
+}
+
+fn admit_task(state: &Path, repository_id: &str, base_sha: &str, acceptance: &[&str]) -> Value {
+    let mut arguments = vec![
+        "task",
+        "admit",
+        "--repository",
+        repository_id,
+        "--base-sha",
+        base_sha,
+    ];
+    for item in acceptance {
+        arguments.push("--acceptance");
+        arguments.push(item);
+    }
+    run_json(state, &arguments)
+}
+
+fn start_fake_daemon(state: &Path, script: &Path, log: &Path, extra: &[(&str, &str)]) -> Daemon {
+    let script = script.to_str().expect("fake script path");
+    let log = log.to_str().expect("fake log path");
+    let mut environment = vec![("USINE_MSB", script), ("USINE_FAKE_MSB_LOG", log)];
+    environment.extend_from_slice(extra);
+    Daemon::start_with_env(state, &environment)
+}
+
 #[test]
 fn repository_configuration_updates_future_activations() {
     let temporary = TempDir::new().expect("temp directory");
@@ -576,26 +636,16 @@ fn repository_configuration_updates_future_activations() {
     init_repository(&repository_path);
 
     let daemon = Daemon::start(&state);
-    let repository = run_json_in(
-        &state,
-        Some(temporary.path()),
-        &["repository", "register", "repository"],
-    );
-    let id = repository["id"].as_i64().expect("repository identifier");
-    let id = id.to_string();
+    let repository = register_repository(&state, Some(temporary.path()), "repository");
+    let id = durable_id(&repository);
 
-    let configured = run_json(
+    let configured = configure_repository(
         &state,
+        &id,
+        "usine-v3-opencode:arm64",
+        "cargo test",
+        &["cargo clippy"],
         &[
-            "repository",
-            "configure",
-            &id,
-            "--image",
-            "usine-v3-opencode:arm64",
-            "--project-check",
-            "cargo test",
-            "--acceptance-check",
-            "cargo clippy",
             "--max-duration",
             "30m",
             "--network-config",
@@ -619,18 +669,7 @@ fn repository_configuration_updates_future_activations() {
         "/protected/secrets.yaml"
     );
 
-    let updated = run_json(
-        &state,
-        &[
-            "repository",
-            "configure",
-            &id,
-            "--image",
-            "usine-v3-spike:arm64",
-            "--project-check",
-            "make check",
-        ],
-    );
+    let updated = configure_repository(&state, &id, "usine-v3-spike:arm64", "make check", &[], &[]);
     assert_eq!(updated["config"]["image"], "usine-v3-spike:arm64");
     assert_eq!(updated["config"]["acceptance_checks"], json!([]));
     assert_eq!(updated["config"]["network_config"], Value::Null);
@@ -666,51 +705,28 @@ fn freezes_the_candidate_before_running_checks_in_a_fresh_vm() {
     let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
     let (candidate, bundle) = candidate_bundle(&temporary, &repository_path);
     let (script, log) = write_fake_msb(temporary.path());
-    let log_text = log.to_str().expect("fake log path");
-    let script_text = script.to_str().expect("fake script path");
-    let bundle_text = bundle.to_str().expect("candidate bundle path");
 
-    let daemon = Daemon::start_with_env(
+    let daemon = start_fake_daemon(
         &state,
-        &[
-            ("USINE_MSB", script_text),
-            ("USINE_FAKE_MSB_LOG", log_text),
-            ("USINE_FAKE_MSB_CANDIDATE", bundle_text),
-        ],
+        &script,
+        &log,
+        &[(
+            "USINE_FAKE_MSB_CANDIDATE",
+            bundle.to_str().expect("candidate bundle path"),
+        )],
     );
-    let repository = run_json_in(
+    let repository = register_repository(&state, Some(temporary.path()), "repository");
+    let repository_id = durable_id(&repository);
+    configure_repository(
         &state,
-        Some(temporary.path()),
-        &["repository", "register", "repository"],
+        &repository_id,
+        "usine-v3-opencode:arm64",
+        "cargo test",
+        &["cargo clippy"],
+        &[],
     );
-    let repository_id = repository["id"].as_i64().expect("repository identifier");
-    let repository_id = repository_id.to_string();
-    run_json(
-        &state,
-        &[
-            "repository",
-            "configure",
-            &repository_id,
-            "--image",
-            "usine-v3-opencode:arm64",
-            "--project-check",
-            "cargo test",
-            "--acceptance-check",
-            "cargo clippy",
-        ],
-    );
-    let task = run_json(
-        &state,
-        &[
-            "task",
-            "admit",
-            "--repository",
-            &repository_id,
-            "--base-sha",
-            &base,
-        ],
-    );
-    let task_id = task["id"].as_i64().expect("task identifier").to_string();
+    let task = admit_task(&state, &repository_id, &base, &[]);
+    let task_id = durable_id(&task);
     let checked = wait_for_task(&state, &task_id);
     assert_eq!(checked["status"], "checked");
     assert_eq!(checked["activation"]["candidate_sha"], candidate);
@@ -765,48 +781,21 @@ fn rejects_an_empty_run_without_freezing_a_candidate() {
         ],
     );
     let (script, log) = write_fake_msb(temporary.path());
-    let daemon = Daemon::start_with_env(
+
+    let daemon = start_fake_daemon(
         &state,
-        &[
-            ("USINE_MSB", script.to_str().expect("fake script path")),
-            ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
-            (
-                "USINE_FAKE_MSB_CANDIDATE",
-                bundle.to_str().expect("bundle path"),
-            ),
-        ],
+        &script,
+        &log,
+        &[(
+            "USINE_FAKE_MSB_CANDIDATE",
+            bundle.to_str().expect("bundle path"),
+        )],
     );
-    let repository = run_json_in(
-        &state,
-        Some(temporary.path()),
-        &["repository", "register", "repository"],
-    );
-    let repository_id = repository["id"].as_i64().expect("repository identifier");
-    let repository_id = repository_id.to_string();
-    run_json(
-        &state,
-        &[
-            "repository",
-            "configure",
-            &repository_id,
-            "--image",
-            "image",
-            "--project-check",
-            "cargo test",
-        ],
-    );
-    let task = run_json(
-        &state,
-        &[
-            "task",
-            "admit",
-            "--repository",
-            &repository_id,
-            "--base-sha",
-            &base,
-        ],
-    );
-    let task_id = task["id"].as_i64().expect("task identifier").to_string();
+    let repository = register_repository(&state, Some(temporary.path()), "repository");
+    let repository_id = durable_id(&repository);
+    configure_repository(&state, &repository_id, "image", "cargo test", &[], &[]);
+    let task = admit_task(&state, &repository_id, &base, &[]);
+    let task_id = durable_id(&task);
     let failed = wait_for_task(&state, &task_id);
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["activation"]["candidate_sha"], Value::Null);
@@ -827,45 +816,17 @@ fn cancelling_an_active_task_removes_its_vm() {
     init_repository(&repository_path);
     let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
     let (script, log) = write_fake_msb(temporary.path());
-    let daemon = Daemon::start_with_env(
+    let daemon = start_fake_daemon(
         &state,
-        &[
-            ("USINE_MSB", script.to_str().expect("fake script path")),
-            ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
-            ("USINE_FAKE_MSB_EXEC_SLEEP", "30"),
-        ],
+        &script,
+        &log,
+        &[("USINE_FAKE_MSB_EXEC_SLEEP", "30")],
     );
-    let repository = run_json_in(
-        &state,
-        Some(temporary.path()),
-        &["repository", "register", "repository"],
-    );
-    let repository_id = repository["id"].as_i64().expect("repository identifier");
-    let repository_id = repository_id.to_string();
-    run_json(
-        &state,
-        &[
-            "repository",
-            "configure",
-            &repository_id,
-            "--image",
-            "image",
-            "--project-check",
-            "cargo test",
-        ],
-    );
-    let task = run_json(
-        &state,
-        &[
-            "task",
-            "admit",
-            "--repository",
-            &repository_id,
-            "--base-sha",
-            &base,
-        ],
-    );
-    let task_id = task["id"].as_i64().expect("task identifier").to_string();
+    let repository = register_repository(&state, Some(temporary.path()), "repository");
+    let repository_id = durable_id(&repository);
+    configure_repository(&state, &repository_id, "image", "cargo test", &[], &[]);
+    let task = admit_task(&state, &repository_id, &base, &[]);
+    let task_id = durable_id(&task);
     wait_for_log(&log, "exec-start");
 
     let cancelled = run_json(&state, &["task", "cancel", &task_id]);
@@ -888,43 +849,13 @@ fn restart_removes_only_the_exact_recorded_vm() {
     init_repository(&repository_path);
     let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
     let (script, log) = write_fake_msb(temporary.path());
-    let environment = [
-        ("USINE_MSB", script.to_str().expect("fake script path")),
-        ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
-        ("USINE_FAKE_MSB_EXEC_SLEEP", "30"),
-    ];
-    let daemon = Daemon::start_with_env(&state, &environment);
-    let repository = run_json_in(
-        &state,
-        Some(temporary.path()),
-        &["repository", "register", "repository"],
-    );
-    let repository_id = repository["id"].as_i64().expect("repository identifier");
-    let repository_id = repository_id.to_string();
-    run_json(
-        &state,
-        &[
-            "repository",
-            "configure",
-            &repository_id,
-            "--image",
-            "image",
-            "--project-check",
-            "cargo test",
-        ],
-    );
-    let task = run_json(
-        &state,
-        &[
-            "task",
-            "admit",
-            "--repository",
-            &repository_id,
-            "--base-sha",
-            &base,
-        ],
-    );
-    let task_id = task["id"].as_i64().expect("task identifier").to_string();
+    let environment = [("USINE_FAKE_MSB_EXEC_SLEEP", "30")];
+    let daemon = start_fake_daemon(&state, &script, &log, &environment);
+    let repository = register_repository(&state, Some(temporary.path()), "repository");
+    let repository_id = durable_id(&repository);
+    configure_repository(&state, &repository_id, "image", "cargo test", &[], &[]);
+    let task = admit_task(&state, &repository_id, &base, &[]);
+    let task_id = durable_id(&task);
     wait_for_log(&log, "exec-start");
     let started = fs::read_to_string(&log).expect("fake log");
     let vm_name = started
@@ -934,7 +865,7 @@ fn restart_removes_only_the_exact_recorded_vm() {
         .to_owned();
     let _ = daemon.kill();
 
-    let daemon = Daemon::start_with_env(&state, &environment);
+    let daemon = start_fake_daemon(&state, &script, &log, &environment);
     let text = fs::read_to_string(&log).expect("fake log");
     assert!(
         text.contains(&format!("remove {vm_name}")),
@@ -954,57 +885,12 @@ fn serializes_tasks_for_one_repository() {
     init_repository(&repository_path);
     let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
     let (script, log) = write_fake_msb(temporary.path());
-    let daemon = Daemon::start_with_env(
-        &state,
-        &[
-            ("USINE_MSB", script.to_str().expect("fake script path")),
-            ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
-            ("USINE_FAKE_MSB_EXEC_SLEEP", "1"),
-        ],
-    );
-    let repository = run_json_in(
-        &state,
-        Some(temporary.path()),
-        &["repository", "register", "repository"],
-    );
-    let repository_id = repository["id"].as_i64().expect("repository identifier");
-    let repository_id = repository_id.to_string();
-    run_json(
-        &state,
-        &[
-            "repository",
-            "configure",
-            &repository_id,
-            "--image",
-            "image",
-            "--project-check",
-            "cargo test",
-        ],
-    );
-    let first = run_json(
-        &state,
-        &[
-            "task",
-            "admit",
-            "--repository",
-            &repository_id,
-            "--base-sha",
-            &base,
-        ],
-    );
-    let second = run_json(
-        &state,
-        &[
-            "task",
-            "admit",
-            "--repository",
-            &repository_id,
-            "--base-sha",
-            &base,
-        ],
-    );
-    let first_id = first["id"].as_i64().expect("task identifier").to_string();
-    let second_id = second["id"].as_i64().expect("task identifier").to_string();
+    let daemon = start_fake_daemon(&state, &script, &log, &[("USINE_FAKE_MSB_EXEC_SLEEP", "1")]);
+    let repository = register_repository(&state, Some(temporary.path()), "repository");
+    let repository_id = durable_id(&repository);
+    configure_repository(&state, &repository_id, "image", "cargo test", &[], &[]);
+    let first_id = durable_id(&admit_task(&state, &repository_id, &base, &[]));
+    let second_id = durable_id(&admit_task(&state, &repository_id, &base, &[]));
     assert_eq!(wait_for_task(&state, &first_id)["status"], "failed");
     assert_eq!(wait_for_task(&state, &second_id)["status"], "failed");
 
@@ -1039,46 +925,17 @@ fn different_repositories_run_concurrently() {
     let first_base = git_stdout(&first_path, &["rev-parse", "HEAD"]);
     let second_base = git_stdout(&second_path, &["rev-parse", "HEAD"]);
     let (script, log) = write_fake_msb(temporary.path());
-    let daemon = Daemon::start_with_env(
-        &state,
-        &[
-            ("USINE_MSB", script.to_str().expect("fake script path")),
-            ("USINE_FAKE_MSB_LOG", log.to_str().expect("fake log path")),
-            ("USINE_FAKE_MSB_EXEC_SLEEP", "2"),
-        ],
-    );
-    let first = run_json_in(
+    let daemon = start_fake_daemon(&state, &script, &log, &[("USINE_FAKE_MSB_EXEC_SLEEP", "2")]);
+    let first = register_repository(&state, Some(temporary.path()), "first");
+    let second = register_repository(
         &state,
         Some(temporary.path()),
-        &["repository", "register", "first"],
-    );
-    let second = run_json(
-        &state,
-        &[
-            "repository",
-            "register",
-            second_path.to_str().expect("UTF-8 repository path"),
-        ],
+        second_path.to_str().expect("UTF-8 repository path"),
     );
     for (repository, base) in [(&first, &first_base), (&second, &second_base)] {
-        let id = repository["id"].as_i64().expect("repository identifier");
-        let id = id.to_string();
-        run_json(
-            &state,
-            &[
-                "repository",
-                "configure",
-                &id,
-                "--image",
-                "image",
-                "--project-check",
-                "cargo test",
-            ],
-        );
-        run_json(
-            &state,
-            &["task", "admit", "--repository", &id, "--base-sha", base],
-        );
+        let id = durable_id(repository);
+        configure_repository(&state, &id, "image", "cargo test", &[], &[]);
+        admit_task(&state, &id, base, &[]);
     }
     wait_for(|| {
         fs::read_to_string(&log)
