@@ -51,7 +51,7 @@ corepack pnpm test
 corepack pnpm check:links
 ```
 
-Use [codebase-design](.agents/skills/codebase-design/SKILL.md) for boundaries and ownership, [find-simplifications](.agents/skills/find-simplifications/SKILL.md) for deletion or replacement, [prose-standard](.agents/skills/prose-standard/SKILL.md) for visible text, [pre-push-checks](.agents/skills/pre-push-checks/SKILL.md) before publication, and [review-change](.agents/skills/review-change/SKILL.md) in a fresh context before acceptance.
+Use [codebase-design](.agents/skills/codebase-design/SKILL.md) for boundaries and ownership, [find-simplifications](.agents/skills/find-simplifications/SKILL.md) for deletion or replacement, [prose-standard](.agents/skills/prose-standard/SKILL.md) for visible text, and [review-change](.agents/skills/review-change/SKILL.md) in a fresh context before acceptance.
 
 ## Effect
 
