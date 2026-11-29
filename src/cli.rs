@@ -25,15 +25,20 @@ pub struct Cli {
 pub enum Command {
     /// Run the single daemon for the state directory.
     Daemon,
-    /// Register and inspect local Git repositories.
+    /// Register, configure, and inspect local Git repositories.
     Repository {
         #[command(subcommand)]
         command: RepositoryCommand,
     },
-    /// Admit, inspect, and cancel Tasks.
+    /// Admit, inspect, run, and cancel Tasks.
     Task {
         #[command(subcommand)]
         command: TaskCommand,
+    },
+    /// Inspect single-shot CodeJobs.
+    Job {
+        #[command(subcommand)]
+        command: JobCommand,
     },
 }
 
@@ -46,6 +51,34 @@ pub enum RepositoryCommand {
     },
     /// Show one registered repository.
     Get {
+        /// Durable repository identifier.
+        repository_id: i64,
+    },
+    /// Replace a repository's sandbox and check settings.
+    Configure {
+        /// Durable repository identifier.
+        repository_id: i64,
+        /// Microsandbox image that runs the implementer and verifier.
+        #[arg(long)]
+        image: String,
+        /// Command that must pass before acceptance checks run.
+        #[arg(long)]
+        project_check: String,
+        /// Timeout for the project check, in seconds.
+        #[arg(long, default_value_t = 900)]
+        project_check_timeout_seconds: u64,
+        /// Acceptance check as `ID=COMMAND`; repeat for several checks.
+        #[arg(long = "acceptance-check", value_name = "ID=COMMAND")]
+        acceptance_check: Vec<String>,
+        /// Timeout for each acceptance check, in seconds.
+        #[arg(long, default_value_t = 900)]
+        acceptance_check_timeout_seconds: u64,
+        /// Maximum duration of each microVM, in seconds.
+        #[arg(long, default_value_t = 3600)]
+        max_duration_seconds: u64,
+    },
+    /// Show a repository's sandbox and check settings.
+    Config {
         /// Durable repository identifier.
         repository_id: i64,
     },
@@ -74,6 +107,20 @@ pub enum TaskCommand {
     Cancel {
         /// Durable Task identifier.
         task_id: i64,
+    },
+    /// Run one CodeJob for an admitted Task and wait for its outcome.
+    Run {
+        /// Durable Task identifier.
+        task_id: i64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JobCommand {
+    /// Show one CodeJob and its durable check evidence.
+    Get {
+        /// Durable CodeJob identifier.
+        job_id: i64,
     },
 }
 
@@ -114,6 +161,55 @@ async fn execute(cli: &Cli) -> Result<()> {
             RepositoryCommand::Get { repository_id } => {
                 (Method::GET, format!("/repositories/{repository_id}"), None)
             }
+            RepositoryCommand::Configure {
+                repository_id,
+                image,
+                project_check,
+                project_check_timeout_seconds,
+                acceptance_check,
+                acceptance_check_timeout_seconds,
+                max_duration_seconds,
+            } => {
+                let acceptance_checks = acceptance_check
+                    .iter()
+                    .map(|value| {
+                        let (id, command) = value.split_once('=').ok_or_else(|| {
+                            Error::invalid(format!(
+                                "acceptance check {value:?} must be written as ID=COMMAND"
+                            ))
+                        })?;
+                        Ok(json!({
+                            "id": id,
+                            "command": command,
+                            "timeout_ms": seconds_to_millis(
+                                *acceptance_check_timeout_seconds,
+                                "acceptance_check_timeout_seconds",
+                            )?,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    Method::POST,
+                    format!("/repositories/{repository_id}/configuration"),
+                    Some(json!({
+                        "image": image,
+                        "max_duration_seconds": max_duration_seconds,
+                        "project_check": {
+                            "command": project_check,
+                            "timeout_ms": seconds_to_millis(
+                                *project_check_timeout_seconds,
+                                "project_check_timeout_seconds",
+                            )?,
+                        },
+                        "acceptance_checks": acceptance_checks,
+                    })),
+                )
+            }
+            RepositoryCommand::Config { repository_id } => (
+                Method::GET,
+                format!("/repositories/{repository_id}/configuration"),
+                None,
+            ),
         },
         Command::Task { command } => match command {
             TaskCommand::Admit {
@@ -133,11 +229,21 @@ async fn execute(cli: &Cli) -> Result<()> {
             TaskCommand::Cancel { task_id } => {
                 (Method::POST, format!("/tasks/{task_id}/cancel"), None)
             }
+            TaskCommand::Run { task_id } => (Method::POST, format!("/tasks/{task_id}/run"), None),
+        },
+        Command::Job { command } => match command {
+            JobCommand::Get { job_id } => (Method::GET, format!("/jobs/{job_id}"), None),
         },
     };
 
     let value = request(state_dir, method, &path, body).await?;
     print_json(&value)
+}
+
+fn seconds_to_millis(seconds: u64, field: &str) -> Result<u64> {
+    seconds
+        .checked_mul(1000)
+        .ok_or_else(|| Error::invalid(format!("{field} is too large")))
 }
 
 fn print_json(value: &Value) -> Result<()> {
