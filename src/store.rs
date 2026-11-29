@@ -188,11 +188,7 @@ fn validate_base_sha(base_sha: &str) -> Result<()> {
 }
 
 fn normalize_acceptance(acceptance: Vec<String>) -> Result<Vec<String>> {
-    let acceptance = acceptance
-        .into_iter()
-        .map(|item| item.trim().to_owned())
-        .collect::<Vec<_>>();
-    if acceptance.iter().any(String::is_empty) {
+    if acceptance.iter().any(|item| item.trim().is_empty()) {
         return Err(Error::invalid("acceptance items must not be empty"));
     }
     Ok(acceptance)

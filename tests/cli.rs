@@ -402,6 +402,9 @@ fn admits_cancels_and_persists_tasks_across_restart() {
         .expect("repository identifier")
         .to_string();
 
+    let formatted_acceptance = "    if enabled {\n        run();\n    }   ";
+    let expected_acceptance = json!(["build passes", "tests pass", formatted_acceptance]);
+
     let task = run_json(
         &state,
         &[
@@ -415,11 +418,13 @@ fn admits_cancels_and_persists_tasks_across_restart() {
             "build passes",
             "--acceptance",
             "tests pass",
+            "--acceptance",
+            formatted_acceptance,
         ],
     );
     assert_eq!(task["status"], "admitted");
     assert_eq!(task["base_sha"], SHA);
-    assert_eq!(task["acceptance"], json!(["build passes", "tests pass"]));
+    assert_eq!(task["acceptance"], expected_acceptance);
     let task_id = task["id"].as_i64().expect("task identifier").to_string();
     assert_eq!(run_json(&state, &["task", "get", &task_id]), task);
 
@@ -497,10 +502,7 @@ fn admits_cancels_and_persists_tasks_across_restart() {
 
     let cancelled = run_json(&state, &["task", "cancel", &task_id]);
     assert_eq!(cancelled["status"], "cancelled");
-    assert_eq!(
-        cancelled["acceptance"],
-        json!(["build passes", "tests pass"])
-    );
+    assert_eq!(cancelled["acceptance"], expected_acceptance);
     assert_eq!(run_json(&state, &["task", "get", &task_id]), cancelled);
 
     let stderr = failure(
@@ -513,7 +515,9 @@ fn admits_cancels_and_persists_tasks_across_restart() {
     assert!(daemon.shutdown().success());
     let daemon = Daemon::start(&state);
 
-    assert_eq!(run_json(&state, &["task", "get", &task_id]), cancelled);
+    let restored = run_json(&state, &["task", "get", &task_id]);
+    assert_eq!(restored["acceptance"], expected_acceptance);
+    assert_eq!(restored, cancelled);
     assert_eq!(
         run_json(&state, &["task", "get", &second_id])["status"],
         "admitted"
