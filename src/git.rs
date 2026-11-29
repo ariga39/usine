@@ -5,8 +5,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 
@@ -91,17 +89,17 @@ pub fn ensure_commit(repository: &Path, sha: &str) -> Result<()> {
     }
 }
 
-static SEED_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 /// Create a self-contained bundle for one commit so a fresh guest can fetch it.
-/// The bundle carries an isolated temporary ref, never a reusable fixed ref.
+/// The bundle carries the caller's unique exchange directory name as an
+/// isolated temporary ref, never a reusable fixed ref.
 pub fn seed_bundle(repository: &Path, sha: &str, destination: &Path) -> Result<String> {
-    let sequence = SEED_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let reference = format!("refs/usine/seeds/{}-{nanos}-{sequence}", std::process::id());
+    let exchange = destination
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| Error::internal("seed bundle must live in a named exchange directory"))?;
+    let reference = format!("refs/usine/seeds/{exchange}");
     run(repository, &["update-ref", &reference, sha, ""])?;
     let destination = path_arg(destination)?;
     let result = run(
@@ -300,10 +298,14 @@ mod tests {
 
     #[test]
     fn seed_bundle_carries_the_exact_base_without_keeping_a_ref() {
-        let (temporary, repository_path) = repository();
+        let (_temporary, repository_path) = repository();
         let base = rev_parse(&repository_path, "HEAD").expect("base");
         git(&repository_path, &["update-ref", "refs/usine/seed", &base]);
-        let bundle = temporary.path().join("seed.bundle");
+        let exchange = tempfile::Builder::new()
+            .prefix("exchange-")
+            .tempdir()
+            .expect("exchange directory");
+        let bundle = exchange.path().join("seed.bundle");
         let reference = seed_bundle(&repository_path, &base, &bundle).expect("seed bundle");
         assert_ne!(reference, "refs/usine/seed");
         assert_eq!(
