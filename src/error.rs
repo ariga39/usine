@@ -18,4 +18,6 @@ pub enum Error {
     Conflict(String),
     #[error("git error: {0}")]
     Git(String),
+    #[error("terminal error: {0}")]
+    Terminal(String),
 }

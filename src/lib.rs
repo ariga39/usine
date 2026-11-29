@@ -1,17 +1,24 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod activation;
+pub mod checks;
+pub mod environment;
 pub mod error;
 pub mod git;
 pub mod model;
 pub mod store;
+pub mod terminal;
 
 use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub use error::{Error, Result};
-pub use model::{RepositoryRecord, RepositoryRegistration, TaskContract, TaskRecord};
+pub use model::{
+    ActivationRecord, CheckResult, LauncherConfig, RepositoryChecksInput, RepositoryChecksRecord,
+    RepositoryRecord, RepositoryRegistration, TaskContract, TaskRecord,
+};
 pub use store::Store;
 
 /// The Rust state database. The retired TypeScript runtime uses `usine.sqlite`.

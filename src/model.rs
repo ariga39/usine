@@ -74,6 +74,144 @@ pub struct TaskRecord {
     pub acceptance: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CheckCommand {
+    pub command: String,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl CheckCommand {
+    pub fn validate(&self, field: &str) -> Result<()> {
+        validate_non_blank(&format!("{field}.command"), &self.command)?;
+        if self.timeout_seconds == Some(0) {
+            return Err(Error::Validation(format!(
+                "{field}.timeoutSeconds must be greater than zero"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RepositoryChecksInput {
+    pub project_check: CheckCommand,
+    #[serde(default)]
+    pub acceptance_checks: Vec<CheckCommand>,
+}
+
+impl RepositoryChecksInput {
+    pub fn validate(&self) -> Result<()> {
+        self.project_check.validate("projectCheck")?;
+        for (index, check) in self.acceptance_checks.iter().enumerate() {
+            check.validate(&format!("acceptanceChecks[{index}]"))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryChecksRecord {
+    pub repository_id: String,
+    pub project_check: CheckCommand,
+    pub acceptance_checks: Vec<CheckCommand>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LauncherConfig {
+    #[serde(default = "default_launcher_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl Default for LauncherConfig {
+    fn default() -> Self {
+        Self {
+            kind: default_launcher_kind(),
+            model: None,
+            timeout_seconds: None,
+        }
+    }
+}
+
+impl LauncherConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.kind != SUPPORTED_LAUNCHER {
+            return Err(Error::Validation(format!(
+                "launcher kind '{}' is not supported; only '{SUPPORTED_LAUNCHER}' provides the required native write sandbox",
+                self.kind
+            )));
+        }
+        if let Some(model) = self.model.as_deref() {
+            validate_non_blank("launcher.model", model)?;
+        }
+        if self.timeout_seconds == Some(0) {
+            return Err(Error::Validation(
+                "launcher.timeoutSeconds must be greater than zero".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub const SUPPORTED_LAUNCHER: &str = "codex";
+const DEFAULT_LAUNCHER_TIMEOUT_SECONDS: u64 = 3_600;
+
+pub fn launcher_timeout(launcher: &LauncherConfig) -> u64 {
+    launcher
+        .timeout_seconds
+        .unwrap_or(DEFAULT_LAUNCHER_TIMEOUT_SECONDS)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivationRecord {
+    pub id: i64,
+    pub task_id: String,
+    pub repository_id: String,
+    pub state: String,
+    pub terminal_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    pub checks: Vec<CheckResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckResult {
+    pub kind: String,
+    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub tracked_changes: String,
+}
+
+pub mod activation_state {
+    pub const RUNNING: &str = "running";
+    pub const CHECKING: &str = "checking";
+    pub const ACCEPTED: &str = "accepted";
+    pub const FAILED: &str = "failed";
+    pub const CANCELLED: &str = "cancelled";
+    pub const TIMED_OUT: &str = "timed_out";
+}
+
+fn default_launcher_kind() -> String {
+    SUPPORTED_LAUNCHER.to_owned()
+}
+
 pub fn validate_identifier(field: &str, value: &str) -> Result<()> {
     let bytes = value.as_bytes();
     let valid = !bytes.is_empty()

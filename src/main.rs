@@ -9,7 +9,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use usine::{Error, RepositoryRegistration, Result, Store, TaskContract, state_directory};
+use usine::{
+    Error, LauncherConfig, RepositoryChecksInput, RepositoryRegistration, Result, Store,
+    TaskContract, activation, state_directory,
+};
 
 #[derive(Parser)]
 #[command(
@@ -48,6 +51,14 @@ enum RepositoryCommand {
     },
     /// Print a registered repository.
     Get { repository_id: String },
+    /// Set the project and acceptance commands used for future activations.
+    ConfigureChecks {
+        repository_id: String,
+        /// Path to the check configuration JSON file.
+        checks: PathBuf,
+    },
+    /// Print a repository's current check configuration.
+    Checks { repository_id: String },
 }
 
 #[derive(Subcommand)]
@@ -59,6 +70,17 @@ enum TaskCommand {
     },
     /// Print an admitted Task.
     Get { task_id: String },
+    /// Start an isolated writer and verify its candidate.
+    Activate {
+        task_id: String,
+        /// Optional launcher JSON configuration.
+        #[arg(long)]
+        launcher: Option<PathBuf>,
+    },
+    /// Print the latest activation for a Task.
+    Activation { task_id: String },
+    /// Cancel the Task's active activation and reclaim its terminal.
+    Cancel { task_id: String },
 }
 
 fn main() -> ExitCode {
@@ -86,6 +108,23 @@ fn run(cli: Cli) -> Result<()> {
             RepositoryCommand::Get { repository_id } => {
                 write_json(&store.repository(&repository_id)?)
             }
+            RepositoryCommand::ConfigureChecks {
+                repository_id,
+                checks,
+            } => {
+                let input: RepositoryChecksInput = read_json(&checks)?;
+                write_json(&store.set_repository_checks(&repository_id, &input)?)
+            }
+            RepositoryCommand::Checks { repository_id } => {
+                let checks =
+                    store
+                        .repository_checks(&repository_id)?
+                        .ok_or_else(|| Error::NotFound {
+                            kind: "check configuration for repository",
+                            id: repository_id.clone(),
+                        })?;
+                write_json(&checks)
+            }
         },
         CliCommand::Task { command } => match command {
             TaskCommand::Submit { contract } => {
@@ -93,6 +132,27 @@ fn run(cli: Cli) -> Result<()> {
                 write_json(&store.admit_task(&input)?)
             }
             TaskCommand::Get { task_id } => write_json(&store.task(&task_id)?),
+            TaskCommand::Activate { task_id, launcher } => {
+                let launcher = match launcher {
+                    Some(path) => read_json(&path)?,
+                    None => LauncherConfig::default(),
+                };
+                let activation = activation::activate(&mut store, &state, &task_id, &launcher)?;
+                write_json(&activation)
+            }
+            TaskCommand::Activation { task_id } => {
+                let activation =
+                    store
+                        .latest_activation(&task_id)?
+                        .ok_or_else(|| Error::NotFound {
+                            kind: "activation",
+                            id: task_id.clone(),
+                        })?;
+                write_json(&activation)
+            }
+            TaskCommand::Cancel { task_id } => {
+                write_json(&activation::cancel(&mut store, &task_id)?)
+            }
         },
     }
 }
