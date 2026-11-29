@@ -36,13 +36,15 @@ error codes are in [USAGE](USAGE.md).
 The Rust database is a separate file selected by `--db`, `USINE_V2_DB`, or the
 `usine-v2` XDG state directory. The binary refuses the TypeScript
 `usine.sqlite` name, including a symlink whose target is missing or resolves to
-that name, before opening the file. It ignores `USINE_STATE_DIR`. An existing file is
-inspected read-only and rejected for foreign tables or a newer schema version
-before a writable open; rejection leaves its bytes and journal mode unchanged.
-The binary does not change journal mode. The full lowercase 40-character SHA is
-validated in Rust before persistence. Lease uniqueness is enforced by an
-immediate SQLite transaction and a unique lease row; neither depends on CLI
-prose.
+that name, before opening the file. It ignores `USINE_STATE_DIR`. A Rust v2
+database carries a SQLite `application_id`; the binary checks it from the file
+header before opening SQLite, so a foreign or unmarked file is rejected without
+recovery or writes. An owned v2 file is opened read-write so SQLite resolves its
+own hot journal, then its schema version and table set are verified. A rejected
+foreign, legacy, or unmarked file keeps its bytes and journal mode; the binary
+does not change journal mode. The full lowercase 40-character SHA is validated
+in Rust before persistence. Lease uniqueness is enforced by an immediate SQLite
+transaction and a unique lease row; neither depends on CLI prose.
 
 R1-1 keeps the Task at `admitted` and retains its lease. A later slice owns the
 legal terminal transition and release. Tests cover the observable CLI loop,

@@ -28,10 +28,18 @@ The Rust database is a different file from the TypeScript `usine.sqlite`:
 opened, including a symlink whose target resolves to that file name. A symlink
 with a missing target is rejected with `io_error` rather than followed. A new
 database path may be absent; only a symlink with a missing target is refused.
-`USINE_STATE_DIR` is not read. An existing database with foreign tables or a newer schema version is
-inspected read-only and rejected with `unrecognized_database` or
-`database_version` before a writable open. A rejected database keeps its bytes
-and journal mode; the binary does not change journal mode.
+`USINE_STATE_DIR` is not read.
+
+A Rust v2 database carries the SQLite `application_id` `0x55534E45`. The binary
+checks the SQLite magic and that header marker before opening SQLite, so a
+foreign or unmarked WIP file is rejected with `unrecognized_database` without
+SQLite recovery or writes. Recreate a database created before this marker; no
+WIP migration is provided. An owned v2 file is opened read-write so SQLite can
+resolve its own hot journal; its schema version and tables are then verified.
+`database_version` rejects a newer owned schema. A rejected foreign, legacy, or
+unmarked file keeps its bytes and journal mode; the binary does not change
+journal mode. An owned v2 file, including one with a newer schema, is opened
+read-write first so SQLite can recover its own hot journal.
 
 Use a separate database for experiments:
 
@@ -129,7 +137,7 @@ when `--json` is present; they are not JSON command results.
 | `task_not_found` | The Task identifier is unknown. |
 | `task_conflict` | The Task identifier exists with a different contract. |
 | `legacy_database_path` | The selected path is the TypeScript database file name. |
-| `unrecognized_database` | The file has tables this binary does not own. |
+| `unrecognized_database` | The file is not an owned Rust v2 database. |
 | `database_version` | The schema version is newer than this binary supports. |
 | `io_error` | A file or directory operation failed. |
 | `database_error` | SQLite reported a failure. |

@@ -404,6 +404,94 @@ fn refuses_a_database_owned_by_another_schema() {
 }
 
 #[test]
+fn refuses_an_unmarked_wip_database() {
+    let harness = Harness::new();
+    assert_success(&harness.run(&["repository", "list"]));
+    {
+        let connection = Connection::open(&harness.database).expect("wip database");
+        connection
+            .pragma_update(None, "application_id", 0)
+            .expect("clear application id");
+    }
+    let bytes_before = fs::read(&harness.database).expect("wip bytes");
+    let mode_before = journal_mode(&harness.database);
+
+    let output = harness.run(&["repository", "list"]);
+    assert_failure_code(&output, "unrecognized_database");
+    assert_eq!(
+        fs::read(&harness.database).expect("wip bytes after refusal"),
+        bytes_before
+    );
+    assert_eq!(journal_mode(&harness.database), mode_before);
+}
+
+#[test]
+fn hot_journal_helper() {
+    let Some(database) = std::env::var_os("USINE_TEST_HOT_JOURNAL_DB") else {
+        return;
+    };
+    let connection = Connection::open(database).expect("helper database");
+    connection
+        .execute_batch(
+            "PRAGMA cache_size = 1;\
+             BEGIN IMMEDIATE;\
+             INSERT INTO repositories (id, path, owner, name, base_branch, registered_at_ms) \
+             VALUES ('crashed', zeroblob(4000000), 'owner', 'name', 'main', 0);",
+        )
+        .expect("helper uncommitted write");
+    std::process::exit(0);
+}
+
+#[test]
+fn recovers_an_owned_database_after_an_interrupted_write() {
+    let harness = Harness::new();
+    assert_success(&harness.run(&["repository", "list"]));
+
+    let helper = std::env::current_exe().expect("test binary");
+    let output = Command::new(helper)
+        .args(["--exact", "hot_journal_helper", "--nocapture"])
+        .env("USINE_TEST_HOT_JOURNAL_DB", &harness.database)
+        .output()
+        .expect("run hot journal helper");
+    assert!(
+        output.status.success(),
+        "helper failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut journal = harness.database.as_os_str().to_os_string();
+    journal.push("-journal");
+    let journal = PathBuf::from(journal);
+    assert!(
+        journal.is_file(),
+        "the interrupted transaction must leave a hot journal"
+    );
+    let read_only_failed =
+        match Connection::open_with_flags(&harness.database, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Err(_) => true,
+            Ok(connection) => connection
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .is_err(),
+        };
+    assert!(
+        read_only_failed,
+        "a hot journal must make a read-only ownership probe fail"
+    );
+
+    let recovered = harness.run(&["--json", "repository", "list"]);
+    assert_success(&recovered);
+    assert_eq!(stdout_json(&recovered), json!([]));
+    assert!(!journal.exists(), "SQLite must resolve the hot journal");
+
+    let registered = harness.register_json(
+        "alpha",
+        &harness.repository_path("alpha"),
+        "after-recovery.json",
+    );
+    assert_success(&registered);
+}
+
+#[test]
 fn usine_v2_db_selects_the_database_and_refuses_the_legacy_environment_value() {
     let harness = Harness::new();
     let selected = harness.root().join("selected/usine-v2.sqlite3");

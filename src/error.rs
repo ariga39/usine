@@ -108,7 +108,7 @@ impl fmt::Display for Error {
             ),
             Self::UnrecognizedDatabase(path) => write!(
                 formatter,
-                "{} contains tables that this Rust database does not own; choose a new database path",
+                "{} is not an owned Rust v2 database; choose a new database path",
                 path.display()
             ),
             Self::DatabaseVersion { path, found } => write!(

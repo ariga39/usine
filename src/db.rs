@@ -6,10 +6,11 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
@@ -17,6 +18,11 @@ pub const DEFAULT_DB_FILE: &str = "usine-v2.sqlite3";
 pub const LEGACY_DB_FILE: &str = "usine.sqlite";
 pub const DATABASE_PATH_ENV: &str = "USINE_V2_DB";
 pub const SCHEMA_VERSION: i64 = 1;
+/// SQLite's persistent application marker for a Rust v2 database ("USNE").
+pub const APPLICATION_ID: i32 = 0x5553_4E45;
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+const SQLITE_HEADER_LEN: usize = 100;
+const APPLICATION_ID_OFFSET: usize = 68;
 
 const SCHEMA: &str = r#"
 CREATE TABLE repositories (
@@ -83,6 +89,7 @@ pub fn validate_rust_database_path(path: &Path) -> Result<()> {
 
 pub fn open(path: &Path) -> Result<Connection> {
     guard_database_path(path)?;
+    ensure_owned_or_new(path)?;
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -93,8 +100,6 @@ pub fn open(path: &Path) -> Result<Connection> {
             source,
         })?;
     }
-
-    preflight_existing_database(path)?;
 
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
@@ -137,10 +142,11 @@ fn guard_database_path(path: &Path) -> Result<()> {
     }
 }
 
-/// Inspect an existing file without write access. A foreign or newer database
-/// is rejected before the read-write connection is opened, so its bytes and
-/// journal mode remain untouched.
-fn preflight_existing_database(path: &Path) -> Result<()> {
+/// Read only SQLite's file header. A foreign or WIP database is rejected
+/// without opening SQLite, so a hot journal is never rolled back on its behalf.
+/// An owned database proceeds to the read-write open, where SQLite performs its
+/// normal recovery.
+fn ensure_owned_or_new(path: &Path) -> Result<()> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -155,10 +161,34 @@ fn preflight_existing_database(path: &Path) -> Result<()> {
     if !metadata.is_file() || metadata.len() == 0 {
         return Ok(());
     }
+    if metadata.len() < SQLITE_HEADER_LEN as u64 {
+        return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
+    }
 
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    connection.busy_timeout(Duration::from_secs(5))?;
-    inspect_schema(&connection, path)?;
+    let mut file = fs::File::open(path).map_err(|source| Error::Io {
+        action: "open database for ownership check",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut header = [0_u8; SQLITE_HEADER_LEN];
+    file.read_exact(&mut header).map_err(|source| Error::Io {
+        action: "read database header",
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    if header.get(..SQLITE_HEADER.len()) != Some(SQLITE_HEADER.as_slice()) {
+        return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
+    }
+    let application_id = i32::from_be_bytes([
+        header[APPLICATION_ID_OFFSET],
+        header[APPLICATION_ID_OFFSET + 1],
+        header[APPLICATION_ID_OFFSET + 2],
+        header[APPLICATION_ID_OFFSET + 3],
+    ]);
+    if application_id != APPLICATION_ID {
+        return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
+    }
     Ok(())
 }
 
@@ -218,6 +248,7 @@ fn initialize(connection: &Connection, path: &Path) -> Result<()> {
         SchemaState::Empty => {
             transaction.execute_batch(SCHEMA)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
             transaction.commit()?;
             Ok(())
         }
