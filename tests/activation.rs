@@ -103,11 +103,11 @@ if command == "get":
         print("not-json")
         sys.exit(0)
     record = load(name)
-    if os.environ.get("FAKE_HC_GET_FOREIGN"):
-        record["labels"] = {"usine": "1"}
     if record["state"] == "live" and not alive(record["pid"]):
         record["state"] = "finished"
         save(record)
+    if os.environ.get("FAKE_HC_GET_FOREIGN"):
+        record["labels"] = {"usine": "1"}
     print(json.dumps(record))
     sys.exit(0)
 
@@ -1236,10 +1236,42 @@ fn hc_get_failures_never_remove_a_terminal() {
             &fixture.task("task-hc-get", &base, json!([])),
         ]);
 
-        let activation =
-            success(fixture.usine_with_env(&["task", "activate", "task-hc-get"], &[(mode, "1")]));
-        assert_eq!(activation["state"].as_str(), Some("failed"), "{mode}");
+        let error =
+            failure(fixture.usine_with_env(&["task", "activate", "task-hc-get"], &[(mode, "1")]));
+        assert!(error.contains("retained for recovery"), "{mode}: {error}");
+        let activation = task_activation(&fixture, "task-hc-get");
+        assert_eq!(activation["state"].as_str(), Some("running"), "{mode}");
         assert_eq!(fixture.hc_records().len(), 1, "{mode}");
+        assert_eq!(fixture.worktrees(&repository).len(), 2, "{mode}");
+        let blocked = failure(fixture.usine(&[
+            "task",
+            "submit",
+            &fixture.task("task-after-hc-get", &base, json!([])),
+        ]));
+        assert!(
+            blocked.contains("already has active writer task"),
+            "{mode}: {blocked}"
+        );
+
+        let cancel_output = fixture.usine(&["task", "cancel", "task-hc-get"]);
+        assert!(
+            cancel_output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&cancel_output.stderr)
+        );
+        let cancelled: Value = serde_json::from_slice(&cancel_output.stdout).expect("cancel JSON");
+        assert_eq!(cancelled["state"].as_str(), Some("cancelled"), "{mode}");
+        assert_eq!(fixture.hc_records(), Vec::<PathBuf>::new(), "{mode}");
+        assert_eq!(
+            fixture.worktrees(&repository),
+            vec![fixture.canonical_text(&repository)],
+            "{mode}"
+        );
+        success(fixture.usine(&[
+            "task",
+            "submit",
+            &fixture.task("task-after-hc-get", &base, json!([])),
+        ]));
     }
 }
 
@@ -1345,4 +1377,116 @@ fn cancels_a_running_activation_before_releasing_the_next_writer() {
 
     let next = fixture.task("task-after-cancel", &base, json!([]));
     success(fixture.usine(&["task", "submit", &next]));
+}
+
+#[test]
+fn cancel_settles_an_activation_whose_owner_died() {
+    let fixture = Fixture::new();
+    fixture.codex("sleep 30\n");
+    let (repository, base) = fixture.repository();
+    fixture.register(&repository);
+    fixture.configure("printf project", &[]);
+    fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-orphan", &base, json!([])),
+    ]);
+
+    let mut child = fixture
+        .command()
+        .arg("--state-dir")
+        .arg(&fixture.state)
+        .args(["task", "activate", "task-orphan"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn activation");
+    for _ in 0..100 {
+        if !fixture.hc_records().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!fixture.hc_records().is_empty(), "activation did not start");
+    child.kill().expect("kill activation owner");
+    child.wait().expect("reap activation owner");
+
+    let cancelled = success(fixture.usine(&["task", "cancel", "task-orphan"]));
+    assert_eq!(cancelled["state"].as_str(), Some("cancelled"));
+    assert_eq!(fixture.hc_records(), Vec::<PathBuf>::new());
+    assert_eq!(
+        fixture.worktrees(&repository),
+        vec![fixture.canonical_text(&repository)]
+    );
+    success(fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-after-orphan", &base, json!([])),
+    ]));
+}
+
+#[test]
+fn cancellation_kills_a_long_running_host_check_process_group() {
+    let fixture = Fixture::new();
+    fixture.codex(
+        "cd \"$cd_path\"\nprintf ok > worker.txt\ngit add worker.txt\ngit commit -q -m worker\n",
+    );
+    let (repository, base) = fixture.repository();
+    fixture.register(&repository);
+    let pid_file = fixture.path("check.pid");
+    fixture.configure(
+        &format!("echo $$ > '{}'; sleep 30", pid_file.display()),
+        &[],
+    );
+    fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-check-cancel", &base, json!([])),
+    ]);
+
+    let child = fixture
+        .command()
+        .arg("--state-dir")
+        .arg(&fixture.state)
+        .args(["task", "activate", "task-check-cancel"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn activation");
+    for _ in 0..100 {
+        if pid_file.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let pid = fs::read_to_string(&pid_file).expect("check pid");
+    let pid = pid.trim();
+
+    let cancelled = success(fixture.usine(&["task", "cancel", "task-check-cancel"]));
+    assert_eq!(cancelled["state"].as_str(), Some("cancelled"));
+
+    let output = child.wait_with_output().expect("activation result");
+    assert!(
+        output.status.success(),
+        "activation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let activation: Value = serde_json::from_slice(&output.stdout).expect("activation JSON");
+    assert_eq!(activation["state"].as_str(), Some("cancelled"));
+    let alive = Command::new("/bin/kill")
+        .arg("-0")
+        .arg(pid)
+        .output()
+        .expect("probe check process");
+    assert!(!alive.status.success(), "check process {pid} survived");
+    assert_eq!(fixture.hc_records(), Vec::<PathBuf>::new());
+    assert_eq!(
+        fixture.worktrees(&repository),
+        vec![fixture.canonical_text(&repository)]
+    );
+    success(fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-after-check-cancel", &base, json!([])),
+    ]));
 }

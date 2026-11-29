@@ -1,10 +1,13 @@
 use std::ffi::OsString;
 use std::fs;
+use std::fs::{File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use fs2::FileExt;
 
 use crate::checks::CheckRunner;
 use crate::environment::{Isolation, check_environment, worker_environment};
@@ -67,12 +70,9 @@ pub fn activate(
         &identity,
     ) {
         Ok(record) => Ok(record),
+        Err(Error::Retained(message)) => Err(Error::Retained(message)),
         Err(error) => {
-            cleanup_terminal_and_worktree(
-                &identity,
-                &repository_path,
-                Path::new(&activation.worktree_path),
-            );
+            remove_worktree(&repository_path, Path::new(&activation.worktree_path));
             fail(store, &task, &activation, error.to_string())
         }
     }
@@ -85,19 +85,7 @@ pub fn cancel(store: &mut Store, task_id: &str) -> Result<ActivationRecord> {
             id: task_id.to_owned(),
         });
     };
-    let identity = TerminalIdentity::stored(
-        activation.terminal_name.clone(),
-        activation.owner_key.clone(),
-        &activation.repository_id,
-        &activation.task_id,
-        activation.id,
-    );
-    for warning in Terminal::default().cleanup(&identity) {
-        eprintln!("warning: {warning}");
-    }
-    // The activation that owns the terminal, worktree and checks completes the
-    // cancellation after its teardown. Do not release its lease here.
-    let _ = wait_for_quiescence(store, task_id, Duration::from_secs(5))?;
+    settle_cancellation(store, &activation, Duration::from_secs(10))?;
     latest_by_id(store, task_id)
 }
 
@@ -110,18 +98,11 @@ fn run_activation(
     activation: &ActivationRow,
     identity: &TerminalIdentity,
 ) -> Result<ActivationRecord> {
+    let root = activation_directory(activation)?;
+    let _lock = acquire_activation_lock(activation)?;
     if cancellation_requested(store, activation)? {
         return finish_cancelled(store, task, activation);
     }
-    let root = PathBuf::from(&activation.worktree_path)
-        .parent()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| {
-            Error::Validation(format!(
-                "activation worktree '{}' has no parent",
-                activation.worktree_path
-            ))
-        })?;
     let isolation = Isolation::prepare(&root)?;
     let worktree = PathBuf::from(&activation.worktree_path);
     let brief = PathBuf::from(&activation.brief_path);
@@ -149,7 +130,8 @@ fn run_activation(
         return fail(store, task, activation, error.to_string());
     }
     if cancellation_requested(store, activation)? {
-        cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+        settle_terminal(identity)?;
+        remove_worktree(repository_path, &worktree);
         return finish_cancelled(store, task, activation);
     }
 
@@ -160,19 +142,18 @@ fn run_activation(
     );
     let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(error) => {
-            cleanup_terminal_and_worktree(identity, repository_path, &worktree);
-            return fail(store, task, activation, error.to_string());
-        }
+        Err(error) => return Err(Error::Retained(error.to_string())),
     };
     if cancellation_requested(store, activation)? {
-        cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+        settle_terminal(identity)?;
+        remove_worktree(repository_path, &worktree);
         return finish_cancelled(store, task, activation);
     }
 
     match outcome {
         TerminalOutcome::TimedOut => {
-            cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+            settle_terminal(identity)?;
+            remove_worktree(repository_path, &worktree);
             return finish_and_read(
                 store,
                 task,
@@ -182,11 +163,13 @@ fn run_activation(
             );
         }
         TerminalOutcome::Cancelled => {
-            cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+            settle_terminal(identity)?;
+            remove_worktree(repository_path, &worktree);
             return finish_cancelled(store, task, activation);
         }
         TerminalOutcome::Lost => {
-            cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+            settle_terminal(identity)?;
+            remove_worktree(repository_path, &worktree);
             return fail(
                 store,
                 task,
@@ -200,24 +183,25 @@ fn run_activation(
         TerminalOutcome::Finished { .. } => {}
     }
 
+    settle_terminal(identity)?;
     let candidate = match verify_candidate(repository_path, &worktree, &task.base_sha) {
         Ok(candidate) => candidate,
         Err(error) => {
-            cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+            remove_worktree(repository_path, &worktree);
             return fail(store, task, activation, error.to_string());
         }
     };
     if cancellation_requested(store, activation)? {
-        cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+        remove_worktree(repository_path, &worktree);
         return finish_cancelled(store, task, activation);
     }
 
     if !store.freeze_candidate(activation.id, &candidate)? {
-        cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+        remove_worktree(repository_path, &worktree);
         return finish_cancelled(store, task, activation);
     }
     if cancellation_requested(store, activation)? {
-        cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+        remove_worktree(repository_path, &worktree);
         return finish_cancelled(store, task, activation);
     }
 
@@ -227,11 +211,10 @@ fn run_activation(
     match pinned {
         Ok(Some(())) => {}
         Ok(None) => {
-            cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+            remove_worktree(repository_path, &worktree);
             return finish_cancelled(store, task, activation);
         }
         Err(error) => {
-            cleanup_terminal(identity);
             return fail(
                 store,
                 task,
@@ -244,7 +227,6 @@ fn run_activation(
         }
     }
 
-    cleanup_terminal(identity);
     remove_worktree(repository_path, &worktree);
     if cancellation_requested(store, activation)? {
         return finish_cancelled(store, task, activation);
@@ -315,13 +297,16 @@ fn run_checks(
             failure = Some("activation cancelled".to_owned());
             break;
         }
-        let outcome = match runner.run(&check, &checkout, &environment, &logs, position) {
+        let outcome = match runner.run(&check, &checkout, &environment, &logs, position, || {
+            store.activation_is_cancelled(activation_id)
+        }) {
             Ok(outcome) => outcome,
             Err(error) => {
                 failure = Some(error.to_string());
                 break;
             }
         };
+        let cancelled = outcome.cancelled;
         let final_check = position + 1 == count;
         if final_check {
             runner.cleanup();
@@ -352,6 +337,10 @@ fn run_checks(
         };
         if let Err(error) = store.record_check(activation_id, position, &result) {
             failure = Some(error.to_string());
+            break;
+        }
+        if cancelled {
+            failure = Some("activation cancelled during a host check".to_owned());
             break;
         }
         if head != candidate {
@@ -495,6 +484,35 @@ fn supersede(store: &mut Store, previous: &ActivationRow) -> Result<()> {
     let Some(activation) = store.cancel_activation(&previous.task_id)? else {
         return Ok(());
     };
+    settle_cancellation(store, &activation, Duration::from_secs(10))?;
+    if store.active_activation(&previous.task_id)?.is_some() {
+        return Err(Error::Conflict(format!(
+            "task '{}' did not finish cancelling its previous activation",
+            previous.task_id
+        )));
+    }
+    Ok(())
+}
+
+fn settle_cancellation(
+    store: &mut Store,
+    requested: &ActivationRow,
+    timeout: Duration,
+) -> Result<()> {
+    let Some(_lock) = wait_for_activation_lock(requested, timeout)? else {
+        return Ok(());
+    };
+    let Some(active) = store.active_activation(&requested.task_id)? else {
+        return Ok(());
+    };
+    if active.id != requested.id {
+        return Ok(());
+    }
+    settle_orphan(store, &active)
+}
+
+fn settle_orphan(store: &mut Store, activation: &ActivationRow) -> Result<()> {
+    let repository = store.repository(&activation.repository_id)?;
     let identity = TerminalIdentity::stored(
         activation.terminal_name.clone(),
         activation.owner_key.clone(),
@@ -502,31 +520,29 @@ fn supersede(store: &mut Store, previous: &ActivationRow) -> Result<()> {
         &activation.task_id,
         activation.id,
     );
-    for warning in Terminal::default().cleanup(&identity) {
+    for warning in Terminal::default().settle(&identity)? {
         eprintln!("warning: {warning}");
     }
-    if !wait_for_quiescence(store, &previous.task_id, Duration::from_secs(10))? {
-        return Err(Error::Conflict(format!(
-            "task '{}' is still cancelling its previous activation",
-            previous.task_id
-        )));
+    let worktree = PathBuf::from(&activation.worktree_path);
+    if worktree.exists() {
+        git::remove_worktree(Path::new(&repository.path), &worktree)?;
+    }
+    if !store.complete_cancellation(activation.id)? {
+        store.release_task_lease(&activation.task_id, activation.id)?;
     }
     Ok(())
 }
 
-fn cleanup_terminal_and_worktree(
-    identity: &TerminalIdentity,
-    repository_path: &Path,
-    worktree: &Path,
-) {
-    cleanup_terminal(identity);
-    remove_worktree(repository_path, worktree);
-}
-
-fn cleanup_terminal(identity: &TerminalIdentity) {
-    for warning in Terminal::default().cleanup(identity) {
+fn settle_terminal(identity: &TerminalIdentity) -> Result<()> {
+    for warning in Terminal::default().settle(identity).map_err(|error| {
+        Error::Retained(format!(
+            "terminal '{}' could not be settled: {error}",
+            identity.name
+        ))
+    })? {
         eprintln!("warning: {warning}");
     }
+    Ok(())
 }
 
 fn remove_worktree(repository_path: &Path, worktree: &Path) {
@@ -580,14 +596,62 @@ fn latest_by_id(store: &Store, task_id: &str) -> Result<ActivationRecord> {
         })
 }
 
-fn wait_for_quiescence(store: &Store, task_id: &str, timeout: Duration) -> Result<bool> {
+struct ActivationLock {
+    _file: File,
+}
+
+fn activation_directory(activation: &ActivationRow) -> Result<PathBuf> {
+    PathBuf::from(&activation.worktree_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            Error::Validation(format!(
+                "activation worktree '{}' has no parent",
+                activation.worktree_path
+            ))
+        })
+}
+
+fn try_activation_lock(activation: &ActivationRow) -> Result<Option<ActivationLock>> {
+    let root = activation_directory(activation)?;
+    fs::create_dir_all(&root)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("owner.lock"))?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(ActivationLock { _file: file })),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn acquire_activation_lock(activation: &ActivationRow) -> Result<ActivationLock> {
+    let root = activation_directory(activation)?;
+    fs::create_dir_all(&root)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("owner.lock"))?;
+    file.lock_exclusive()?;
+    Ok(ActivationLock { _file: file })
+}
+
+fn wait_for_activation_lock(
+    activation: &ActivationRow,
+    timeout: Duration,
+) -> Result<Option<ActivationLock>> {
     let deadline = Instant::now() + timeout;
     loop {
-        if store.active_activation(task_id)?.is_none() {
-            return Ok(true);
+        if let Some(lock) = try_activation_lock(activation)? {
+            return Ok(Some(lock));
         }
         if Instant::now() >= deadline {
-            return Ok(false);
+            return Ok(None);
         }
         thread::sleep(Duration::from_millis(50));
     }

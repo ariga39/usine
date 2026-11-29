@@ -20,4 +20,6 @@ pub enum Error {
     Git(String),
     #[error("terminal error: {0}")]
     Terminal(String),
+    #[error("activation retained for recovery: {0}")]
+    Retained(String),
 }

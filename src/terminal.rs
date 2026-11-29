@@ -146,7 +146,12 @@ impl Terminal {
                 return Ok(TerminalOutcome::Cancelled);
             }
             match self.inspect(identity)? {
-                Some(TerminalStatus::NotOwned) => return Ok(TerminalOutcome::Lost),
+                Some(TerminalStatus::NotOwned) => {
+                    return Err(Error::Terminal(format!(
+                        "terminal '{}' does not carry this activation's labels",
+                        identity.name
+                    )));
+                }
                 Some(TerminalStatus::Running) => {}
                 Some(TerminalStatus::Finished { exit_code, reason }) => {
                     return Ok(TerminalOutcome::Finished { exit_code, reason });
@@ -161,32 +166,30 @@ impl Terminal {
         }
     }
 
-    /// Kill and remove only a terminal whose ownership evidence was read successfully.
-    pub fn cleanup(&self, identity: &TerminalIdentity) -> Vec<String> {
+    /// Establish from real hc identity that this activation's terminal is no
+    /// longer live, then remove it. Ownership or read failures are returned so
+    /// the caller can retain the worktree and lease.
+    pub fn settle(&self, identity: &TerminalIdentity) -> Result<Vec<String>> {
         let mut warnings = Vec::new();
         let running = match self.inspect(identity) {
             Ok(Some(TerminalStatus::NotOwned)) => {
-                warnings.push(format!(
-                    "refusing to clean terminal '{}': it does not carry this activation's labels",
+                return Err(Error::Terminal(format!(
+                    "terminal '{}' does not carry this activation's labels",
                     identity.name
-                ));
-                return warnings;
+                )));
             }
             Ok(Some(TerminalStatus::Running)) => true,
             Ok(Some(TerminalStatus::Finished { .. })) => false,
-            Ok(None) => return warnings,
-            Err(error) => {
-                warnings.push(error.to_string());
-                return warnings;
-            }
+            Ok(None) => return Ok(warnings),
+            Err(error) => return Err(error),
         };
         if running {
-            if let Err(error) = self.run_hc(&["kill", &identity.name]) {
-                warnings.push(format!(
-                    "could not kill terminal '{}': {error}",
+            self.run_hc(&["kill", &identity.name]).map_err(|error| {
+                Error::Terminal(format!(
+                    "could not confirm terminal '{}' stopped: {error}",
                     identity.name
-                ));
-            }
+                ))
+            })?;
         }
         if let Err(error) = self.run_hc(&["rm", &identity.name]) {
             if !terminal_absent(&error) {
@@ -196,7 +199,7 @@ impl Terminal {
                 ));
             }
         }
-        warnings
+        Ok(warnings)
     }
 
     fn inspect(&self, identity: &TerminalIdentity) -> Result<Option<TerminalStatus>> {

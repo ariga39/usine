@@ -15,6 +15,7 @@ const OUTPUT_LIMIT_BYTES: u64 = 64 * 1024;
 pub struct CheckOutcome {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub stdout: String,
     pub stderr: String,
 }
@@ -41,6 +42,7 @@ impl CheckRunner {
         environment: &[(OsString, OsString)],
         logs: &Path,
         position: usize,
+        cancelled: impl Fn() -> Result<bool>,
     ) -> Result<CheckOutcome> {
         let stdout_path = logs.join(format!("{position}-stdout.log"));
         let stderr_path = logs.join(format!("{position}-stderr.log"));
@@ -70,9 +72,10 @@ impl CheckRunner {
         let id = child.id();
         let timeout = Duration::from_secs(check.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT_SECONDS));
         let deadline = Instant::now() + timeout;
-        let (status, timed_out) = wait_for(&mut child, deadline)?;
-        if timed_out {
+        let (status, timed_out, cancelled) = wait_for(&mut child, deadline, cancelled)?;
+        if timed_out || cancelled {
             terminate_group(id);
+            let _ = child.wait();
         } else {
             self.groups.push(id);
         }
@@ -81,6 +84,7 @@ impl CheckRunner {
         Ok(CheckOutcome {
             exit_code: status.and_then(|status| status.code()),
             timed_out,
+            cancelled,
             stdout,
             stderr,
         })
@@ -107,15 +111,20 @@ impl Drop for CheckRunner {
     }
 }
 
-fn wait_for(child: &mut Child, deadline: Instant) -> Result<(Option<ExitStatus>, bool)> {
+fn wait_for(
+    child: &mut Child,
+    deadline: Instant,
+    cancelled: impl Fn() -> Result<bool>,
+) -> Result<(Option<ExitStatus>, bool, bool)> {
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok((Some(status), false));
+            return Ok((Some(status), false, false));
+        }
+        if cancelled()? {
+            return Ok((None, false, true));
         }
         if Instant::now() >= deadline {
-            terminate_group(child.id());
-            let _ = child.wait();
-            return Ok((None, true));
+            return Ok((None, true, false));
         }
         thread::sleep(Duration::from_millis(50));
     }
