@@ -66,8 +66,9 @@ rejects an unchanged base SHA as an empty run, verifies descent from the base,
 retains the Candidate under a task-owned `refs/usine/candidates/...` ref, and
 records the exact SHA. It then creates a disposable detached checkout at that
 Candidate, runs the Repository `projectCheck`, runs `acceptanceChecks` only after
-the project check passes, stores bounded outputs, and removes the checkout. A
-timed-out check's process group is stopped before checkout removal. Failed
+the project check passes, reads check logs through a capped byte limit, stores
+bounded outputs, and removes the checkout. A timed-out check's process group is
+stopped before checkout removal. Failed
 checks leave the Task at `candidate`; passed checks move it to `checked`.
 Activation startup and cancel/cleanup share a real per-task lock; it is not held
 while waiting for the Implementer. Host checks hold the lock and mark the

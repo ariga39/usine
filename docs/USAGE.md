@@ -204,7 +204,7 @@ Checks run in a disposable detached checkout at that exact SHA, not in the
 writer worktree. `projectCheck` runs first. `acceptanceChecks` run in registration
 order only when the project check passes. Each command runs under the same
 credential-free environment with its registered timeout; stdout and stderr are
-stored bounded to 16,384 characters. A timed-out check's process group is stopped
+read through a capped byte limit and stored bounded to 16,384 characters. A timed-out check's process group is stopped
 before its disposable checkout is removed. A passing project check and all
 acceptance checks move the Task to `checked`. Any failing or timed-out check
 leaves it at `candidate` and `task settle` exits with `checks_failed`.

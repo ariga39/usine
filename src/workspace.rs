@@ -1,6 +1,7 @@
 //! Isolated writer worktrees, exact-SHA freezing, and disposable host checks.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -387,11 +388,19 @@ fn stop_check_process_group(child: &mut Child) {
 }
 
 fn read_bounded(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).map_err(|source| Error::Io {
-        action: "read check output",
+    let file = fs::File::open(path).map_err(|source| Error::Io {
+        action: "open check output",
         path: path.to_path_buf(),
         source,
     })?;
+    let mut bytes = Vec::new();
+    file.take((MAX_STREAM_CHARS as u64) * 4)
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::Io {
+            action: "read check output",
+            path: path.to_path_buf(),
+            source,
+        })?;
     Ok(truncate_chars(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
@@ -537,4 +546,20 @@ fn git(repository: &Path, action: &'static str, arguments: &[&str]) -> Result<St
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn check_log_reads_are_capped_before_truncation() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let path = directory.path().join("large.log");
+        fs::write(&path, "x".repeat(MAX_STREAM_CHARS * 20)).expect("large log");
+        let value = read_bounded(&path).expect("bounded log");
+        assert!(value.chars().count() <= MAX_STREAM_CHARS + 64);
+    }
 }
