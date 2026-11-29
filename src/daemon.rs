@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use fs2::FileExt;
 use rusqlite::Connection;
 use serde::Deserialize;
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixSocket};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::error::{Error, Result};
@@ -25,12 +25,16 @@ pub const SOCKET_FILE: &str = "usine.sock";
 
 /// Run the daemon until `SIGINT` or `SIGTERM` requests shutdown.
 pub async fn run(state_dir: PathBuf) -> Result<()> {
-    fs::create_dir_all(&state_dir).map_err(|error| {
-        Error::internal(format!(
-            "cannot create state directory {}: {error}",
-            state_dir.display()
-        ))
-    })?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state_dir)
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot create state directory {}: {error}",
+                state_dir.display()
+            ))
+        })?;
 
     let lock_path = state_dir.join(LOCK_FILE);
     let lock = OpenOptions::new()
@@ -57,7 +61,9 @@ pub async fn run(state_dir: PathBuf) -> Result<()> {
     let socket_path = state_dir.join(SOCKET_FILE);
     remove_stale_socket(&socket_path)?;
 
-    let listener = UnixListener::bind(&socket_path).map_err(|error| {
+    let socket = UnixSocket::new_stream()
+        .map_err(|error| Error::internal(format!("cannot create socket: {error}")))?;
+    socket.bind(&socket_path).map_err(|error| {
         Error::internal(format!(
             "cannot bind socket {}: {error}",
             socket_path.display()
@@ -70,6 +76,12 @@ pub async fn run(state_dir: PathBuf) -> Result<()> {
             socket_path.display()
         )));
     }
+    let listener = socket.listen(1024).map_err(|error| {
+        Error::internal(format!(
+            "cannot listen on socket {}: {error}",
+            socket_path.display()
+        ))
+    })?;
 
     let result = serve(listener, router(AppState { connection })).await;
     let _ = fs::remove_file(&socket_path);
