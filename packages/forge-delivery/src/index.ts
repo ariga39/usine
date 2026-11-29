@@ -1,15 +1,22 @@
 export {
   DeliveryQuarantineError,
+  ExternalReviewChangesRequestedError,
+  ExternalReviewInvalidError,
   ExternalReviewPendingError,
   PipelineChecksPendingError,
   ForgeDelivery,
   ForgeDeliveryReconciliationError,
+  type ExternalReviewApproval,
+  type PublishedPullRequest,
 } from "./forge-delivery.js";
 export {
   approvalAttestationBody,
   checkForgeReadiness,
   forgeGitEnvironment,
+  ExternalReviewConfigurationError,
   ForgeAuthenticationError,
+  legacyApprovalAttestationBody,
+  requireExternalReviewPolicy,
   createGithubApiClient,
   type GithubApiPolicy,
   type ForgeReadinessOptions,
@@ -19,6 +26,12 @@ export {
   type ExternalReviewPolicy,
   type GithubPipelineAllowlist,
 } from "./forge-policy.js";
+export {
+  externalReviewBlocksMerge,
+  externalReviewDecision,
+  reviewIdentity,
+  type ExternalReviewDecision,
+} from "./external-review.js";
 export {
   createGithubReadMcpServer,
   githubReadToolNames,

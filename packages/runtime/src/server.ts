@@ -27,7 +27,7 @@ import {
   taskResourceFromResult,
   isTerminalState,
   isWaitingState,
-  isPipelineChecksWaiting,
+  isServerReobservedWaiting,
 } from "@usine/task-authority";
 import {
   CampaignContentConflictError,
@@ -250,7 +250,7 @@ class TransientEventHub {
 
 const DEFAULT_EVENT_WAIT_TIMEOUT_MS = 30_000;
 const MAX_EVENT_WAIT_TIMEOUT_MS = 60_000;
-const PIPELINE_REOBSERVE_INTERVAL_MS = 15_000;
+const REOBSERVE_INTERVAL_MS = 15_000;
 export async function startUsineServer(options: UsineServerOptions): Promise<RunningUsineServer> {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 8787;
@@ -277,8 +277,8 @@ export async function startUsineServer(options: UsineServerOptions): Promise<Run
   const activeTaskOperationCampaignIds = new Map<Promise<unknown>, string>();
   const activeTaskAbortControllers = new Map<string, Set<AbortController>>();
   const activeTaskControllerCampaignIds = new Map<AbortController, string>();
-  const pipelineRecoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const pipelineRecoveryCampaignIds = new Map<string, string>();
+  const reobserveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const reobserveCampaignIds = new Map<string, string>();
   const onEvent = (event: TaskEvent): void => {
     eventDispatch = eventDispatch
       .then(async () => {
@@ -316,11 +316,11 @@ export async function startUsineServer(options: UsineServerOptions): Promise<Run
         eventHub,
         coordinateCampaigns: async () => coordinateCampaigns(),
         cancelCampaign: (campaignId) => {
-          for (const [taskId, timer] of pipelineRecoveryTimers) {
-            if (pipelineRecoveryCampaignIds.get(taskId) !== campaignId) continue;
+          for (const [taskId, timer] of reobserveTimers) {
+            if (reobserveCampaignIds.get(taskId) !== campaignId) continue;
             clearTimeout(timer);
-            pipelineRecoveryTimers.delete(taskId);
-            pipelineRecoveryCampaignIds.delete(taskId);
+            reobserveTimers.delete(taskId);
+            reobserveCampaignIds.delete(taskId);
           }
           for (const controllers of activeTaskAbortControllers.values()) {
             for (const controller of controllers) {
@@ -359,13 +359,13 @@ export async function startUsineServer(options: UsineServerOptions): Promise<Run
     yield* Effect.acquireRelease(Effect.void, () => Effect.sync(() => eventHub.shutdown()));
 
     launchTask = (task, mode = "deduplicated") => {
-      if (mode === "deduplicated" && pipelineRecoveryTimers.has(task.result.taskId)) return;
+      if (mode === "deduplicated" && reobserveTimers.has(task.result.taskId)) return;
       if (mode === "deduplicated" && activeTaskOperationsById.has(task.result.taskId)) return;
-      const pendingTimer = pipelineRecoveryTimers.get(task.result.taskId);
+      const pendingTimer = reobserveTimers.get(task.result.taskId);
       if (pendingTimer !== undefined) {
         clearTimeout(pendingTimer);
-        pipelineRecoveryTimers.delete(task.result.taskId);
-        pipelineRecoveryCampaignIds.delete(task.result.taskId);
+        reobserveTimers.delete(task.result.taskId);
+        reobserveCampaignIds.delete(task.result.taskId);
       }
       runTask(
         task.result.taskId,
@@ -420,11 +420,11 @@ export async function startUsineServer(options: UsineServerOptions): Promise<Run
               .catch(() => undefined);
             void operation.then(async (result) => {
               cleanup();
-              if (!isPipelineChecksWaiting(result)) return;
+              if (!isServerReobservedWaiting(result)) return;
               const campaign = campaignId
                 ? await lookupCampaign(stateDirectory, campaignId)
                 : undefined;
-              if (!campaign || campaign.status !== "abandoned") schedulePipelineRecovery(task);
+              if (!campaign || campaign.status !== "abandoned") scheduleReobservation(task);
             }, cleanup);
             startOperation();
             return operation;
@@ -435,24 +435,24 @@ export async function startUsineServer(options: UsineServerOptions): Promise<Run
       );
     };
 
-    const schedulePipelineRecovery = (task: AdmittedTask): void => {
+    const scheduleReobservation = (task: AdmittedTask): void => {
       if (serverClosed) return;
-      if (pipelineRecoveryTimers.has(task.result.taskId)) return;
+      if (reobserveTimers.has(task.result.taskId)) return;
       const delay = Math.min(
-        PIPELINE_REOBSERVE_INTERVAL_MS,
+        REOBSERVE_INTERVAL_MS,
         task.result.deadlineEpochMs === undefined
-          ? PIPELINE_REOBSERVE_INTERVAL_MS
+          ? REOBSERVE_INTERVAL_MS
           : Math.max(0, task.result.deadlineEpochMs - Date.now()),
       );
       const timer = setTimeout(() => {
-        if (pipelineRecoveryTimers.get(task.result.taskId) !== timer) return;
-        pipelineRecoveryTimers.delete(task.result.taskId);
-        pipelineRecoveryCampaignIds.delete(task.result.taskId);
+        if (reobserveTimers.get(task.result.taskId) !== timer) return;
+        reobserveTimers.delete(task.result.taskId);
+        reobserveCampaignIds.delete(task.result.taskId);
         if (!serverClosed) launchTask(task);
       }, delay);
-      pipelineRecoveryTimers.set(task.result.taskId, timer);
+      reobserveTimers.set(task.result.taskId, timer);
       if (task.result.campaign?.campaignId)
-        pipelineRecoveryCampaignIds.set(task.result.taskId, task.result.campaign.campaignId);
+        reobserveCampaignIds.set(task.result.taskId, task.result.campaign.campaignId);
     };
 
     launchCampaignModelWork = (work) => {
@@ -525,7 +525,7 @@ export async function startUsineServer(options: UsineServerOptions): Promise<Run
         for (const admission of admissions) {
           if (
             !isTerminalState(admission.result.state) &&
-            (!isWaitingState(admission.result.state) || isPipelineChecksWaiting(admission.result))
+            (!isWaitingState(admission.result.state) || isServerReobservedWaiting(admission.result))
           )
             launchTask(admission);
         }
@@ -613,9 +613,9 @@ export async function startUsineServer(options: UsineServerOptions): Promise<Run
           serverClosed = true;
           if (queuedCampaignModelLaunch !== undefined) clearImmediate(queuedCampaignModelLaunch);
           queuedCampaignModelLaunch = undefined;
-          for (const timer of pipelineRecoveryTimers.values()) clearTimeout(timer);
-          pipelineRecoveryTimers.clear();
-          pipelineRecoveryCampaignIds.clear();
+          for (const timer of reobserveTimers.values()) clearTimeout(timer);
+          reobserveTimers.clear();
+          reobserveCampaignIds.clear();
           await campaignCoordination;
           await Effect.runPromise(Scope.close(scope, Exit.void));
           await Promise.allSettled(activeTaskOperations);
@@ -626,9 +626,9 @@ export async function startUsineServer(options: UsineServerOptions): Promise<Run
     serverClosed = true;
     if (queuedCampaignModelLaunch !== undefined) clearImmediate(queuedCampaignModelLaunch);
     queuedCampaignModelLaunch = undefined;
-    for (const timer of pipelineRecoveryTimers.values()) clearTimeout(timer);
-    pipelineRecoveryTimers.clear();
-    pipelineRecoveryCampaignIds.clear();
+    for (const timer of reobserveTimers.values()) clearTimeout(timer);
+    reobserveTimers.clear();
+    reobserveCampaignIds.clear();
     await campaignCoordination;
     await Effect.runPromise(Scope.close(scope, Exit.fail(error))).catch(() => undefined);
     await Promise.allSettled(activeTaskOperations);
@@ -841,7 +841,7 @@ function createApiLayer(options: {
           const { result, input, contract: admittedContract } = admitted;
           if (
             !isTerminalState(result.state) &&
-            (!isWaitingState(result.state) || isPipelineChecksWaiting(result))
+            (!isWaitingState(result.state) || isServerReobservedWaiting(result))
           )
             options.launch({ input, contract: admittedContract, result });
           return taskResourceForApi(result);
@@ -859,7 +859,7 @@ function createApiLayer(options: {
           );
           if (
             !isTerminalState(result.state) &&
-            (!isWaitingState(result.state) || isPipelineChecksWaiting(result))
+            (!isWaitingState(result.state) || isServerReobservedWaiting(result))
           )
             options.launch({ input, contract, result }, "replace");
           return taskResourceForApi(result);

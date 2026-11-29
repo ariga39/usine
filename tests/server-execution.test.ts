@@ -484,6 +484,12 @@ describe("server-owned execution", () => {
               },
             },
             forge: {
+              publish: async (_contract, sha) => ({
+                prNumber: 1,
+                url: "https://example.invalid/pull/1",
+                headSha: sha,
+              }),
+              observeExternalReview: async () => ({ reviewId: 1 }),
               deliver: async () => {
                 throw new Error("delivery must not run after interruption");
               },
@@ -610,6 +616,12 @@ describe("server-owned execution", () => {
               },
             },
             forge: {
+              publish: async (_contract, sha) => ({
+                prNumber: 1,
+                url: "https://example.invalid/pull/1",
+                headSha: sha,
+              }),
+              observeExternalReview: async () => ({ reviewId: 1 }),
               deliver: async (_contract, sha) => {
                 deliveries += 1;
                 return {
@@ -669,7 +681,7 @@ describe("server-owned execution", () => {
       expect({ sessions, checks, reviews, deliveries }).toEqual({
         sessions: 2,
         checks: 1,
-        reviews: 1,
+        reviews: 0,
         deliveries: 1,
       });
       await expect(retryTask(server.url, admitted.taskId)).rejects.toBeInstanceOf(
@@ -680,7 +692,7 @@ describe("server-owned execution", () => {
     }
   });
 
-  test("continues through more than two implementations and reviews across restart before delivery", async () => {
+  test("continues through more than two implementations across restart before delivery", async () => {
     const { submission, stateDirectory, repositoryName } = await fixture({
       maxImplementerActivations: null,
       maxReviewCycles: null,
@@ -748,26 +760,24 @@ describe("server-owned execution", () => {
           quality: {
             check: async (_contract, sha) => ({
               sha,
-              status: "passed" as const,
+              status: sha === candidateShas[2] ? ("passed" as const) : ("failed" as const),
               command: "true",
-              exitCode: 0,
+              exitCode: sha === candidateShas[2] ? 0 : 1,
               stdout: "",
-              stderr: "",
+              stderr: sha === candidateShas[2] ? "" : "repair the candidate",
             }),
-            reviewWithObservation: async (_contract, sha, _check, cycle) => {
+            reviewWithObservation: async () => {
               reviewers += 1;
-              return {
-                review: {
-                  sha,
-                  verdict: cycle < 3 ? ("changes_requested" as const) : ("approved" as const),
-                  summary: cycle < 3 ? "repair required" : "approved",
-                  findings: cycle < 3 ? [`repair ${cycle}`] : [],
-                },
-                usage: null,
-              };
+              throw new Error("the retired in-process reviewer must not run");
             },
           },
           forge: {
+            publish: async (_contract, sha) => ({
+              prNumber: 1,
+              url: "https://example.invalid/pull/1",
+              headSha: sha,
+            }),
+            observeExternalReview: async () => ({ reviewId: 1 }),
             deliver: async (_contract, sha) => {
               deliveries += 1;
               if (externalEffects === 0) {
@@ -806,13 +816,13 @@ describe("server-owned execution", () => {
         review: { sha: candidateShas[2], verdict: "approved" },
         evidence: {
           implementerActivations: 3,
-          reviewCycles: 3,
-          changesRequestedBatches: 2,
+          reviewCycles: 0,
+          changesRequestedBatches: 0,
         },
       });
       expect({ implementers, reviewers, deliveries }).toEqual({
         implementers: 3,
-        reviewers: 3,
+        reviewers: 0,
         deliveries: 1,
       });
 
@@ -826,7 +836,7 @@ describe("server-owned execution", () => {
 
       await expect(retryTask(server.url, admitted.taskId)).resolves.toMatchObject({
         state: "reviewed",
-        evidence: { implementerActivations: 3, reviewCycles: 3 },
+        evidence: { implementerActivations: 3, reviewCycles: 0 },
       });
       const terminal = await waitFor(
         () => taskStatus(server.url, admitted.taskId),
@@ -841,13 +851,13 @@ describe("server-owned execution", () => {
         },
         evidence: {
           implementerActivations: 3,
-          reviewCycles: 3,
-          changesRequestedBatches: 2,
+          reviewCycles: 0,
+          changesRequestedBatches: 0,
         },
       });
       expect({ implementers, reviewers, deliveries }).toEqual({
         implementers: 3,
-        reviewers: 3,
+        reviewers: 0,
         deliveries: 2,
       });
     } finally {
@@ -930,6 +940,12 @@ describe("server-owned execution", () => {
             },
           },
           forge: {
+            publish: async (_contract, sha) => ({
+              prNumber: 1,
+              url: "https://example.invalid/pull/1",
+              headSha: sha,
+            }),
+            observeExternalReview: async () => ({ reviewId: 1 }),
             deliver: async (_contract, sha, check, review) => {
               deliveries += 1;
               bundles.push(`${sha}:${check.sha}:${review.sha}:${review.verdict}`);
@@ -972,7 +988,7 @@ describe("server-owned execution", () => {
       });
       expect({ implementers, reviewers, deliveries, externalEffects }).toEqual({
         implementers: 1,
-        reviewers: 1,
+        reviewers: 0,
         deliveries: 1,
         externalEffects: 1,
       });
@@ -991,7 +1007,7 @@ describe("server-owned execution", () => {
       });
       expect({ implementers, reviewers, deliveries, externalEffects }).toEqual({
         implementers: 1,
-        reviewers: 1,
+        reviewers: 0,
         deliveries: 1,
         externalEffects: 1,
       });
@@ -1012,7 +1028,7 @@ describe("server-owned execution", () => {
       });
       expect({ implementers, reviewers, deliveries, externalEffects }).toEqual({
         implementers: 1,
-        reviewers: 1,
+        reviewers: 0,
         deliveries: 2,
         externalEffects: 1,
       });

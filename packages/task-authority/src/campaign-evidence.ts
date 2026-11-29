@@ -107,6 +107,7 @@ const terminalTaskCounts = Schema.Struct({
   project_check_failure: Schema.Natural,
   review_inconclusive: Schema.Natural,
   delivery_failure: Schema.Natural,
+  external_review_changes_requested: Schema.optional(Schema.Natural),
   unknown: Schema.Natural,
 });
 

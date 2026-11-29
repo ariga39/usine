@@ -247,14 +247,18 @@ function botAppSlug(login: string): string | null {
   return match?.[1] ?? null;
 }
 
-export function externalReviewBlocksMerge(
+export type ExternalReviewDecision =
+  | { readonly status: "approved"; readonly reviewId: number }
+  | { readonly status: "changes_requested"; readonly reviewId: number }
+  | { readonly status: "pending" }
+  | { readonly status: "truncated" };
+
+export function externalReviewDecision(
   policy: ExternalReviewPolicy,
   evidence: GithubNativeReviewEvidence,
   headSha: string,
-): string | null {
-  if (!policy.requireApproval) return null;
-  if (evidence.reviewsTruncated)
-    return "native external review evidence was truncated; merge blocked";
+): ExternalReviewDecision {
+  if (evidence.reviewsTruncated) return { status: "truncated" };
   const trustedUsers = new Set(policy.trustedUsers);
   const trustedApps = new Set(policy.trustedApps);
   const latest = new Map<string, { review: GithubReviewProjection; index: number }>();
@@ -270,9 +274,25 @@ export function externalReviewBlocksMerge(
       latest.set(key, { review, index });
   });
   const decisive = [...latest.values()].map(({ review }) => review);
-  if (decisive.some((review) => review.state === "CHANGES_REQUESTED"))
+  const changes = decisive.find((review) => review.state === "CHANGES_REQUESTED");
+  if (changes) return { status: "changes_requested", reviewId: changes.id };
+  const approved = decisive.find((review) => review.state === "APPROVED");
+  if (approved) return { status: "approved", reviewId: approved.id };
+  return { status: "pending" };
+}
+
+export function externalReviewBlocksMerge(
+  policy: ExternalReviewPolicy,
+  evidence: GithubNativeReviewEvidence,
+  headSha: string,
+): string | null {
+  if (!policy.requireApproval) return null;
+  const decision = externalReviewDecision(policy, evidence, headSha);
+  if (decision.status === "truncated")
+    return "native external review evidence was truncated; merge blocked";
+  if (decision.status === "changes_requested")
     return "trusted external review requested changes on the current Pull Request head";
-  if (!decisive.some((review) => review.state === "APPROVED"))
+  if (decision.status === "pending")
     return "trusted external approval was not observed on the current Pull Request head";
   return null;
 }

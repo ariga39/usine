@@ -16,15 +16,21 @@ import type {
 } from "@usine/quality-gate";
 import {
   DeliveryQuarantineError,
+  ExternalReviewChangesRequestedError,
+  ExternalReviewConfigurationError,
+  ExternalReviewInvalidError,
   ExternalReviewPendingError,
   ForgeAuthenticationError,
   ForgeDeliveryReconciliationError,
   PipelineChecksPendingError,
+  type ExternalReviewApproval,
+  type PublishedPullRequest,
 } from "@usine/forge-delivery";
 import {
   deadlineExpired,
   countBudgetExhausted,
   type CountBudget,
+  isServerReobservedWaiting,
   isTerminalState,
   isWaitingState,
   type AuthorityInput,
@@ -72,6 +78,11 @@ interface DeliveryRunAuthority {
     review: ReviewVerdict,
     ownerId: string,
   ): Promise<TaskResult>;
+  recordExternalReview(
+    observation: TaskObservation,
+    review: ReviewVerdict,
+    reviewId: number,
+  ): Promise<TaskResult>;
   recordReviewInterruption(
     observation: TaskObservation,
     sha: string,
@@ -96,7 +107,7 @@ interface DeliveryRunAuthority {
   }>;
   recordRepairBatch(observation: TaskObservation): Promise<TaskResult>;
   recordWaiting(observation: TaskObservation, waiting: TaskWaiting): Promise<TaskResult>;
-  resumePipelineChecks(taskId: string, revision: number): Promise<TaskResult>;
+  resumeReobservedWait(taskId: string, revision: number): Promise<TaskResult>;
   recordDelivery(observation: TaskObservation, delivery: DeliveryEffect): Promise<TaskResult>;
   block(
     observation: TaskObservation,
@@ -151,6 +162,16 @@ interface DeliveryRunQuality {
 }
 
 interface DeliveryRunForge {
+  publish(
+    contract: ResolvedTaskContract,
+    sha: string,
+    check: CheckResult,
+  ): Promise<PublishedPullRequest>;
+  observeExternalReview(
+    contract: ResolvedTaskContract,
+    sha: string,
+    pullRequest: PublishedPullRequest,
+  ): Promise<ExternalReviewApproval>;
   deliver(
     contract: ResolvedTaskContract,
     sha: string,
@@ -193,8 +214,8 @@ export async function executeDeliveryRun(
       return blockTask(services, result, "elapsed budget exhausted");
 
     if (isWaitingState(result.state)) {
-      if (result.waiting?.reason === "pipeline_checks") {
-        result = await services.authority.resumePipelineChecks(result.taskId, result.revision);
+      if (isServerReobservedWaiting(result)) {
+        result = await services.authority.resumeReobservedWait(result.taskId, result.revision);
         continue;
       }
       if (result.waiting?.reason !== "review_interruption") return result;
@@ -291,16 +312,56 @@ export async function executeDeliveryRun(
         );
         continue;
       }
-      if (countBudgetExhausted(input.contract.budget.maxReviewCycles, result.evidence.reviewCycles))
-        return blockTask(services, result, "review budget exhausted", "elapsed_budget");
-      const reservation = await services.authority.reserveReviewAttempt(
-        result.taskId,
-        input.contract.budget.maxReviewCycles,
-        executionOwnerId,
-      );
-      if (!reservation.claimed) return reservation.result;
-      result = reservation.result;
-      claimedReviewCycle = reservation.cycle;
+      // M1-1 publishes the checked exact candidate before independent review.
+      // The trusted GitHub review is the approval authority; the legacy
+      // in-process reviewer remains only for already-persisted `reviewing`
+      // Tasks until its separate removal outcome.
+      try {
+        const publication = await services.forge.publish(
+          input.contract,
+          result.candidateSha,
+          result.check,
+        );
+        throwIfAborted(input.signal);
+        const approval = await services.forge.observeExternalReview(
+          input.contract,
+          result.candidateSha,
+          publication,
+        );
+        throwIfAborted(input.signal);
+        result = await services.authority.recordExternalReview(
+          { taskId: result.taskId, revision: result.revision },
+          {
+            sha: result.candidateSha,
+            verdict: "approved",
+            summary: `trusted external review ${approval.reviewId} approved the current Pull Request head`,
+            findings: [],
+          },
+          approval.reviewId,
+        );
+      } catch (error) {
+        if (input.signal?.aborted) throw error;
+        if (error instanceof ExternalReviewPendingError && result.candidateFence !== null)
+          return services.authority.recordWaiting(
+            { taskId: result.taskId, revision: result.revision },
+            {
+              reason: "external_review",
+              resumeState: "checked",
+              activation: result.candidateFence,
+              diagnostic: error.diagnostic,
+            },
+          );
+        if (error instanceof ExternalReviewChangesRequestedError)
+          return blockTask(services, result, error.message, "external_review_changes_requested");
+        if (
+          error instanceof ExternalReviewConfigurationError ||
+          error instanceof ExternalReviewInvalidError ||
+          error instanceof DeliveryQuarantineError ||
+          error instanceof ForgeAuthenticationError
+        )
+          return blockTask(services, result, error.message);
+        return blockTask(services, result, error instanceof Error ? error.message : String(error));
+      }
       continue;
     }
 
@@ -515,6 +576,13 @@ export async function executeDeliveryRun(
       } catch (error) {
         if (input.signal?.aborted) throw error;
         if (error instanceof DeliveryQuarantineError || error instanceof ForgeAuthenticationError)
+          return blockTask(services, result, error.message);
+        if (error instanceof ExternalReviewChangesRequestedError)
+          return blockTask(services, result, error.message, "external_review_changes_requested");
+        if (
+          error instanceof ExternalReviewConfigurationError ||
+          error instanceof ExternalReviewInvalidError
+        )
           return blockTask(services, result, error.message);
         if (error instanceof ExternalReviewPendingError && result.candidateFence !== null)
           return services.authority.recordWaiting(

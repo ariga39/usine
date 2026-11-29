@@ -727,6 +727,12 @@ test("delivers a quota-free Campaign leaf without count or deadline ceilings", a
         session,
         quality,
         forge: {
+          publish: async (_contract, sha) => ({
+            prNumber: 1,
+            url: "https://example.invalid/pull/1",
+            headSha: sha,
+          }),
+          observeExternalReview: async () => ({ reviewId: 1 }),
           deliver: async (_contract, sha, _check, _review) => ({
             sha,
             effect: "github" as const,
@@ -776,7 +782,7 @@ test("delivers a quota-free Campaign leaf without count or deadline ceilings", a
       delivery: { merge: null },
       check: { status: "passed" },
       review: { verdict: "approved" },
-      evidence: { implementerActivations: 3, reviewCycles: 3, changesRequestedBatches: 2 },
+      evidence: { implementerActivations: 1, reviewCycles: 0, changesRequestedBatches: 0 },
     });
   } finally {
     await server.close();
@@ -3278,6 +3284,12 @@ describe("durable Ready frontier", () => {
               },
             },
             forge: {
+              publish: async (_contract, sha) => ({
+                prNumber: 1,
+                url: "https://example.invalid/pull/1",
+                headSha: sha,
+              }),
+              observeExternalReview: async () => ({ reviewId: 1 }),
               deliver: async () => {
                 throw new Error("fixture delivery must not start");
               },
@@ -3546,6 +3558,12 @@ describe("durable Ready frontier", () => {
               },
             },
             forge: {
+              publish: async (_contract, sha) => ({
+                prNumber: 1,
+                url: "https://example.invalid/pull/1",
+                headSha: sha,
+              }),
+              observeExternalReview: async () => ({ reviewId: 1 }),
               deliver: async (_contract, candidateSha, check, review) => {
                 expect(check.sha).toBe(candidateSha);
                 expect(review).toMatchObject({ sha: candidateSha, verdict: "approved" });

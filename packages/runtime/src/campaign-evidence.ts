@@ -313,6 +313,7 @@ function terminalTaskCounts(
     project_check_failure: 0,
     review_inconclusive: 0,
     delivery_failure: 0,
+    external_review_changes_requested: 0,
     unknown: 0,
   } satisfies CampaignEvidenceTerminalTaskCounts;
   for (const source of sources) {

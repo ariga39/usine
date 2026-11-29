@@ -19,6 +19,7 @@ import {
 } from "./task-event.js";
 import {
   applyTaskFact,
+  isServerReobservedWaiting,
   isTerminalState,
   isWaitingState,
   type AuthorityInput,
@@ -683,7 +684,7 @@ export class TaskAuthority {
       if (
         isWaitingState(result.state) &&
         result.waiting?.reason !== "review_interruption" &&
-        result.waiting?.reason !== "pipeline_checks"
+        !isServerReobservedWaiting(result)
       )
         continue;
       if (!row.rawContract || !result.repository) continue;
@@ -1050,6 +1051,14 @@ export class TaskAuthority {
     };
   }
 
+  recordExternalReview(
+    observation: TaskObservation,
+    review: ReviewVerdict,
+    reviewId: number,
+  ): Promise<TaskResult> {
+    return this.persistFact(observation, { type: "external_review", review, reviewId });
+  }
+
   recordDelivery(observation: TaskObservation, delivery: DeliveryEffect): Promise<TaskResult> {
     return this.persistFact(observation, { type: "delivery", delivery });
   }
@@ -1062,12 +1071,11 @@ export class TaskAuthority {
     return this.persistFact(observation, { type: "waiting", waiting });
   }
 
-  async resumePipelineChecks(taskId: string, revision: number): Promise<TaskResult> {
+  async resumeReobservedWait(taskId: string, revision: number): Promise<TaskResult> {
     const current = await this.lookup(taskId);
     if (!current) throw new Error("task is not admitted");
     if (current.revision !== revision) throw new Error("stale task revision");
-    if (current.state !== "waiting" || current.waiting?.reason !== "pipeline_checks")
-      return current;
+    if (current.state !== "waiting" || !isServerReobservedWaiting(current)) return current;
     return this.retryTask(taskId, null);
   }
 
@@ -1338,6 +1346,17 @@ function factEvent(
           outcome: fact.check.status,
           exitCode: fact.check.exitCode,
           ...(fact.check.acceptanceChecks ? { acceptanceChecks: fact.check.acceptanceChecks } : {}),
+        },
+      };
+    case "external_review":
+      return {
+        eventId: `external-review:${prior.revision}`,
+        occurredAtEpochMs,
+        data: {
+          type: "review_completed",
+          sha: fact.review.sha,
+          cycle: Math.max(1, prior.evidence.reviewCycles),
+          verdict: fact.review.verdict,
         },
       };
     case "review":

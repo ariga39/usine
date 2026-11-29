@@ -33,7 +33,7 @@ import {
   type ServerSnapshot,
   isTerminalState,
   isWaitingState,
-  isPipelineChecksWaiting,
+  isServerReobservedWaiting,
 } from "@usine/task-authority";
 import { CandidateWorkspace, credentialFreeGitEnvironment } from "@usine/candidate-workspace";
 import {
@@ -726,7 +726,7 @@ export async function executeAdmittedTask(
       isTerminalState(existing.state) ||
       (isWaitingState(existing.state) &&
         existing.waiting?.reason !== "review_interruption" &&
-        !isPipelineChecksWaiting(existing))
+        !isServerReobservedWaiting(existing))
     )
       return existing;
     if (hashTaskContract(input.rawContract) !== existing.contractHash)

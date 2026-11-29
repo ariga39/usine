@@ -198,6 +198,7 @@ export const TASK_BLOCKER_CLASSIFICATIONS = [
   "project_check_failure",
   "review_inconclusive",
   "delivery_failure",
+  "external_review_changes_requested",
 ] as const;
 export type TaskBlockerClassification = (typeof TASK_BLOCKER_CLASSIFICATIONS)[number];
 
@@ -385,6 +386,17 @@ export function isPipelineChecksWaiting(result: Pick<TaskResult, "waiting">): bo
   return result.waiting?.reason === "pipeline_checks";
 }
 
+/**
+ * Mutable GitHub-native facts that the server re-observes under the original
+ * deadline, cancellation and recovery path instead of waiting for an explicit
+ * Task retry.
+ */
+export function isServerReobservedWaiting(result: Pick<TaskResult, "waiting">): boolean {
+  return (
+    result.waiting?.reason === "pipeline_checks" || result.waiting?.reason === "external_review"
+  );
+}
+
 export interface CandidateFact {
   sha: string;
   baseSha: string;
@@ -400,6 +412,16 @@ export type TaskFact =
   | { type: "candidate"; candidate: CandidateFact }
   | { type: "check"; check: CheckResult }
   | { type: "review"; review: ReviewVerdict; ownerId: string }
+  | {
+      /**
+       * Exact-head approval from a trusted native GitHub review. The GitHub
+       * observation remains the only authority; the Task fact records that
+       * observation as durable delivery evidence.
+       */
+      type: "external_review";
+      review: ReviewVerdict;
+      reviewId: number;
+    }
   | {
       type: "review_started";
       ownerId: string;
@@ -519,6 +541,33 @@ export function applyTaskFact(result: TaskResult, fact: TaskFact): TaskResult {
         repairBatchRecorded: false,
         reviewAttempt: null,
         delivery: null,
+      };
+    }
+    case "external_review": {
+      if (result.state !== "checked")
+        throw new Error("external review approval requires a checked candidate");
+      if (
+        !result.candidateSha ||
+        !result.check ||
+        result.check.status !== "passed" ||
+        result.check.sha !== result.candidateSha ||
+        fact.review.sha !== result.candidateSha ||
+        fact.review.verdict !== "approved" ||
+        !Number.isSafeInteger(fact.reviewId) ||
+        fact.reviewId <= 0
+      )
+        throw new Error("external review approval belongs to a stale or unchecked candidate");
+      requireExactSha(fact.review.sha);
+      return {
+        ...result,
+        state: "reviewed",
+        review: fact.review,
+        repairBatchRecorded: false,
+        reviewAttempt: null,
+        delivery: null,
+        waiting: null,
+        blocker: null,
+        blockerClassification: null,
       };
     }
     case "review_started": {
@@ -680,15 +729,21 @@ export function applyTaskFact(result: TaskResult, fact: TaskFact): TaskResult {
             : fact.waiting.reason === "delivery_reconciliation" ||
                 fact.waiting.reason === "external_review" ||
                 fact.waiting.reason === "pipeline_checks"
-              ? result.state === "reviewed" &&
-                result.activeActivation === null &&
+              ? result.activeActivation === null &&
                 result.candidateFence === fact.waiting.activation &&
                 result.candidateSha !== null &&
                 result.check?.sha === result.candidateSha &&
                 result.check.status === "passed" &&
-                result.review?.sha === result.candidateSha &&
-                result.review.verdict === "approved" &&
-                fact.waiting.activation > 0
+                result.candidateFence !== null &&
+                result.candidateFence > 0 &&
+                (fact.waiting.reason === "external_review"
+                  ? (result.state === "checked" && result.review === null) ||
+                    (result.state === "reviewed" &&
+                      result.review?.sha === result.candidateSha &&
+                      result.review.verdict === "approved")
+                  : result.state === "reviewed" &&
+                    result.review?.sha === result.candidateSha &&
+                    result.review.verdict === "approved")
               : false;
       if (
         !validActivation ||

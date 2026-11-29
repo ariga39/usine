@@ -11,11 +11,20 @@ import { remainingUntil } from "@usine/task-authority";
 import {
   approvalAttestationBody,
   createGithubApiClient,
+  ExternalReviewConfigurationError,
   forgeGitEnvironment,
   ForgeAuthenticationError,
+  legacyApprovalAttestationBody,
+  requireExternalReviewPolicy,
+  type ExternalReviewPolicy,
+  type ForgeClient,
   type ForgeDeliveryOptions,
 } from "./forge-policy.js";
-import { externalReviewBlocksMerge, readGithubNativeReviews } from "./external-review.js";
+import {
+  externalReviewDecision,
+  readGithubNativeReviews,
+  type ExternalReviewDecision,
+} from "./external-review.js";
 import { readGithubPipelineEvidence } from "./github-read.js";
 
 function statusOf(error: unknown): number | undefined {
@@ -32,6 +41,30 @@ export class ExternalReviewPendingError extends Error {
   constructor(readonly diagnostic: string) {
     super(diagnostic);
     this.name = "ExternalReviewPendingError";
+  }
+}
+
+export class ExternalReviewChangesRequestedError extends Error {
+  readonly code = "external_review_changes_requested" as const;
+
+  constructor(
+    readonly reviewId: number,
+    readonly sha: string,
+  ) {
+    super(
+      `trusted external review ${reviewId} requested changes on candidate ${sha}; delivery stopped until that review is resolved`,
+    );
+    this.name = "ExternalReviewChangesRequestedError";
+  }
+}
+
+/** A trusted policy or native-review observation that cannot release delivery. */
+export class ExternalReviewInvalidError extends Error {
+  readonly code = "external_review_invalid" as const;
+
+  constructor(readonly diagnostic: string) {
+    super(diagnostic);
+    this.name = "ExternalReviewInvalidError";
   }
 }
 
@@ -53,8 +86,78 @@ export class ForgeDeliveryReconciliationError extends Error {
   }
 }
 
+export interface PublishedPullRequest {
+  readonly prNumber: number;
+  readonly url: string;
+  readonly headSha: string;
+}
+
+export interface ExternalReviewApproval {
+  readonly reviewId: number;
+}
+
 export class ForgeDelivery {
   constructor(private readonly options: ForgeDeliveryOptions) {}
+
+  /**
+   * Publish the checked exact candidate so the independent GitHub process can
+   * review it. This creates no approval evidence and produces no terminal
+   * Task fact.
+   */
+  async publish(
+    contract: ResolvedTaskContract,
+    sha: string,
+    check: CheckResult,
+  ): Promise<PublishedPullRequest> {
+    if (check.sha !== sha || check.status !== "passed")
+      throw new Error("publication requires a passed exact-SHA project check");
+    this.externalReviewPolicy();
+    return this.retryTransient(async () => {
+      const client = await createGithubApiClient(this.options.forge);
+      const pullRequest = await this.ensurePublication(client, contract, sha, check, false);
+      return {
+        prNumber: pullRequest.number,
+        url: pullRequest.html_url,
+        headSha: pullRequest.head.sha,
+      };
+    });
+  }
+
+  /**
+   * Observe the trusted native GitHub review state for the published exact
+   * head. Pending review is mutable evidence; a trusted current-head change
+   * request is decisive; truncated evidence fails closed.
+   */
+  async observeExternalReview(
+    contract: ResolvedTaskContract,
+    sha: string,
+    pullRequest: PublishedPullRequest,
+  ): Promise<ExternalReviewApproval> {
+    const policy = this.externalReviewPolicy();
+    return this.retryTransient(async () => {
+      const client = await createGithubApiClient(this.options.forge);
+      const live = (
+        await client.octokit.rest.pulls.get({
+          owner: contract.repository.owner,
+          repo: contract.repository.name,
+          pull_number: pullRequest.prNumber,
+          request: this.requestOptions(),
+        })
+      ).data as LivePullRequest;
+      if (live.state !== "open" || live.head.sha !== sha)
+        throw new DeliveryQuarantineError(
+          `delivery PR #${pullRequest.prNumber} no longer targets candidate ${sha}; delivery quarantined`,
+        );
+      const decision = await this.readExternalReviewDecision(
+        client,
+        contract,
+        pullRequest.prNumber,
+        sha,
+        policy,
+      );
+      return this.externalReviewApproval(decision, sha, pullRequest.prNumber);
+    });
+  }
 
   async deliver(
     contract: ResolvedTaskContract,
@@ -66,13 +169,25 @@ export class ForgeDelivery {
       throw new Error("delivery requires a passed exact-SHA project check");
     if (review.sha !== sha || review.verdict !== "approved")
       throw new Error("delivery requires exact-SHA semantic approval");
+    const policy = this.externalReviewPolicy();
+    return this.retryTransient(() => this.reconcileDelivery(contract, sha, check, review, policy));
+  }
+
+  private externalReviewPolicy(): ExternalReviewPolicy {
+    return requireExternalReviewPolicy(this.options.externalReview, this.options.forge.appSlug);
+  }
+
+  private async retryTransient<T>(action: () => Promise<T>): Promise<T> {
     while (true) {
       try {
-        return await this.reconcile(contract, sha, check, review);
+        return await action();
       } catch (error) {
         if (error instanceof DeliveryQuarantineError) throw error;
         if (error instanceof ForgeAuthenticationError) throw error;
+        if (error instanceof ExternalReviewConfigurationError) throw error;
         if (error instanceof ExternalReviewPendingError) throw error;
+        if (error instanceof ExternalReviewChangesRequestedError) throw error;
+        if (error instanceof ExternalReviewInvalidError) throw error;
         if (error instanceof PipelineChecksPendingError) throw error;
         const status = statusOf(error);
         if (
@@ -91,17 +206,200 @@ export class ForgeDelivery {
     }
   }
 
-  private async reconcile(
+  private async reconcileDelivery(
     contract: ResolvedTaskContract,
     sha: string,
     check: CheckResult,
     review: ReviewVerdict,
+    policy: ExternalReviewPolicy,
   ): Promise<DeliveryEffect> {
     const client = await createGithubApiClient(this.options.forge);
     const { owner, name: repo } = contract.repository;
-    const { branch, baseBranch } = contract.delivery;
-    const body = approvalAttestationBody(contract, sha, check, review);
+    const pullRequest = await this.ensurePublication(client, contract, sha, check, true);
     const marker = `<!-- usine-approval:${contract.id}:${sha} -->`;
+    const legacyBody = legacyApprovalAttestationBody(contract, sha, check, review);
+
+    // A previously merged effect may be recovered only when this Task held
+    // explicit merge authority, a trusted exact-head approval exists, and the
+    // approval evidence was already published. Recovery never fabricates an
+    // attestation or a review identity.
+    const merged = mergedEffect(pullRequest, sha);
+    if (merged) {
+      if (contract.authorization.merge !== true)
+        throw new DeliveryQuarantineError(
+          `merged delivery PR #${pullRequest.number} was observed without explicit merge authority; delivery quarantined`,
+        );
+      const mergedDecision = await this.readExternalReviewDecision(
+        client,
+        contract,
+        pullRequest.number,
+        sha,
+        policy,
+      );
+      if (mergedDecision.status !== "approved")
+        throw new DeliveryQuarantineError(
+          `merged delivery PR #${pullRequest.number} has no trusted current-head approval; delivery quarantined`,
+        );
+      const recovered = await this.probeMerged(
+        client,
+        owner,
+        repo,
+        pullRequest.number,
+        sha,
+        marker,
+        approvalAttestationBody(contract, sha, check, mergedDecision.reviewId),
+        legacyBody,
+        contract,
+      );
+      if (recovered) return recovered;
+      throw new DeliveryQuarantineError(
+        `merged delivery PR #${pullRequest.number} has no published approval evidence for candidate ${sha}; delivery quarantined`,
+      );
+    }
+    if (pullRequest.state !== "open" || pullRequest.head.sha !== sha)
+      throw new DeliveryQuarantineError(
+        `delivery PR #${pullRequest.number} does not target the approved open head; delivery quarantined`,
+      );
+
+    const decision = await this.readExternalReviewDecision(
+      client,
+      contract,
+      pullRequest.number,
+      sha,
+      policy,
+    );
+    const approval = this.externalReviewApproval(decision, sha, pullRequest.number);
+    const approvedBody = approvalAttestationBody(contract, sha, check, approval.reviewId);
+    const attestation = await this.ensureAttestation(
+      client,
+      owner,
+      repo,
+      pullRequest.number,
+      marker,
+      approvedBody,
+      [legacyBody],
+    );
+    const delivered = deliveryEffect(pullRequest, sha, null, requireAttestationId(attestation));
+    if (contract.authorization.merge !== true) return delivered;
+
+    const livePullRequest = (
+      await client.octokit.rest.pulls.get({
+        owner,
+        repo,
+        pull_number: pullRequest.number,
+        request: this.requestOptions(),
+      })
+    ).data as LivePullRequest;
+    const alreadyMerged = mergedEffect(livePullRequest, sha);
+    if (alreadyMerged) {
+      const recovered = await this.probeMerged(
+        client,
+        owner,
+        repo,
+        livePullRequest.number,
+        sha,
+        marker,
+        approvedBody,
+        legacyBody,
+        contract,
+      );
+      if (recovered) return recovered;
+    }
+    if (livePullRequest.state !== "open" || livePullRequest.head.sha !== sha)
+      throw new DeliveryQuarantineError(
+        `live delivery PR #${pullRequest.number} does not target the approved open head; merge blocked`,
+      );
+    const liveDecision = await this.readExternalReviewDecision(
+      client,
+      contract,
+      livePullRequest.number,
+      sha,
+      policy,
+    );
+    this.externalReviewApproval(liveDecision, sha, livePullRequest.number);
+    await this.ensureAttestation(
+      client,
+      owner,
+      repo,
+      livePullRequest.number,
+      marker,
+      approvedBody,
+      [legacyBody],
+    );
+    await this.enforcePipelineGate(client, owner, repo, livePullRequest.number, sha);
+    let mergeResponse: Awaited<ReturnType<typeof client.octokit.rest.pulls.merge>>;
+    try {
+      mergeResponse = await client.octokit.rest.pulls.merge({
+        owner,
+        repo,
+        pull_number: livePullRequest.number,
+        sha,
+        request: this.requestOptions(),
+      });
+    } catch (error) {
+      const recovered = await this.probeMerged(
+        client,
+        owner,
+        repo,
+        livePullRequest.number,
+        sha,
+        marker,
+        approvedBody,
+        legacyBody,
+        contract,
+      );
+      if (recovered) return recovered;
+      if (isMergeRefusal(error))
+        throw new DeliveryQuarantineError(
+          `GitHub refused merge for PR #${livePullRequest.number} after live probe (mergeable=${String(livePullRequest.mergeable)}, mergeable_state=${livePullRequest.mergeable_state ?? "unknown"}); platform policy blocked merge`,
+        );
+      throw error;
+    }
+    if (!mergeResponse.data.merged)
+      throw new DeliveryQuarantineError(
+        `GitHub refused merge for PR #${livePullRequest.number}: ${mergeResponse.data.message ?? "platform policy rejected merge"} (mergeable=${String(livePullRequest.mergeable)}, mergeable_state=${livePullRequest.mergeable_state ?? "unknown"})`,
+      );
+    const mergeCommitSha = mergeResponse.data.sha;
+    if (!isExactSha(mergeCommitSha)) {
+      const recovered = await this.probeMerged(
+        client,
+        owner,
+        repo,
+        livePullRequest.number,
+        sha,
+        marker,
+        approvedBody,
+        legacyBody,
+        contract,
+      );
+      if (recovered) return recovered;
+      throw new DeliveryQuarantineError(
+        `GitHub accepted merge for PR #${livePullRequest.number} without a merge commit SHA; authoritative probe did not prove the merged effect`,
+      );
+    }
+    await this.materializeMergeCommit(mergeCommitSha, client.token, contract);
+    return deliveryEffect(
+      livePullRequest,
+      sha,
+      {
+        prNumber: livePullRequest.number,
+        approvedHeadSha: sha,
+        mergeCommitSha,
+        observedState: "merged",
+      },
+      requireAttestationId(attestation),
+    );
+  }
+
+  private async ensurePublication(
+    client: ForgeClient,
+    contract: ResolvedTaskContract,
+    sha: string,
+    check: CheckResult,
+    allowMergedRecovery: boolean,
+  ): Promise<LivePullRequest> {
+    const { owner, name: repo } = contract.repository;
+    const { branch, baseBranch } = contract.delivery;
     let observedHead: string | null = null;
     try {
       observedHead = (
@@ -109,11 +407,7 @@ export class ForgeDelivery {
           owner,
           repo,
           ref: `heads/${branch}`,
-          request: {
-            timeout: remainingUntil(this.options.deadlineEpochMs),
-            retries: 0,
-            signal: this.options.signal,
-          },
+          request: this.requestOptions(),
         })
       ).data.object.sha;
     } catch (error) {
@@ -126,11 +420,7 @@ export class ForgeDelivery {
       base: baseBranch,
       state: "all",
       per_page: 100,
-      request: {
-        timeout: remainingUntil(this.options.deadlineEpochMs),
-        retries: 0,
-        signal: this.options.signal,
-      },
+      request: this.requestOptions(),
     });
     const matching = pullRequests.data.filter((pr) => pr.head.sha === sha);
     if (matching.length > 1)
@@ -139,23 +429,7 @@ export class ForgeDelivery {
       );
     const existing = matching[0] as LivePullRequest | undefined;
     if (existing && existing.state !== "open") {
-      if (mergedEffect(existing, sha)) {
-        if (contract.authorization.merge !== true)
-          throw new DeliveryQuarantineError(
-            `merged delivery PR #${existing.number} was observed without explicit merge authority; delivery quarantined`,
-          );
-        const recovered = await this.probeMerged(
-          client,
-          owner,
-          repo,
-          existing.number,
-          sha,
-          marker,
-          body,
-          contract,
-        );
-        if (recovered) return recovered;
-      }
+      if (allowMergedRecovery && mergedEffect(existing, sha)) return existing;
       throw new DeliveryQuarantineError(
         `closed delivery PR #${existing.number} already targets candidate ${sha}; delivery quarantined`,
       );
@@ -199,149 +473,63 @@ export class ForgeDelivery {
           head: branch,
           base: baseBranch,
           title: contract.delivery.title,
-          body: pullRequestBody(contract, sha, check, review),
+          body: pullRequestBody(contract, sha, check),
           draft: false,
-          request: {
-            timeout: remainingUntil(this.options.deadlineEpochMs),
-            retries: 0,
-            signal: this.options.signal,
-          },
+          request: this.requestOptions(),
         })
       ).data) as LivePullRequest;
     if (pullRequest.state !== "open" || pullRequest.head.sha !== sha)
       throw new DeliveryQuarantineError(
         `delivery PR #${pullRequest.number} does not target the approved open head; delivery quarantined`,
       );
-    const attestation = await this.ensureAttestation(
-      client,
-      owner,
-      repo,
-      pullRequest.number,
-      marker,
-      body,
-    );
-    const delivered = deliveryEffect(pullRequest, sha, null, requireAttestationId(attestation));
-    if (contract.authorization.merge !== true) return delivered;
-
-    const livePullRequest = (
-      await client.octokit.rest.pulls.get({
-        owner,
-        repo,
-        pull_number: pullRequest.number,
-        request: {
-          timeout: remainingUntil(this.options.deadlineEpochMs),
-          retries: 0,
-          signal: this.options.signal,
-        },
-      })
-    ).data as LivePullRequest;
-    const alreadyMerged = mergedEffect(livePullRequest, sha);
-    if (alreadyMerged) {
-      const recovered = await this.probeMerged(
-        client,
-        owner,
-        repo,
-        livePullRequest.number,
-        sha,
-        marker,
-        body,
-        contract,
-      );
-      if (recovered) return recovered;
-    }
-    if (livePullRequest.state !== "open" || livePullRequest.head.sha !== sha)
-      throw new DeliveryQuarantineError(
-        `live delivery PR #${pullRequest.number} does not target the approved open head; merge blocked`,
-      );
-    await this.ensureAttestation(client, owner, repo, livePullRequest.number, marker, body);
-    await this.enforceExternalReviewGate(client, owner, repo, livePullRequest.number, sha);
-    await this.enforcePipelineGate(client, owner, repo, livePullRequest.number, sha);
-    let mergeResponse: Awaited<ReturnType<typeof client.octokit.rest.pulls.merge>>;
-    try {
-      mergeResponse = await client.octokit.rest.pulls.merge({
-        owner,
-        repo,
-        pull_number: livePullRequest.number,
-        sha,
-        request: {
-          timeout: remainingUntil(this.options.deadlineEpochMs),
-          retries: 0,
-          signal: this.options.signal,
-        },
-      });
-    } catch (error) {
-      const recovered = await this.probeMerged(
-        client,
-        owner,
-        repo,
-        livePullRequest.number,
-        sha,
-        marker,
-        body,
-        contract,
-      );
-      if (recovered) return recovered;
-      if (isMergeRefusal(error))
-        throw new DeliveryQuarantineError(
-          `GitHub refused merge for PR #${livePullRequest.number} after live probe (mergeable=${String(livePullRequest.mergeable)}, mergeable_state=${livePullRequest.mergeable_state ?? "unknown"}); platform policy blocked merge`,
-        );
-      throw error;
-    }
-    if (!mergeResponse.data.merged)
-      throw new DeliveryQuarantineError(
-        `GitHub refused merge for PR #${livePullRequest.number}: ${mergeResponse.data.message ?? "platform policy rejected merge"} (mergeable=${String(livePullRequest.mergeable)}, mergeable_state=${livePullRequest.mergeable_state ?? "unknown"})`,
-      );
-    const mergeCommitSha = mergeResponse.data.sha;
-    if (!isExactSha(mergeCommitSha)) {
-      const recovered = await this.probeMerged(
-        client,
-        owner,
-        repo,
-        livePullRequest.number,
-        sha,
-        marker,
-        body,
-        contract,
-      );
-      if (recovered) return recovered;
-      throw new DeliveryQuarantineError(
-        `GitHub accepted merge for PR #${livePullRequest.number} without a merge commit SHA; authoritative probe did not prove the merged effect`,
-      );
-    }
-    await this.materializeMergeCommit(mergeCommitSha, client.token, contract);
-    return deliveryEffect(
-      livePullRequest,
-      sha,
-      {
-        prNumber: livePullRequest.number,
-        approvedHeadSha: sha,
-        mergeCommitSha,
-        observedState: "merged",
-      },
-      requireAttestationId(attestation),
-    );
+    return pullRequest;
   }
 
-  private async enforceExternalReviewGate(
-    client: Awaited<ReturnType<typeof createGithubApiClient>>,
-    owner: string,
-    repo: string,
+  private async readExternalReviewDecision(
+    client: ForgeClient,
+    contract: ResolvedTaskContract,
     pullNumber: number,
     headSha: string,
-  ): Promise<void> {
-    const policy = this.options.externalReview;
-    if (!policy?.requireApproval) return;
-    const evidence = await readGithubNativeReviews(client, owner, repo, pullNumber, {
-      timeout: remainingUntil(this.options.deadlineEpochMs, 10_000),
-      retries: 0,
-      ...(this.options.signal ? { signal: this.options.signal } : {}),
-    });
-    const blocker = externalReviewBlocksMerge(policy, evidence, headSha);
-    if (blocker) throw new ExternalReviewPendingError(blocker);
+    policy: ExternalReviewPolicy,
+  ): Promise<ExternalReviewDecision> {
+    const evidence = await readGithubNativeReviews(
+      client,
+      contract.repository.owner,
+      contract.repository.name,
+      pullNumber,
+      {
+        timeout: remainingUntil(this.options.deadlineEpochMs, 10_000),
+        retries: 0,
+        ...(this.options.signal ? { signal: this.options.signal } : {}),
+      },
+    );
+    return externalReviewDecision(policy, evidence, headSha);
+  }
+
+  private externalReviewApproval(
+    decision: ExternalReviewDecision,
+    sha: string,
+    pullNumber: number,
+  ): ExternalReviewApproval {
+    if (decision.status === "truncated")
+      throw new ExternalReviewInvalidError(
+        `native external review evidence was truncated for PR #${pullNumber}; delivery blocked`,
+      );
+    if (decision.status === "changes_requested")
+      throw new ExternalReviewChangesRequestedError(decision.reviewId, sha);
+    if (decision.status === "pending")
+      throw new ExternalReviewPendingError(
+        "trusted external approval was not observed on the current Pull Request head",
+      );
+    if (!Number.isSafeInteger(decision.reviewId) || decision.reviewId <= 0)
+      throw new ExternalReviewInvalidError(
+        `trusted external approval for PR #${pullNumber} has no stable review identity; delivery blocked`,
+      );
+    return { reviewId: decision.reviewId };
   }
 
   private async enforcePipelineGate(
-    client: Awaited<ReturnType<typeof createGithubApiClient>>,
+    client: ForgeClient,
     owner: string,
     repo: string,
     pullNumber: number,
@@ -377,13 +565,14 @@ export class ForgeDelivery {
   }
 
   private async probeMerged(
-    client: Awaited<ReturnType<typeof createGithubApiClient>>,
+    client: ForgeClient,
     owner: string,
     repo: string,
     pullNumber: number,
     sha: string,
     marker: string,
     body: string,
+    legacyBody: string,
     contract: ResolvedTaskContract,
   ): Promise<DeliveryEffect | null> {
     const authoritative = (
@@ -391,16 +580,23 @@ export class ForgeDelivery {
         owner,
         repo,
         pull_number: pullNumber,
-        request: {
-          timeout: remainingUntil(this.options.deadlineEpochMs),
-          retries: 0,
-          signal: this.options.signal,
-        },
+        request: this.requestOptions(),
       })
     ).data as LivePullRequest;
     const merge = mergedEffect(authoritative, sha);
     if (!merge) return null;
-    const attestation = await this.ensureAttestation(client, owner, repo, pullNumber, marker, body);
+    const attestation = await this.readExistingAttestation(
+      client,
+      owner,
+      repo,
+      pullNumber,
+      marker,
+      contract,
+      sha,
+      body,
+      legacyBody,
+    );
+    if (!attestation) return null;
     await this.materializeMergeCommit(merge.mergeCommitSha, client.token, contract);
     return deliveryEffect(authoritative, sha, merge, requireAttestationId(attestation));
   }
@@ -477,42 +673,25 @@ export class ForgeDelivery {
   }
 
   private async ensureAttestation(
-    client: Awaited<ReturnType<typeof createGithubApiClient>>,
+    client: ForgeClient,
     owner: string,
     repo: string,
     pullNumber: number,
     marker: string,
     body: string,
+    acceptedHistoricalBodies: readonly string[] = [],
   ) {
-    const comments = await client.octokit.paginate(client.octokit.rest.issues.listComments, {
+    const existingAttestation = await this.markedAttestation(
+      client,
       owner,
       repo,
-      issue_number: pullNumber,
-      per_page: 100,
-      request: {
-        timeout: remainingUntil(this.options.deadlineEpochMs),
-        retries: 0,
-        signal: this.options.signal,
-      },
-    });
-    const marked = comments.filter((comment) => comment.body?.includes(marker));
-    if (marked.length > 1)
-      throw new DeliveryQuarantineError(
-        `multiple approval attestations exist for candidate ${marker}; delivery quarantined`,
-      );
-    const existingAttestation = marked[0];
+      pullNumber,
+      marker,
+    );
     let attestation = existingAttestation;
     if (existingAttestation) {
-      const app = (
-        existingAttestation as typeof existingAttestation & {
-          performed_via_github_app?: { slug?: string };
-        }
-      ).performed_via_github_app;
-      if (
-        existingAttestation.body !== body ||
-        app?.slug !== client.appSlug ||
-        existingAttestation.user?.type !== "Bot"
-      )
+      this.requireAttestationIdentity(client, existingAttestation);
+      if (!acceptedBody(existingAttestation.body, body, acceptedHistoricalBodies))
         throw new DeliveryQuarantineError(
           `approval attestation identity does not match delivery App/Bot; delivery quarantined`,
         );
@@ -523,11 +702,7 @@ export class ForgeDelivery {
           repo,
           issue_number: pullNumber,
           body,
-          request: {
-            timeout: remainingUntil(this.options.deadlineEpochMs),
-            retries: 0,
-            signal: this.options.signal,
-          },
+          request: this.requestOptions(),
         })
       ).data;
       const app = (
@@ -545,25 +720,121 @@ export class ForgeDelivery {
     if (!attestation) throw new DeliveryQuarantineError("approval attestation was not observed");
     return attestation;
   }
+
+  /**
+   * Read-only recovery of an already published attestation. A merged effect
+   * must never create approval evidence or invent a review identity after the
+   * fact.
+   */
+  private async readExistingAttestation(
+    client: ForgeClient,
+    owner: string,
+    repo: string,
+    pullNumber: number,
+    marker: string,
+    contract: ResolvedTaskContract,
+    sha: string,
+    approvedBody: string,
+    legacyBody: string,
+  ) {
+    const attestation = await this.markedAttestation(client, owner, repo, pullNumber, marker);
+    if (!attestation) return null;
+    this.requireAttestationIdentity(client, attestation);
+    if (
+      !acceptedBody(attestation.body, approvedBody, [legacyBody]) &&
+      !isDeliveryApprovalBody(attestation.body, contract.id, sha)
+    )
+      throw new DeliveryQuarantineError(
+        `approval attestation identity does not match delivery App/Bot; delivery quarantined`,
+      );
+    return attestation;
+  }
+
+  private async markedAttestation(
+    client: ForgeClient,
+    owner: string,
+    repo: string,
+    pullNumber: number,
+    marker: string,
+  ) {
+    const comments = await client.octokit.paginate(client.octokit.rest.issues.listComments, {
+      owner,
+      repo,
+      issue_number: pullNumber,
+      per_page: 100,
+      request: this.requestOptions(),
+    });
+    const marked = comments.filter((comment) => comment.body?.includes(marker));
+    if (marked.length > 1)
+      throw new DeliveryQuarantineError(
+        `multiple approval attestations exist for candidate ${marker}; delivery quarantined`,
+      );
+    return marked[0];
+  }
+
+  private requireAttestationIdentity(
+    client: ForgeClient,
+    attestation: {
+      performed_via_github_app?: { slug?: string } | null;
+      user?: { type?: string } | null;
+    },
+  ): void {
+    if (
+      attestation.performed_via_github_app?.slug !== client.appSlug ||
+      attestation.user?.type !== "Bot"
+    )
+      throw new DeliveryQuarantineError(
+        `approval attestation identity does not match delivery App/Bot; delivery quarantined`,
+      );
+  }
+
+  private requestOptions() {
+    return {
+      timeout: remainingUntil(this.options.deadlineEpochMs),
+      retries: 0,
+      signal: this.options.signal,
+    };
+  }
 }
 
-function pullRequestBody(
-  contract: ResolvedTaskContract,
+function isDeliveryApprovalBody(
+  observed: string | null | undefined,
+  taskId: string,
   sha: string,
-  check: CheckResult,
-  review: ReviewVerdict,
-): string {
-  const evidence =
-    contract.campaign === undefined
-      ? contract.delivery.body
-      : [
-          contract.delivery.body,
-          "",
-          "Delivery evidence:",
-          `- Candidate SHA: \`${sha}\``,
-          `- Project check: \`${check.status}\``,
-          `- Fresh independent review: \`${review.verdict}\``,
-        ].join("\n");
+): boolean {
+  if (typeof observed !== "string") return false;
+  const escape = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    `^<!-- usine-approval:${escape(taskId)}:${sha} -->\n` +
+      "Usine exact-SHA delivery approval evidence\n" +
+      `- Task: \`${escape(taskId)}\`\n` +
+      `- Candidate: \`${sha}\`\n` +
+      "- Project check: \`(?:passed|failed)\`\n" +
+      "- Trusted external review: \`[1-9][0-9]*\`$",
+  ).test(observed);
+}
+
+function acceptedBody(
+  observed: string | null | undefined,
+  expected: string,
+  historical: readonly string[],
+): boolean {
+  if (observed === expected) return true;
+  return historical.some((body) => observed === body);
+}
+
+function pullRequestBody(contract: ResolvedTaskContract, sha: string, check: CheckResult): string {
+  const evidence = [
+    contract.delivery.body,
+    "",
+    "Delivery evidence:",
+    `- Candidate SHA: \`${sha}\``,
+    `- Project check: \`${check.status}\``,
+    ...(check.acceptanceChecks ?? []).map(
+      (acceptanceCheck) =>
+        `- Acceptance check \`${acceptanceCheck.id}\`: \`${acceptanceCheck.status}\``,
+    ),
+  ].join("\n");
   return contract.delivery.issue === undefined
     ? evidence
     : `${evidence}\n\nCloses #${contract.delivery.issue}`;

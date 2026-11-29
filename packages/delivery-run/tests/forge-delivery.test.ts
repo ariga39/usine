@@ -86,6 +86,22 @@ function controlledFetch(state: ForgeServerState): typeof fetch {
     }
     if (method === "GET" && pathname === "/repos/owner/repo/pulls")
       return Response.json(state.pullRequests);
+    if (method === "GET" && pathname === "/repos/owner/repo/pulls/1") {
+      const pullRequest = state.pullRequests[0];
+      if (!pullRequest) return Response.json({ message: "Not Found" }, { status: 404 });
+      return Response.json(pullRequest);
+    }
+    if (method === "GET" && pathname === "/repos/owner/repo/pulls/1/reviews")
+      return Response.json([
+        {
+          id: 11,
+          state: "APPROVED",
+          commit_id: state.candidateSha,
+          body: "approved",
+          performed_via_github_app: { id: 42, slug: "external-review-app" },
+          user: { type: "Bot" },
+        },
+      ]);
     if (method === "POST" && pathname === "/repos/owner/repo/pulls") {
       const inputBody = JSON.parse(typeof init?.body === "string" ? init.body : "") as {
         head: string;
@@ -173,6 +189,7 @@ function forge(repository: string, apiUrl: string, gitUrl: string): ForgeDeliver
       apiUrl,
       gitUrl,
     },
+    externalReview: { requireApproval: true, trustedUsers: [], trustedApps: [42] },
     environment: process.env,
   });
 }
@@ -189,6 +206,7 @@ function appForge(repository: string, privateKeyPath: string): ForgeDelivery {
       privateKeyPath,
       gitUrl: "https://github.com/owner/repo.git",
     },
+    externalReview: { requireApproval: true, trustedUsers: [], trustedApps: [42] },
     environment: process.env,
   });
 }

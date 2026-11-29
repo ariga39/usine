@@ -17,12 +17,15 @@ import {
 import { executeDeliveryRun, type DeliveryRunServices } from "../src/delivery-run.js";
 import {
   DeliveryQuarantineError,
+  ExternalReviewChangesRequestedError,
+  ExternalReviewConfigurationError,
   ExternalReviewPendingError,
   ForgeDeliveryReconciliationError,
   PipelineChecksPendingError,
 } from "@usine/forge-delivery";
 import {
   applyTaskFact,
+  publicTaskRetryableFromResult,
   type CandidateFact,
   type TaskObservationEventInput,
   type TaskResult,
@@ -80,7 +83,7 @@ function persistedResult(
     candidateSha: state === "admitted" ? null : sha,
     candidateFence: state === "admitted" ? null : 1,
     check:
-      state === "checked" || state === "reviewed"
+      state === "checked" || state === "reviewing" || state === "reviewed"
         ? { sha, status: "passed", command: "true", exitCode: 0, stdout: "", stderr: "" }
         : null,
     review:
@@ -129,6 +132,11 @@ function fakeAuthority(initial: TaskResult) {
       review: TaskResult["review"],
       ownerId: string,
     ) => transition(observation, { type: "review", review: review!, ownerId }),
+    recordExternalReview: (
+      observation: { taskId: string; revision: number },
+      review: TaskResult["review"],
+      reviewId: number,
+    ) => transition(observation, { type: "external_review", review: review!, reviewId }),
     recordReviewInterruption: (
       observation: { taskId: string; revision: number },
       candidateSha: string,
@@ -177,7 +185,7 @@ function fakeAuthority(initial: TaskResult) {
       observation: { taskId: string; revision: number },
       waiting: NonNullable<TaskResult["waiting"]>,
     ) => transition(observation, { type: "waiting", waiting }),
-    resumePipelineChecks: (taskId: string, revision: number) =>
+    resumeReobservedWait: (taskId: string, revision: number) =>
       transition({ taskId, revision }, { type: "retry" }),
     recordDelivery: (
       observation: { taskId: string; revision: number },
@@ -220,10 +228,13 @@ function fakeAuthority(initial: TaskResult) {
   };
 }
 
+type ForgeOverrides = Pick<DeliveryRunServices["forge"], "deliver"> &
+  Partial<Pick<DeliveryRunServices["forge"], "publish" | "observeExternalReview">>;
+
 function servicesFor(
   authority: DeliveryRunServices["authority"],
   quality: DeliveryRunServices["quality"],
-  forge: DeliveryRunServices["forge"],
+  forge: ForgeOverrides,
 ): DeliveryRunServices {
   return {
     authority,
@@ -253,7 +264,15 @@ function servicesFor(
       },
     },
     quality,
-    forge,
+    forge: {
+      publish: async () => ({
+        prNumber: 80,
+        url: "https://example.invalid/pr/80",
+        headSha: sha,
+      }),
+      observeExternalReview: async () => ({ reviewId: 700 }),
+      ...forge,
+    },
   };
 }
 
@@ -382,7 +401,7 @@ describe("Delivery Run durable phase recovery", () => {
     });
     expect(fake.getImplementerActivations()).toBe(0);
     expect(checks).toBe(2);
-    expect(reviews).toBe(1);
+    expect(reviews).toBe(0);
     expect(deliveries).toBe(1);
   });
 
@@ -523,13 +542,13 @@ describe("Delivery Run durable phase recovery", () => {
     expect(recovered).toMatchObject({ state: "reviewed_pr", candidateSha: sha });
     expect(checks).toBe(2);
     expect(fake.getImplementerActivations()).toBe(0);
-    expect(reviews).toBe(1);
+    expect(reviews).toBe(0);
     expect(deliveries).toBe(1);
   });
 
   test("automatically makes one fresh transient reviewer attempt for the same candidate and check", async () => {
     const id = "transient-review-recovery";
-    const fake = fakeAuthority(persistedResult("checked", id));
+    const fake = fakeAuthority(persistedResult("reviewing", id));
     const cycles: number[] = [];
     let reviews = 0;
     const result = await executeDeliveryRun(
@@ -616,7 +635,7 @@ describe("Delivery Run durable phase recovery", () => {
   test("does not replace an interrupted reviewer when the review budget is exhausted", async () => {
     const id = "transient-review-budget";
     const limited = { ...contract(id), budget: { ...contract(id).budget, maxReviewCycles: 1 } };
-    const fake = fakeAuthority(persistedResult("checked", id));
+    const fake = fakeAuthority(persistedResult("reviewing", id));
     let reviews = 0;
     const result = await executeDeliveryRun(
       {
@@ -665,7 +684,7 @@ describe("Delivery Run durable phase recovery", () => {
   test("consumes repeated transient reviewer interruptions through the configured budget", async () => {
     const id = "transient-review-repeated-budget";
     const bounded = { ...contract(id), budget: { ...contract(id).budget, maxReviewCycles: 3 } };
-    const fake = fakeAuthority(persistedResult("checked", id));
+    const fake = fakeAuthority(persistedResult("reviewing", id));
     let reviews = 0;
     const result = await executeDeliveryRun(
       {
@@ -714,7 +733,7 @@ describe("Delivery Run durable phase recovery", () => {
 
   test("does not replace an interrupted reviewer after the frozen deadline", async () => {
     const id = "transient-review-deadline";
-    const fake = fakeAuthority(persistedResult("checked", id));
+    const fake = fakeAuthority(persistedResult("reviewing", id));
     const originalInterruption = fake.authority.recordReviewInterruption;
     let reviews = 0;
     fake.authority.recordReviewInterruption = async (
@@ -775,7 +794,7 @@ describe("Delivery Run durable phase recovery", () => {
 
   test("re-enters a durable reviewer interruption after restart without changing the candidate", async () => {
     const id = "transient-review-restart";
-    const fake = fakeAuthority(persistedResult("checked", id));
+    const fake = fakeAuthority(persistedResult("reviewing", id));
     const originalReserve = fake.authority.reserveReviewAttempt;
     let pauseRecovery = true;
     let reviews = 0;
@@ -856,7 +875,7 @@ describe("Delivery Run durable phase recovery", () => {
 
   test("does not replace a reviewer interrupted by a non-transient provider class", async () => {
     const id = "non-transient-review";
-    const fake = fakeAuthority(persistedResult("checked", id));
+    const fake = fakeAuthority(persistedResult("reviewing", id));
     let reviews = 0;
     const result = await executeDeliveryRun(
       {
@@ -897,6 +916,197 @@ describe("Delivery Run durable phase recovery", () => {
 
     expect(result).toMatchObject({ state: "blocked", blockerClassification: "configuration" });
     expect(reviews).toBe(1);
+  });
+
+  test("publishes the checked candidate and resumes a trusted external review without an internal reviewer", async () => {
+    const id = "external-review-before-approval";
+    const base = fakeAuthority(persistedResult("candidate", id));
+    await base.authority.recordCheck(
+      { taskId: id, revision: base.getStored().revision },
+      { sha, status: "passed", command: "true", exitCode: 0, stdout: "", stderr: "" },
+    );
+    let publications = 0;
+    let observations = 0;
+    let reviews = 0;
+    let delivered = 0;
+    const services = servicesFor(
+      base.authority,
+      {
+        check: async () => {
+          throw new Error("check must not rerun");
+        },
+        reviewWithObservation: async () => {
+          reviews += 1;
+          throw new Error("the retired in-process reviewer must not run");
+        },
+      },
+      {
+        publish: async (_contract, candidateSha) => {
+          publications += 1;
+          return {
+            prNumber: 42,
+            url: "https://example.invalid/pull/42",
+            headSha: candidateSha,
+          };
+        },
+        observeExternalReview: async (_contract, candidateSha) => {
+          observations += 1;
+          if (observations === 1)
+            throw new ExternalReviewPendingError(
+              "trusted external approval was not observed on the current Pull Request head",
+            );
+          return { reviewId: 9001 };
+        },
+        deliver: async (_contract, candidateSha) => {
+          delivered += 1;
+          return {
+            sha: candidateSha,
+            effect: "github" as const,
+            prNumber: 42,
+            url: "https://example.invalid/pull/42",
+            attestationId: "external-review",
+          };
+        },
+      },
+    );
+    const input = {
+      contract: contract(id),
+      contractHash: "external-review-before-approval-hash",
+      repositoryIdentity: `recovery/${id}`,
+      deadlineEpochMs: Date.now() + 60_000,
+      implementer,
+    };
+
+    const waiting = await executeDeliveryRun(input, services);
+    expect(waiting).toMatchObject({
+      state: "waiting",
+      waiting: {
+        reason: "external_review",
+        resumeState: "checked",
+        activation: 1,
+        diagnostic: "trusted external approval was not observed on the current Pull Request head",
+      },
+      candidateSha: sha,
+      review: null,
+    });
+    expect(publicTaskRetryableFromResult(waiting)).toBe(true);
+
+    await base.retry();
+    const approved = await executeDeliveryRun(input, services);
+    expect(approved).toMatchObject({
+      state: "reviewed_pr",
+      candidateSha: sha,
+      review: { sha, verdict: "approved" },
+      delivery: { prNumber: 42, attestationId: "external-review" },
+    });
+    expect(publications).toBe(2);
+    expect(observations).toBe(2);
+    expect(reviews).toBe(0);
+    expect(delivered).toBe(1);
+  });
+
+  test("blocks a trusted current-head change request with its review and candidate", async () => {
+    const id = "external-review-changes-requested";
+    const fake = fakeAuthority(persistedResult("candidate", id));
+    await fake.authority.recordCheck(
+      { taskId: id, revision: fake.getStored().revision },
+      { sha, status: "passed", command: "true", exitCode: 0, stdout: "", stderr: "" },
+    );
+    let reviews = 0;
+    let delivered = 0;
+    const result = await executeDeliveryRun(
+      {
+        contract: contract(id),
+        contractHash: "external-review-changes-requested-hash",
+        repositoryIdentity: `recovery/${id}`,
+        deadlineEpochMs: Date.now() + 60_000,
+        implementer,
+      },
+      servicesFor(
+        fake.authority,
+        {
+          check: async () => {
+            throw new Error("check must not rerun");
+          },
+          reviewWithObservation: async () => {
+            reviews += 1;
+            throw new Error("the retired in-process reviewer must not run");
+          },
+        },
+        {
+          publish: async (_contract, candidateSha) => ({
+            prNumber: 42,
+            url: "https://example.invalid/pull/42",
+            headSha: candidateSha,
+          }),
+          observeExternalReview: async () => {
+            throw new ExternalReviewChangesRequestedError(4242, sha);
+          },
+          deliver: async () => {
+            delivered += 1;
+            throw new Error("changes requested must not deliver");
+          },
+        },
+      ),
+    );
+
+    expect(result).toMatchObject({
+      state: "blocked",
+      candidateSha: sha,
+      review: null,
+      blockerClassification: "external_review_changes_requested",
+    });
+    expect(result.blocker).toContain("4242");
+    expect(result.blocker).toContain(sha);
+    expect(reviews).toBe(0);
+    expect(delivered).toBe(0);
+    expect(publicTaskRetryableFromResult(result)).toBe(false);
+  });
+
+  test("blocks before publication when the trusted external review policy is missing", async () => {
+    const id = "external-review-policy-missing";
+    const fake = fakeAuthority(persistedResult("candidate", id));
+    await fake.authority.recordCheck(
+      { taskId: id, revision: fake.getStored().revision },
+      { sha, status: "passed", command: "true", exitCode: 0, stdout: "", stderr: "" },
+    );
+    let publications = 0;
+    const result = await executeDeliveryRun(
+      {
+        contract: contract(id),
+        contractHash: "external-review-policy-missing-hash",
+        repositoryIdentity: `recovery/${id}`,
+        deadlineEpochMs: Date.now() + 60_000,
+        implementer,
+      },
+      servicesFor(
+        fake.authority,
+        {
+          check: async () => {
+            throw new Error("check must not rerun");
+          },
+          reviewWithObservation: async () => {
+            throw new Error("review must not run");
+          },
+        },
+        {
+          publish: async () => {
+            publications += 1;
+            throw new ExternalReviewConfigurationError("default", "missing");
+          },
+          deliver: async () => {
+            throw new Error("delivery must not run");
+          },
+        },
+      ),
+    );
+
+    expect(result.state).toBe("blocked");
+    expect(result.waiting).toBeNull();
+    expect(result.blockerClassification).toBe("delivery_failure");
+    expect(result.blocker).toContain("EXTERNAL_REVIEW_REQUIRE_APPROVAL");
+    expect(publications).toBe(1);
+    expect(result.delivery).toBeNull();
   });
 
   test("waits for explicit delivery reconciliation and retries the approved bundle", async () => {
@@ -1284,6 +1494,12 @@ describe("Delivery Run durable phase recovery", () => {
           },
         },
         forge: {
+          publish: async (_contract, candidateSha) => ({
+            prNumber: 80,
+            url: "https://example.invalid/pr/80",
+            headSha: candidateSha,
+          }),
+          observeExternalReview: async () => ({ reviewId: 700 }),
           deliver: async (_contract, candidateSha) => ({
             sha: candidateSha,
             effect: "github" as const,
@@ -1310,9 +1526,6 @@ describe("Delivery Run durable phase recovery", () => {
     expect(fake.getObservations().map(({ data }) => data.type)).toEqual([
       "coding_session_started",
       "coding_mcp_unavailable",
-      "coding_session_completed",
-      "coding_session_started",
-      "coding_mcp_tool_completed",
       "coding_session_completed",
     ]);
     expect(
@@ -1344,53 +1557,23 @@ describe("Delivery Run durable phase recovery", () => {
           completeness: "complete",
         },
       },
-      {
-        type: "coding_session_completed",
-        role: "reviewer",
-        activation: 0,
-        reviewCycle: 1,
-        outcome: "succeeded",
-        sessionId: expect.stringMatching(/^review-session:1:[0-9a-f-]{36}$/),
-        requestedProfile: "reviewer-profile",
-        effectiveProfile: {
-          profileName: "reviewer-profile",
-          configSha256: "3".repeat(64),
-          adapter: "app-server",
-          model: "gpt-5.4",
-          modelProvider: "openai",
-          reasoningEffort: "high",
-          developerInstructionsSha256: "4".repeat(64),
-        },
-        usage: { inputTokens: 5, outputTokens: 3 },
-        archive: {
-          archiveId: "archive_00000000-0000-0000-0000-000000000002",
-          status: "stored",
-          completeness: "partial",
-        },
-      },
     ]);
     expect(
       fake
         .getObservations()
         .map(({ data }) => (data.type === "coding_session_started" ? data.sessionId : null)),
-    ).toEqual([
-      "coding-session:1:implementer",
-      null,
-      null,
-      expect.stringMatching(/^review-session:1:[0-9a-f-]{36}$/),
-      null,
-      null,
-    ]);
+    ).toEqual(["coding-session:1:implementer", null, null]);
     expect(JSON.stringify(fake.getObservations())).not.toMatch(
       /provider-thread|provider-session|sensitive prompt|runtime-evidence|private instruction|https?:\/\/|raw-payload/i,
     );
   });
 
-  test("keeps reviewer invocations separate across checked-state restart", async () => {
+  test("releases a cancelled legacy reviewer before external publication", async () => {
     const id = `review-restart-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    const fake = fakeAuthority(persistedResult("checked", id));
+    const fake = fakeAuthority(persistedResult("reviewing", id));
     const firstController = new AbortController();
     let reviews = 0;
+    let publications = 0;
     const services = servicesFor(
       fake.authority,
       {
@@ -1416,6 +1599,14 @@ describe("Delivery Run durable phase recovery", () => {
         },
       },
       {
+        publish: async (_contract, candidateSha) => {
+          publications += 1;
+          return {
+            prNumber: 80,
+            url: "https://example.invalid/pr/80",
+            headSha: candidateSha,
+          };
+        },
         deliver: async (_contract, candidateSha) => ({
           sha: candidateSha,
           effect: "github" as const,
@@ -1460,44 +1651,14 @@ describe("Delivery Run durable phase recovery", () => {
       .getObservations()
       .filter(({ data }) => data.type === "coding_session_completed");
     expect(recovered.state).toBe("reviewed_pr");
-    expect(reviewerStarts).toHaveLength(2);
-    expect(reviewerCompletions).toHaveLength(2);
-    expect(new Set(reviewerStarts.map(({ eventId }) => eventId)).size).toBe(2);
-    expect(new Set(reviewerCompletions.map(({ eventId }) => eventId)).size).toBe(2);
-    expect(
-      new Set(
-        reviewerStarts.map(({ data }) =>
-          data.type === "coding_session_started" ? data.sessionId : null,
-        ),
-      ).size,
-    ).toBe(2);
-    expect(
-      new Set(
-        reviewerCompletions.map(({ data }) =>
-          data.type === "coding_session_completed" ? data.sessionId : null,
-        ),
-      ).size,
-    ).toBe(2);
-    expect(
-      [...reviewerStarts, ...reviewerCompletions].every(
-        ({ data }) => "activation" in data && data.activation === 0,
-      ),
-    ).toBe(true);
-    expect(
-      reviewerStarts.map(({ data }) =>
-        data.type === "coding_session_started" ? data.reviewCycle : null,
-      ),
-    ).toEqual([1, 1]);
+    expect(publications).toBe(1);
+    expect(reviewerStarts).toHaveLength(1);
+    expect(reviewerCompletions).toHaveLength(1);
     expect(
       reviewerCompletions.map(({ data }) =>
         data.type === "coding_session_completed" ? data.outcome : null,
       ),
-    ).toEqual(["cancelled", "succeeded"]);
-    expect(
-      reviewerCompletions.every(
-        ({ data }) => data.type !== "coding_session_completed" || data.reviewCycle === 1,
-      ),
-    ).toBe(true);
+    ).toEqual(["cancelled"]);
   });
 
   test("waits on only an implementer turn network interruption", async () => {
@@ -1918,6 +2079,12 @@ describe("Delivery Run durable phase recovery", () => {
           },
         },
         forge: {
+          publish: async (_contract, candidateSha) => ({
+            prNumber: 80,
+            url: "https://example.invalid/pr/80",
+            headSha: candidateSha,
+          }),
+          observeExternalReview: async () => ({ reviewId: 700 }),
           deliver: async () => {
             throw new Error("failed candidate must not be delivered");
           },
@@ -2009,7 +2176,13 @@ describe("Delivery Run durable phase recovery", () => {
         throw new Error("failed candidate must not be reviewed");
       },
     };
-    const forge = {
+    const forge: DeliveryRunServices["forge"] = {
+      publish: async (_contract, candidateSha) => ({
+        prNumber: 80,
+        url: "https://example.invalid/pr/80",
+        headSha: candidateSha,
+      }),
+      observeExternalReview: async () => ({ reviewId: 700 }),
       deliver: async () => {
         throw new Error("failed candidate must not be delivered");
       },
@@ -2184,6 +2357,12 @@ describe("Delivery Run durable phase recovery", () => {
           },
         },
         forge: {
+          publish: async (_contract, candidateSha) => ({
+            prNumber: 80,
+            url: "https://example.invalid/pr/80",
+            headSha: candidateSha,
+          }),
+          observeExternalReview: async () => ({ reviewId: 700 }),
           deliver: async (_contract: ResolvedTaskContract, candidateSha: string) => {
             delivered.push(candidateSha);
             return {
@@ -2203,7 +2382,7 @@ describe("Delivery Run durable phase recovery", () => {
       `Aggregated findings to repair: ${acceptedReview.findings.join("; ")}`,
     );
     expect(checked).toEqual([sha]);
-    expect(reviewed).toEqual([sha]);
+    expect(reviewed).toEqual([]);
     expect(delivered).toEqual([sha]);
     expect(fake.getStored().evidence.changesRequestedBatches).toBe(1);
   });
@@ -2262,7 +2441,7 @@ describe("Delivery Run durable phase recovery", () => {
       ...contract(id),
       budget: { ...contract(id).budget, maxImplementerActivations: 3, maxReviewCycles: 3 },
     };
-    const fake = fakeAuthority(persistedResult("checked", id));
+    const fake = fakeAuthority(persistedResult("reviewing", id));
     let repairBatchCalls = 0;
     const recordRepairBatch = fake.authority.recordRepairBatch;
     fake.authority.recordRepairBatch = async (observation) => {
@@ -2369,12 +2548,12 @@ describe("Delivery Run durable phase recovery", () => {
     expect(delivered).toMatchObject({
       state: "reviewed_pr",
       review: { verdict: "approved" },
-      evidence: { reviewCycles: 3, changesRequestedBatches: 1 },
+      evidence: { reviewCycles: 2, changesRequestedBatches: 1 },
     });
     expect(delivered.repairBatchRecorded).toBe(false);
     expect(repairBatchCalls).toBe(2);
     expect(repairSessions).toBe(2);
-    expect(reviews).toBe(3);
+    expect(reviews).toBe(2);
   });
 
   test.each(["candidate", "checked", "reviewed"] as const)(
@@ -2436,7 +2615,7 @@ describe("Delivery Run durable phase recovery", () => {
       expect(result.state).toBe("reviewed_pr");
       expect(fake.getImplementerActivations()).toBe(0);
       expect(evaluated).toEqual(state === "candidate" ? [sha] : []);
-      expect(reviewed).toEqual(state === "reviewed" ? [] : [sha]);
+      expect(reviewed).toEqual([]);
       expect(delivered).toEqual([sha]);
     },
   );

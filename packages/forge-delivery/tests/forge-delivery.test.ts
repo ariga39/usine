@@ -5,6 +5,9 @@ import { execa } from "execa";
 import { describe, expect, test } from "vite-plus/test";
 import {
   approvalAttestationBody,
+  ExternalReviewChangesRequestedError,
+  ExternalReviewConfigurationError,
+  ExternalReviewPendingError,
   ForgeDelivery,
   ForgeDeliveryReconciliationError,
   PipelineChecksPendingError,
@@ -36,18 +39,18 @@ const simpleContract = {
   },
 } satisfies ResolvedTaskContract;
 
-describe("Forge Delivery module", () => {
+describe.sequential("Forge Delivery module", () => {
   test("attestation is bound to exact candidate SHA", () => {
     const body = approvalAttestationBody(
       simpleContract,
       sha,
       { sha, status: "passed", command: "vp test", exitCode: 0, stdout: "", stderr: "" },
-      { sha, verdict: "approved", summary: "ok", findings: [] },
+      7,
     );
     expect(body).toContain(`usine-approval:${simpleContract.id}:${sha}`);
     expect(body).toContain(`- Task: \`${simpleContract.id}\``);
     expect(body).toContain("- Project check: `passed`");
-    expect(body).toContain("Fresh reviewer verdict: `approved`");
+    expect(body).toContain("Trusted external review: `7`");
   });
 
   test("attestation omits untrusted contract, check, and review content", () => {
@@ -82,12 +85,7 @@ describe("Forge Delivery module", () => {
         stdout: excludedContent,
         stderr: excludedContent,
       },
-      {
-        sha,
-        verdict: "approved",
-        summary: excludedContent,
-        findings: [excludedContent],
-      },
+      7,
     );
 
     for (const sentinel of Object.values(sentinels)) expect(body).not.toContain(sentinel);
@@ -116,6 +114,194 @@ describe("Forge Delivery module", () => {
     ).rejects.toThrow("exact-SHA semantic approval");
   });
 
+  test("fails closed without a complete trusted external review policy", async () => {
+    for (const externalReview of [
+      undefined,
+      { requireApproval: false as const, trustedUsers: [], trustedApps: [] },
+      { requireApproval: true as const, trustedUsers: [], trustedApps: [] },
+    ]) {
+      const delivery = new ForgeDelivery({
+        repository: "/repo",
+        deadlineEpochMs: Date.now() + 10_000,
+        forge: {
+          mode: "test",
+          appSlug: "test-app",
+          token: "test-token",
+          apiUrl: "http://127.0.0.1:1",
+          gitUrl: "http://127.0.0.1:1/owner/repo.git",
+        },
+        ...(externalReview ? { externalReview } : {}),
+        environment: process.env,
+      });
+      await expect(
+        delivery.deliver(
+          simpleContract,
+          sha,
+          { sha, status: "passed", command: "check", exitCode: 0, stdout: "", stderr: "" },
+          { sha, verdict: "approved", summary: "approved", findings: [] },
+        ),
+      ).rejects.toBeInstanceOf(ExternalReviewConfigurationError);
+    }
+  });
+
+  test("publishes the checked candidate without approval evidence", async () => {
+    const fixture = await repositoryFixture();
+    const state: ForgeServerState = {
+      candidateSha: fixture.candidateSha,
+      headSha: null,
+      pullRequests: [],
+      comments: [],
+      failAfterPullRequestCreate: false,
+      failAfterCommentCreate: false,
+      pullRequestCreates: 0,
+      commentCreates: 0,
+      requests: [],
+    };
+    const publication = await withControlledFetch(state, (apiUrl) =>
+      forge(fixture.repository, apiUrl, fixture.remote).publish(
+        contract("forge-publish"),
+        fixture.candidateSha,
+        { ...passingCheck, sha: fixture.candidateSha },
+      ),
+    );
+    expect(publication).toEqual({
+      prNumber: 1,
+      url: "http://example.invalid/pull/1",
+      headSha: fixture.candidateSha,
+    });
+    expect(state.pullRequestCreates).toBe(1);
+    expect(state.commentCreates).toBe(0);
+    expect(state.comments).toEqual([]);
+    expect(await git(fixture.remote, "rev-parse", "refs/heads/agent/forge-e2e")).toBe(
+      fixture.candidateSha,
+    );
+  }, 30_000);
+
+  test("observes only a trusted exact-head approval and never an old or foreign review", async () => {
+    const fixture = await repositoryFixture();
+    const otherHead = "b".repeat(40);
+    const state: ForgeServerState = {
+      candidateSha: fixture.candidateSha,
+      headSha: fixture.candidateSha,
+      pullRequests: [
+        {
+          number: 1,
+          state: "open",
+          head: { sha: fixture.candidateSha },
+          html_url: "http://example.invalid/pull/1",
+        },
+      ],
+      comments: [],
+      reviews: [
+        {
+          id: 5,
+          state: "APPROVED",
+          commit_id: otherHead,
+          performed_via_github_app: { id: 42, slug: "external-review-app" },
+          user: { type: "Bot" },
+        },
+      ],
+      failAfterPullRequestCreate: false,
+      failAfterCommentCreate: false,
+      pullRequestCreates: 0,
+      commentCreates: 0,
+      requests: [],
+    };
+    const delivery = forge(fixture.repository, "http://127.0.0.1:8787", fixture.remote);
+    const publication = {
+      prNumber: 1,
+      url: "http://example.invalid/pull/1",
+      headSha: fixture.candidateSha,
+    };
+    await withControlledFetch(state, async () => {
+      await expect(
+        delivery.observeExternalReview(
+          contract("forge-observe"),
+          fixture.candidateSha,
+          publication,
+        ),
+      ).rejects.toBeInstanceOf(ExternalReviewPendingError);
+    });
+
+    state.reviews = [
+      {
+        id: 6,
+        state: "APPROVED",
+        commit_id: fixture.candidateSha,
+        performed_via_github_app: { id: 43, slug: "foreign-app" },
+        user: { type: "Bot" },
+      },
+    ];
+    await withControlledFetch(state, async () => {
+      await expect(
+        delivery.observeExternalReview(
+          contract("forge-observe"),
+          fixture.candidateSha,
+          publication,
+        ),
+      ).rejects.toBeInstanceOf(ExternalReviewPendingError);
+    });
+
+    state.reviews = [
+      {
+        id: 7,
+        state: "APPROVED",
+        commit_id: fixture.candidateSha,
+        performed_via_github_app: { id: 42, slug: "external-review-app" },
+        user: { type: "Bot" },
+      },
+    ];
+    const approval = await withControlledFetch(state, () =>
+      delivery.observeExternalReview(contract("forge-observe"), fixture.candidateSha, publication),
+    );
+    expect(approval).toEqual({ reviewId: 7 });
+  });
+
+  test("stops a trusted current-head change request with its review identity", async () => {
+    const fixture = await repositoryFixture();
+    const state: ForgeServerState = {
+      candidateSha: fixture.candidateSha,
+      headSha: fixture.candidateSha,
+      pullRequests: [
+        {
+          number: 1,
+          state: "open",
+          head: { sha: fixture.candidateSha },
+          html_url: "http://example.invalid/pull/1",
+        },
+      ],
+      comments: [],
+      reviews: [
+        {
+          id: 9,
+          state: "CHANGES_REQUESTED",
+          commit_id: fixture.candidateSha,
+          performed_via_github_app: { id: 42, slug: "external-review-app" },
+          user: { type: "Bot" },
+        },
+      ],
+      failAfterPullRequestCreate: false,
+      failAfterCommentCreate: false,
+      pullRequestCreates: 0,
+      commentCreates: 0,
+      requests: [],
+    };
+    await withControlledFetch(state, async () => {
+      await expect(
+        forge(fixture.repository, "http://127.0.0.1:8787", fixture.remote).observeExternalReview(
+          contract("forge-change-request"),
+          fixture.candidateSha,
+          {
+            prNumber: 1,
+            url: "http://example.invalid/pull/1",
+            headSha: fixture.candidateSha,
+          },
+        ),
+      ).rejects.toMatchObject({ reviewId: 9, sha: fixture.candidateSha });
+    });
+    expect(state.commentCreates).toBe(0);
+  });
+
   test("continues transient reconciliation until caller cancellation", async () => {
     const originalFetch = globalThis.fetch;
     let attempts = 0;
@@ -139,6 +325,7 @@ describe("Forge Delivery module", () => {
           },
           environment: process.env,
           signal: controller.signal,
+          externalReview: { requireApproval: true, trustedUsers: [], trustedApps: [42] },
         }).deliver(
           simpleContract,
           sha,
@@ -169,6 +356,7 @@ describe("Forge Delivery module", () => {
             gitUrl: "http://127.0.0.1:1/owner/repo.git",
           },
           environment: process.env,
+          externalReview: { requireApproval: true, trustedUsers: [], trustedApps: [42] },
         }).deliver(
           simpleContract,
           sha,
@@ -206,379 +394,394 @@ describe("Forge Delivery module", () => {
     expect(env).not.toHaveProperty("NPM_TOKEN");
     expect(env).not.toHaveProperty("GITHUB_TOKEN");
   });
-});
 
-type Comment = {
-  id: number;
-  body: string;
-  performed_via_github_app?: { id?: number; slug?: string } | null;
-  user?: { id?: number; login?: string; type?: string };
-};
-
-type PullRequest = {
-  number: number;
-  state: "open" | "closed";
-  head: { sha: string };
-  html_url: string;
-  merged?: boolean;
-  merged_at?: string | null;
-  merge_commit_sha?: string | null;
-  mergeable?: boolean | null;
-  mergeable_state?: string | null;
-};
-
-type ForgeServerState = {
-  candidateSha: string;
-  mergeCommitSha?: string;
-  headSha: string | null;
-  pullRequests: PullRequest[];
-  comments: Comment[];
-  reviews?: Array<Record<string, unknown>>;
-  failExternalReviewCommentRead?: boolean;
-  commentReads?: number;
-  failAfterPullRequestCreate: boolean;
-  failAfterCommentCreate: boolean;
-  pullRequestCreates: number;
-  commentCreates: number;
-  mergeCalls?: number;
-  failAfterMerge?: boolean;
-  mergeResponseSha?: "missing" | "malformed";
-  mergeRefusal?: string;
-  authoritativeHeadSha?: string;
-  pipelineCheckRuns?: Array<Record<string, unknown>>;
-  pipelineStatuses?: Array<Record<string, unknown>>;
-  lastPullRequest?: { title: string; body: string };
-  requests: string[];
-};
-
-function contract(id: string, merge = false): ResolvedTaskContract {
-  const parsed = taskContractSchema.parse({
-    id,
-    repositoryId: "repo",
-    baseSha: "a".repeat(40),
-    instructions: "deliver the candidate",
-    acceptance: ["the candidate is delivered"],
-    nonGoals: [],
-    budget: { maxImplementerActivations: 1, maxReviewCycles: 1, maxElapsedMs: 60_000 },
-    authorization: {
-      source: "https://github.com/owner/repo/issues/100",
-      delivery: true,
-      ...(merge ? { merge: true } : {}),
-    },
-    delivery: {
-      branch: "agent/forge-e2e",
-      issue: 100,
-      title: "Forge delivery",
-      body: "Forge delivery",
-    },
-  });
-  return {
-    ...parsed,
-    repository: { path: ".", owner: "owner", name: "repo" },
-    projectCheck: { command: "true", timeoutMs: 10_000 },
-    delivery: { ...parsed.delivery, baseBranch: "main" },
+  type Comment = {
+    id: number;
+    body: string;
+    performed_via_github_app?: { id?: number; slug?: string } | null;
+    user?: { id?: number; login?: string; type?: string };
   };
-}
 
-function campaignContract(id: string): ResolvedTaskContract {
-  const standalone = contract(id);
-  const { issue: _issue, ...delivery } = standalone.delivery;
-  return {
-    ...standalone,
-    authorization: { source: "campaign:campaign-367", delivery: true },
-    delivery,
-    campaign: {
-      campaignId: "campaign-367:v1",
-      goalId: "campaign-367",
-      goalVersion: 1,
-      outcomeId: "outcome-one",
-    },
+  type PullRequest = {
+    number: number;
+    state: "open" | "closed";
+    head: { sha: string };
+    html_url: string;
+    merged?: boolean;
+    merged_at?: string | null;
+    merge_commit_sha?: string | null;
+    mergeable?: boolean | null;
+    mergeable_state?: string | null;
   };
-}
 
-function controlledFetch(state: ForgeServerState): typeof fetch {
-  return async (input, init) => {
-    const requestUrl =
-      typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const url = new URL(requestUrl);
-    const pathname = decodeURIComponent(url.pathname);
-    const method = init?.method ?? "GET";
-    const headers = new Headers(init?.headers);
-    state.requests.push(`${method} ${pathname}${url.search}`);
-    if (headers.get("authorization") !== "token test-token")
-      return Response.json({ message: "bad credentials" }, { status: 401 });
+  type ForgeServerState = {
+    candidateSha: string;
+    mergeCommitSha?: string;
+    headSha: string | null;
+    pullRequests: PullRequest[];
+    comments: Comment[];
+    reviews?: Array<Record<string, unknown>>;
+    failExternalReviewCommentRead?: boolean;
+    commentReads?: number;
+    failAfterPullRequestCreate: boolean;
+    failAfterCommentCreate: boolean;
+    pullRequestCreates: number;
+    commentCreates: number;
+    mergeCalls?: number;
+    failAfterMerge?: boolean;
+    mergeResponseSha?: "missing" | "malformed";
+    mergeRefusal?: string;
+    authoritativeHeadSha?: string;
+    pipelineCheckRuns?: Array<Record<string, unknown>>;
+    pipelineStatuses?: Array<Record<string, unknown>>;
+    lastPullRequest?: { title: string; body: string };
+    requests: string[];
+  };
 
-    if (method === "GET" && pathname.endsWith("/git/ref/heads/agent/forge-e2e")) {
-      return state.headSha
-        ? Response.json({ object: { sha: state.headSha } })
-        : Response.json({ message: "Not Found" }, { status: 404 });
-    }
-    if (method === "GET" && pathname === "/repos/owner/repo/pulls")
-      return Response.json(state.pullRequests);
-    if (method === "GET" && pathname === "/repos/owner/repo/pulls/1") {
-      const pullRequest = state.pullRequests[0];
-      if (!pullRequest) return Response.json({ message: "Not Found" }, { status: 404 });
-      return Response.json({
-        ...pullRequest,
-        head: { sha: state.authoritativeHeadSha ?? pullRequest.head.sha },
-      });
-    }
-    if (method === "GET" && pathname === "/repos/owner/repo/pulls/1/reviews")
-      return Response.json(state.reviews ?? []);
-    if (method === "GET" && pathname.endsWith("/check-runs"))
-      return Response.json({
-        total_count: state.pipelineCheckRuns?.length ?? 0,
-        check_runs: state.pipelineCheckRuns ?? [],
-      });
-    if (method === "GET" && pathname.endsWith("/status"))
-      return Response.json({
-        total_count: state.pipelineStatuses?.length ?? 0,
-        statuses: state.pipelineStatuses ?? [],
-      });
-    if (method === "GET" && pathname === "/apps/external-review-app")
-      return Response.json({ id: 42, slug: "external-review-app" });
-    if (method === "GET" && pathname === "/apps/trusted-reviewer")
-      return Response.json({ id: 42, slug: "different-app" });
-    if (method === "POST" && pathname === "/repos/owner/repo/pulls") {
-      const inputBody = JSON.parse(typeof init?.body === "string" ? init.body : "") as {
-        head: string;
-        title: string;
-        body: string;
-      };
-      state.headSha = state.candidateSha;
-      state.lastPullRequest = { title: inputBody.title, body: inputBody.body };
-      const pullRequest: PullRequest = {
-        number: 1,
-        state: "open",
-        head: { sha: state.headSha },
-        html_url: "http://example.invalid/pull/1",
-      };
-      expect(inputBody.head).toBe("agent/forge-e2e");
-      state.pullRequests.push(pullRequest);
-      state.pullRequestCreates += 1;
-      if (state.failAfterPullRequestCreate) {
-        state.failAfterPullRequestCreate = false;
-        throw new TypeError("response lost after pull request creation");
+  function contract(id: string, merge = false): ResolvedTaskContract {
+    const parsed = taskContractSchema.parse({
+      id,
+      repositoryId: "repo",
+      baseSha: "a".repeat(40),
+      instructions: "deliver the candidate",
+      acceptance: ["the candidate is delivered"],
+      nonGoals: [],
+      budget: { maxImplementerActivations: 1, maxReviewCycles: 1, maxElapsedMs: 60_000 },
+      authorization: {
+        source: "https://github.com/owner/repo/issues/100",
+        delivery: true,
+        ...(merge ? { merge: true } : {}),
+      },
+      delivery: {
+        branch: "agent/forge-e2e",
+        issue: 100,
+        title: "Forge delivery",
+        body: "Forge delivery",
+      },
+    });
+    return {
+      ...parsed,
+      repository: { path: ".", owner: "owner", name: "repo" },
+      projectCheck: { command: "true", timeoutMs: 10_000 },
+      delivery: { ...parsed.delivery, baseBranch: "main" },
+    };
+  }
+
+  function campaignContract(id: string): ResolvedTaskContract {
+    const standalone = contract(id);
+    const { issue: _issue, ...delivery } = standalone.delivery;
+    return {
+      ...standalone,
+      authorization: { source: "campaign:campaign-367", delivery: true },
+      delivery,
+      campaign: {
+        campaignId: "campaign-367:v1",
+        goalId: "campaign-367",
+        goalVersion: 1,
+        outcomeId: "outcome-one",
+      },
+    };
+  }
+
+  function controlledFetch(state: ForgeServerState): typeof fetch {
+    return async (input, init) => {
+      const requestUrl =
+        typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(requestUrl);
+      const pathname = decodeURIComponent(url.pathname);
+      const method = init?.method ?? "GET";
+      const headers = new Headers(init?.headers);
+      state.requests.push(`${method} ${pathname}${url.search}`);
+      if (headers.get("authorization") !== "token test-token")
+        return Response.json({ message: "bad credentials" }, { status: 401 });
+
+      if (method === "GET" && pathname.endsWith("/git/ref/heads/agent/forge-e2e")) {
+        return state.headSha
+          ? Response.json({ object: { sha: state.headSha } })
+          : Response.json({ message: "Not Found" }, { status: 404 });
       }
-      return Response.json(pullRequest, { status: 201 });
-    }
-    if (method === "PUT" && pathname === "/repos/owner/repo/pulls/1/merge") {
-      state.mergeCalls = (state.mergeCalls ?? 0) + 1;
-      if (state.mergeRefusal)
-        return Response.json({ merged: false, message: state.mergeRefusal }, { status: 405 });
-      const pullRequest = state.pullRequests[0];
-      if (!pullRequest) return Response.json({ message: "Not Found" }, { status: 404 });
-      pullRequest.state = "closed";
-      pullRequest.merged = true;
-      pullRequest.merged_at = "2026-08-22T00:00:00Z";
-      pullRequest.merge_commit_sha = state.mergeCommitSha ?? "d".repeat(40);
-      if (state.failAfterMerge) {
-        state.failAfterMerge = false;
-        throw new TypeError("response lost after merge");
+      if (method === "GET" && pathname === "/repos/owner/repo/pulls")
+        return Response.json(state.pullRequests);
+      if (method === "GET" && pathname === "/repos/owner/repo/pulls/1") {
+        const pullRequest = state.pullRequests[0];
+        if (!pullRequest) return Response.json({ message: "Not Found" }, { status: 404 });
+        return Response.json({
+          ...pullRequest,
+          head: { sha: state.authoritativeHeadSha ?? pullRequest.head.sha },
+        });
       }
-      return Response.json({
-        merged: true,
-        ...(state.mergeResponseSha === "missing"
-          ? {}
-          : {
-              sha:
-                state.mergeResponseSha === "malformed"
-                  ? "not-a-sha"
-                  : (state.mergeCommitSha ?? "d".repeat(40)),
-            }),
-        message: "Pull Request successfully merged",
-      });
-    }
-    if (pathname === "/repos/owner/repo/issues/1/comments") {
-      if (method === "GET") {
-        state.commentReads = (state.commentReads ?? 0) + 1;
-        if (state.failExternalReviewCommentRead && state.commentReads > 4)
-          return Response.json({ message: "ordinary comments unavailable" }, { status: 500 });
-        return Response.json(state.comments);
-      }
-      if (method === "POST") {
+      if (method === "GET" && pathname === "/repos/owner/repo/pulls/1/reviews")
+        return Response.json(
+          state.reviews ?? [
+            {
+              id: 1,
+              state: "APPROVED",
+              commit_id: state.candidateSha,
+              body: "approved",
+              performed_via_github_app: { id: 42, slug: "external-review-app" },
+              user: { type: "Bot" },
+            },
+          ],
+        );
+      if (method === "GET" && pathname.endsWith("/check-runs"))
+        return Response.json({
+          total_count: state.pipelineCheckRuns?.length ?? 0,
+          check_runs: state.pipelineCheckRuns ?? [],
+        });
+      if (method === "GET" && pathname.endsWith("/status"))
+        return Response.json({
+          total_count: state.pipelineStatuses?.length ?? 0,
+          statuses: state.pipelineStatuses ?? [],
+        });
+      if (method === "GET" && pathname === "/apps/external-review-app")
+        return Response.json({ id: 42, slug: "external-review-app" });
+      if (method === "GET" && pathname === "/apps/trusted-reviewer")
+        return Response.json({ id: 42, slug: "different-app" });
+      if (method === "POST" && pathname === "/repos/owner/repo/pulls") {
         const inputBody = JSON.parse(typeof init?.body === "string" ? init.body : "") as {
+          head: string;
+          title: string;
           body: string;
         };
-        const comment: Comment = {
-          id: 7,
-          body: inputBody.body,
-          performed_via_github_app: { slug: "usine-app" },
-          user: { type: "Bot" },
+        state.headSha = state.candidateSha;
+        state.lastPullRequest = { title: inputBody.title, body: inputBody.body };
+        const pullRequest: PullRequest = {
+          number: 1,
+          state: "open",
+          head: { sha: state.headSha },
+          html_url: "http://example.invalid/pull/1",
         };
-        state.comments.push(comment);
-        state.commentCreates += 1;
-        if (state.failAfterCommentCreate) {
-          state.failAfterCommentCreate = false;
-          throw new TypeError("response lost after attestation creation");
+        expect(inputBody.head).toBe("agent/forge-e2e");
+        state.pullRequests.push(pullRequest);
+        state.pullRequestCreates += 1;
+        if (state.failAfterPullRequestCreate) {
+          state.failAfterPullRequestCreate = false;
+          throw new TypeError("response lost after pull request creation");
         }
-        return Response.json(comment, { status: 201 });
+        return Response.json(pullRequest, { status: 201 });
       }
-    }
-    return Response.json({ message: `unhandled ${method} ${pathname}` }, { status: 404 });
-  };
-}
-
-async function git(cwd: string, ...args: string[]): Promise<string> {
-  return (await execa("git", args, { cwd })).stdout.trim();
-}
-
-async function repositoryFixture() {
-  const root = await mkdtemp(join(tmpdir(), "usine-forge-e2e-"));
-  const repository = join(root, "repository");
-  const remote = join(root, "remote.git");
-  await mkdir(repository);
-  await execa("git", ["init", "--initial-branch=main"], { cwd: repository });
-  await execa("git", ["config", "user.name", "Test"], { cwd: repository });
-  await execa("git", ["config", "user.email", "test@example.invalid"], { cwd: repository });
-  await writeFile(join(repository, "base.txt"), "base\n");
-  await execa("git", ["add", "."], { cwd: repository });
-  await execa("git", ["commit", "-m", "base"], { cwd: repository });
-  const actualBaseSha = await git(repository, "rev-parse", "HEAD");
-  await writeFile(join(repository, "candidate.txt"), "candidate\n");
-  await execa("git", ["add", "."], { cwd: repository });
-  await execa("git", ["commit", "-m", "candidate"], { cwd: repository });
-  const candidateSha = await git(repository, "rev-parse", "HEAD");
-
-  await execa("git", ["init", "--bare", remote]);
-  await execa("git", ["push", remote, `${actualBaseSha}:refs/heads/main`], { cwd: repository });
-  const hook = join(remote, "hooks", "update");
-  await writeFile(
-    hook,
-    '#!/bin/sh\n[ "$1" = "refs/heads/agent/forge-e2e" ] || exit 0\ncount_file="$GIT_DIR/update-count"\ncount=$(cat "$count_file" 2>/dev/null || printf 0)\nprintf "%s\\n" $((count + 1)) > "$count_file"\n',
-  );
-  await chmod(hook, 0o755);
-  return { root, repository, remote, actualBaseSha, candidateSha };
-}
-
-async function remoteMergeCommit(fixture: Awaited<ReturnType<typeof repositoryFixture>>) {
-  await execa("git", ["push", fixture.remote, "HEAD:refs/setup/candidate"], {
-    cwd: fixture.repository,
-  });
-  const tree = await git(fixture.repository, "rev-parse", `${fixture.candidateSha}^{tree}`);
-  const mergeCommitSha = (
-    await execa("git", [
-      "-C",
-      fixture.remote,
-      "-c",
-      "user.name=Test",
-      "-c",
-      "user.email=test@example.invalid",
-      "commit-tree",
-      tree,
-      "-p",
-      fixture.actualBaseSha,
-      "-p",
-      fixture.candidateSha,
-      "-m",
-      "merge candidate",
-    ])
-  ).stdout.trim();
-  await execa("git", ["-C", fixture.remote, "update-ref", "refs/heads/main", mergeCommitSha]);
-  await execa("git", ["-C", fixture.remote, "update-ref", "-d", "refs/setup/candidate"]);
-  await expect(
-    git(fixture.repository, "cat-file", "-e", `${mergeCommitSha}^{commit}`),
-  ).rejects.toThrow();
-  return mergeCommitSha;
-}
-
-function forge(
-  repository: string,
-  apiUrl: string,
-  gitUrl: string,
-  externalReview?: ExternalReviewPolicy,
-  pipeline?: GithubPipelineAllowlist,
-): ForgeDelivery {
-  return new ForgeDelivery({
-    repository,
-    deadlineEpochMs: Date.now() + 60_000,
-    forge: {
-      mode: "test",
-      appSlug: "usine-app",
-      token: "test-token",
-      apiUrl,
-      gitUrl,
-      ...(pipeline ? { pipeline } : {}),
-    },
-    ...(externalReview ? { externalReview } : {}),
-    environment: process.env,
-  });
-}
-
-const passingCheck = {
-  sha: "",
-  status: "passed" as const,
-  command: "true",
-  exitCode: 0,
-  stdout: "",
-  stderr: "",
-};
-
-const approvedReview = {
-  sha: "",
-  verdict: "approved" as const,
-  summary: "approved",
-  findings: [],
-};
-
-const attestationSentinels = [
-  "excluded-local-path-value",
-  "excluded-machine-identity-value",
-  "excluded-private-target-value",
-  "excluded-credential-value",
-] as const;
-const excludedAttestationContent = attestationSentinels.join(" ");
-
-function unsafeAttestationContract(id: string): ResolvedTaskContract {
-  const task = contract(id);
-  return {
-    ...task,
-    repository: { ...task.repository, path: attestationSentinels[0] },
-    projectCheck: { ...task.projectCheck, command: excludedAttestationContent },
-    instructions: excludedAttestationContent,
-    acceptance: [excludedAttestationContent],
-    nonGoals: [excludedAttestationContent],
-    delivery: {
-      ...task.delivery,
-      title: excludedAttestationContent,
-      body: excludedAttestationContent,
-    },
-  };
-}
-
-function unsafeAttestationCheck(candidateSha: string) {
-  return {
-    ...passingCheck,
-    sha: candidateSha,
-    command: excludedAttestationContent,
-    stdout: excludedAttestationContent,
-    stderr: excludedAttestationContent,
-  };
-}
-
-function unsafeAttestationReview(candidateSha: string) {
-  return {
-    ...approvedReview,
-    sha: candidateSha,
-    summary: excludedAttestationContent,
-    findings: [excludedAttestationContent],
-  };
-}
-
-async function withControlledFetch<T>(
-  state: ForgeServerState,
-  action: (apiUrl: string) => Promise<T>,
-): Promise<T> {
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = controlledFetch(state);
-  try {
-    return await action("http://127.0.0.1:8787");
-  } finally {
-    globalThis.fetch = originalFetch;
+      if (method === "PUT" && pathname === "/repos/owner/repo/pulls/1/merge") {
+        state.mergeCalls = (state.mergeCalls ?? 0) + 1;
+        if (state.mergeRefusal)
+          return Response.json({ merged: false, message: state.mergeRefusal }, { status: 405 });
+        const pullRequest = state.pullRequests[0];
+        if (!pullRequest) return Response.json({ message: "Not Found" }, { status: 404 });
+        pullRequest.state = "closed";
+        pullRequest.merged = true;
+        pullRequest.merged_at = "2026-08-22T00:00:00Z";
+        pullRequest.merge_commit_sha = state.mergeCommitSha ?? "d".repeat(40);
+        if (state.failAfterMerge) {
+          state.failAfterMerge = false;
+          throw new TypeError("response lost after merge");
+        }
+        return Response.json({
+          merged: true,
+          ...(state.mergeResponseSha === "missing"
+            ? {}
+            : {
+                sha:
+                  state.mergeResponseSha === "malformed"
+                    ? "not-a-sha"
+                    : (state.mergeCommitSha ?? "d".repeat(40)),
+              }),
+          message: "Pull Request successfully merged",
+        });
+      }
+      if (pathname === "/repos/owner/repo/issues/1/comments") {
+        if (method === "GET") {
+          state.commentReads = (state.commentReads ?? 0) + 1;
+          if (state.failExternalReviewCommentRead && state.commentReads > 4)
+            return Response.json({ message: "ordinary comments unavailable" }, { status: 500 });
+          return Response.json(state.comments);
+        }
+        if (method === "POST") {
+          const inputBody = JSON.parse(typeof init?.body === "string" ? init.body : "") as {
+            body: string;
+          };
+          const comment: Comment = {
+            id: 7,
+            body: inputBody.body,
+            performed_via_github_app: { slug: "usine-app" },
+            user: { type: "Bot" },
+          };
+          state.comments.push(comment);
+          state.commentCreates += 1;
+          if (state.failAfterCommentCreate) {
+            state.failAfterCommentCreate = false;
+            throw new TypeError("response lost after attestation creation");
+          }
+          return Response.json(comment, { status: 201 });
+        }
+      }
+      return Response.json({ message: `unhandled ${method} ${pathname}` }, { status: 404 });
+    };
   }
-}
 
-describe.sequential("Forge Delivery reconciliation", () => {
+  async function git(cwd: string, ...args: string[]): Promise<string> {
+    return (await execa("git", args, { cwd })).stdout.trim();
+  }
+
+  async function repositoryFixture() {
+    const root = await mkdtemp(join(tmpdir(), "usine-forge-e2e-"));
+    const repository = join(root, "repository");
+    const remote = join(root, "remote.git");
+    await mkdir(repository);
+    await execa("git", ["init", "--initial-branch=main"], { cwd: repository });
+    await execa("git", ["config", "user.name", "Test"], { cwd: repository });
+    await execa("git", ["config", "user.email", "test@example.invalid"], { cwd: repository });
+    await writeFile(join(repository, "base.txt"), "base\n");
+    await execa("git", ["add", "."], { cwd: repository });
+    await execa("git", ["commit", "-m", "base"], { cwd: repository });
+    const actualBaseSha = await git(repository, "rev-parse", "HEAD");
+    await writeFile(join(repository, "candidate.txt"), "candidate\n");
+    await execa("git", ["add", "."], { cwd: repository });
+    await execa("git", ["commit", "-m", "candidate"], { cwd: repository });
+    const candidateSha = await git(repository, "rev-parse", "HEAD");
+
+    await execa("git", ["init", "--bare", remote]);
+    await execa("git", ["push", remote, `${actualBaseSha}:refs/heads/main`], { cwd: repository });
+    const hook = join(remote, "hooks", "update");
+    await writeFile(
+      hook,
+      '#!/bin/sh\n[ "$1" = "refs/heads/agent/forge-e2e" ] || exit 0\ncount_file="$GIT_DIR/update-count"\ncount=$(cat "$count_file" 2>/dev/null || printf 0)\nprintf "%s\\n" $((count + 1)) > "$count_file"\n',
+    );
+    await chmod(hook, 0o755);
+    return { root, repository, remote, actualBaseSha, candidateSha };
+  }
+
+  async function remoteMergeCommit(fixture: Awaited<ReturnType<typeof repositoryFixture>>) {
+    await execa("git", ["push", fixture.remote, "HEAD:refs/setup/candidate"], {
+      cwd: fixture.repository,
+    });
+    const tree = await git(fixture.repository, "rev-parse", `${fixture.candidateSha}^{tree}`);
+    const mergeCommitSha = (
+      await execa("git", [
+        "-C",
+        fixture.remote,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit-tree",
+        tree,
+        "-p",
+        fixture.actualBaseSha,
+        "-p",
+        fixture.candidateSha,
+        "-m",
+        "merge candidate",
+      ])
+    ).stdout.trim();
+    await execa("git", ["-C", fixture.remote, "update-ref", "refs/heads/main", mergeCommitSha]);
+    await execa("git", ["-C", fixture.remote, "update-ref", "-d", "refs/setup/candidate"]);
+    await expect(
+      git(fixture.repository, "cat-file", "-e", `${mergeCommitSha}^{commit}`),
+    ).rejects.toThrow();
+    return mergeCommitSha;
+  }
+
+  const trustedExternalReview: ExternalReviewPolicy = {
+    requireApproval: true,
+    trustedUsers: [],
+    trustedApps: [42],
+  };
+
+  function forge(
+    repository: string,
+    apiUrl: string,
+    gitUrl: string,
+    externalReview: ExternalReviewPolicy = trustedExternalReview,
+    pipeline?: GithubPipelineAllowlist,
+  ): ForgeDelivery {
+    return new ForgeDelivery({
+      repository,
+      deadlineEpochMs: Date.now() + 60_000,
+      forge: {
+        mode: "test",
+        appSlug: "usine-app",
+        token: "test-token",
+        apiUrl,
+        gitUrl,
+        ...(pipeline ? { pipeline } : {}),
+      },
+      externalReview,
+      environment: process.env,
+    });
+  }
+
+  const passingCheck = {
+    sha: "",
+    status: "passed" as const,
+    command: "true",
+    exitCode: 0,
+    stdout: "",
+    stderr: "",
+  };
+
+  const approvedReview = {
+    sha: "",
+    verdict: "approved" as const,
+    summary: "approved",
+    findings: [],
+  };
+
+  const attestationSentinels = [
+    "excluded-local-path-value",
+    "excluded-machine-identity-value",
+    "excluded-private-target-value",
+    "excluded-credential-value",
+  ] as const;
+  const excludedAttestationContent = attestationSentinels.join(" ");
+
+  function unsafeAttestationContract(id: string): ResolvedTaskContract {
+    const task = contract(id);
+    return {
+      ...task,
+      repository: { ...task.repository, path: attestationSentinels[0] },
+      projectCheck: { ...task.projectCheck, command: excludedAttestationContent },
+      instructions: excludedAttestationContent,
+      acceptance: [excludedAttestationContent],
+      nonGoals: [excludedAttestationContent],
+      delivery: {
+        ...task.delivery,
+        title: excludedAttestationContent,
+        body: excludedAttestationContent,
+      },
+    };
+  }
+
+  function unsafeAttestationCheck(candidateSha: string) {
+    return {
+      ...passingCheck,
+      sha: candidateSha,
+      command: excludedAttestationContent,
+      stdout: excludedAttestationContent,
+      stderr: excludedAttestationContent,
+    };
+  }
+
+  function unsafeAttestationReview(candidateSha: string) {
+    return {
+      ...approvedReview,
+      sha: candidateSha,
+      summary: excludedAttestationContent,
+      findings: [excludedAttestationContent],
+    };
+  }
+
+  async function withControlledFetch<T>(
+    state: ForgeServerState,
+    action: (apiUrl: string) => Promise<T>,
+  ): Promise<T> {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = controlledFetch(state);
+    try {
+      return await action("http://127.0.0.1:8787");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+
   test("does not execute a repository pre-push hook during credentialed push", async () => {
     const fixture = await repositoryFixture();
     const hookMarker = join(fixture.repository, ".git", "pre-push-ran");
@@ -820,7 +1023,7 @@ describe.sequential("Forge Delivery reconciliation", () => {
       comments: [
         {
           id: 8,
-          body: approvalAttestationBody(task, fixture.candidateSha, check, review),
+          body: approvalAttestationBody(task, fixture.candidateSha, check, 1),
           performed_via_github_app: { slug: "different-app" },
           user: { type: "Bot" },
         },
@@ -1046,7 +1249,7 @@ describe.sequential("Forge Delivery reconciliation", () => {
     state.comments = [
       {
         id: 7,
-        body: approvalAttestationBody(task, fixture.candidateSha, check, review),
+        body: approvalAttestationBody(task, fixture.candidateSha, check, 12),
         performed_via_github_app: { slug: "usine-app" },
         user: { type: "Bot" },
       },
@@ -1085,7 +1288,7 @@ describe.sequential("Forge Delivery reconciliation", () => {
     );
     expect(result.merge?.approvedHeadSha).toBe(fixture.candidateSha);
     expect(state.mergeCalls).toBe(1);
-    expect(state.commentReads).toBe(4);
+    expect(state.commentReads).toBe(2);
   }, 30_000);
 
   test("stops at the reviewed PR without merge authority", async () => {
@@ -1154,7 +1357,6 @@ describe.sequential("Forge Delivery reconciliation", () => {
         "Delivery evidence:",
         `- Candidate SHA: \`${fixture.candidateSha}\``,
         "- Project check: `passed`",
-        "- Fresh independent review: `approved`",
       ].join("\n"),
     });
     expect(state.lastPullRequest?.body).not.toContain("Closes #");
@@ -1191,7 +1393,7 @@ describe.sequential("Forge Delivery reconciliation", () => {
     expect(state.lastPullRequest?.body).toContain("Candidate SHA");
     expect(state.lastPullRequest?.body).toContain(fixture.candidateSha);
     expect(state.lastPullRequest?.body).toContain("Project check: `passed`");
-    expect(state.lastPullRequest?.body).toContain("Fresh independent review: `approved`");
+    expect(state.lastPullRequest?.body).not.toContain("Fresh independent review");
     expect(state.lastPullRequest?.body).toContain("Closes #123");
     expect(state.lastPullRequest?.body).not.toContain("forge-campaign-with-issue");
   }, 30_000);
@@ -1357,4 +1559,112 @@ describe.sequential("Forge Delivery reconciliation", () => {
     },
     30_000,
   );
+
+  test("never invents approval evidence for an already merged PR without a published attestation", async () => {
+    const fixture = await repositoryFixture();
+    const state: ForgeServerState = {
+      candidateSha: fixture.candidateSha,
+      headSha: fixture.candidateSha,
+      pullRequests: [
+        {
+          number: 1,
+          state: "closed",
+          head: { sha: fixture.candidateSha },
+          html_url: "http://example.invalid/pull/1",
+          merged: true,
+          merged_at: "2026-08-22T00:00:00Z",
+          merge_commit_sha: "d".repeat(40),
+        },
+      ],
+      comments: [],
+      failAfterPullRequestCreate: false,
+      failAfterCommentCreate: false,
+      pullRequestCreates: 0,
+      commentCreates: 0,
+      requests: [],
+    };
+    const task = contract("forge-merged-no-attestation", true);
+    const check = { ...passingCheck, sha: fixture.candidateSha };
+    const review = { ...approvedReview, sha: fixture.candidateSha };
+    await expect(
+      withControlledFetch(state, (apiUrl) =>
+        forge(fixture.repository, apiUrl, fixture.remote).deliver(
+          task,
+          fixture.candidateSha,
+          check,
+          review,
+        ),
+      ),
+    ).rejects.toThrow("no published approval evidence");
+    expect(state.commentCreates).toBe(0);
+    expect(state.comments).toEqual([]);
+  }, 30_000);
+
+  test("recovers an already merged effect from its existing trusted approval evidence", async () => {
+    const fixture = await repositoryFixture();
+    const state: ForgeServerState = {
+      candidateSha: fixture.candidateSha,
+      headSha: fixture.candidateSha,
+      pullRequests: [
+        {
+          number: 1,
+          state: "closed",
+          head: { sha: fixture.candidateSha },
+          html_url: "http://example.invalid/pull/1",
+          merged: true,
+          merged_at: "2026-08-22T00:00:00Z",
+        },
+      ],
+      comments: [],
+      failAfterPullRequestCreate: false,
+      failAfterCommentCreate: false,
+      pullRequestCreates: 0,
+      commentCreates: 0,
+      requests: [],
+    };
+    const task = contract("forge-merged-recovery", true);
+    const check = { ...passingCheck, sha: fixture.candidateSha };
+    const review = { ...approvedReview, sha: fixture.candidateSha };
+    state.mergeCommitSha = await remoteMergeCommit(fixture);
+    state.pullRequests[0]!.merge_commit_sha = state.mergeCommitSha;
+    state.comments = [
+      {
+        id: 7,
+        body: approvalAttestationBody(task, fixture.candidateSha, check, 11),
+        performed_via_github_app: { slug: "usine-app" },
+        user: { type: "Bot" },
+      },
+    ];
+    state.reviews = [
+      {
+        id: 11,
+        state: "APPROVED",
+        commit_id: fixture.candidateSha,
+        body: "approved",
+        performed_via_github_app: { id: 42, slug: "external-review-app" },
+        user: { type: "Bot" },
+      },
+    ];
+
+    const result = await withControlledFetch(state, (apiUrl) =>
+      forge(fixture.repository, apiUrl, fixture.remote).deliver(
+        task,
+        fixture.candidateSha,
+        check,
+        review,
+      ),
+    );
+    expect(result).toMatchObject({
+      sha: fixture.candidateSha,
+      prNumber: 1,
+      attestationId: "7",
+      merge: {
+        approvedHeadSha: fixture.candidateSha,
+        mergeCommitSha: state.mergeCommitSha,
+        observedState: "merged",
+      },
+    });
+    expect(state.commentCreates).toBe(0);
+    expect(state.mergeCalls ?? 0).toBe(0);
+  }, 30_000);
 });

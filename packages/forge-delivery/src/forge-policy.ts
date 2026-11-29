@@ -161,6 +161,41 @@ export class ForgeAuthenticationError extends Error {
   }
 }
 
+/**
+ * M1 delivery requires an explicit trusted external review capability. A
+ * missing, disabled, or empty policy is a definite configuration blocker, not
+ * mutable review evidence and never a silent approval.
+ */
+export class ExternalReviewConfigurationError extends Error {
+  readonly code = "external_review_configuration" as const;
+  readonly name = "ExternalReviewConfigurationError";
+
+  constructor(
+    readonly forgeProfile: string,
+    reason: "missing" | "disabled" | "empty",
+  ) {
+    const prefix = `USINE_FORGE_PROFILE_${forgeProfile.toUpperCase().replaceAll("-", "_")}_`;
+    super(
+      reason === "missing"
+        ? `delivery requires an external review policy: set ${prefix}EXTERNAL_REVIEW_REQUIRE_APPROVAL=true and configure ${prefix}EXTERNAL_REVIEW_TRUSTED_USERS or ${prefix}EXTERNAL_REVIEW_TRUSTED_APPS`
+        : reason === "disabled"
+          ? `delivery requires external review; ${prefix}EXTERNAL_REVIEW_REQUIRE_APPROVAL is false`
+          : `delivery requires at least one trusted external reviewer in ${prefix}EXTERNAL_REVIEW_TRUSTED_USERS or ${prefix}EXTERNAL_REVIEW_TRUSTED_APPS`,
+    );
+  }
+}
+
+export function requireExternalReviewPolicy(
+  policy: ExternalReviewPolicy | undefined,
+  forgeProfile: string,
+): ExternalReviewPolicy {
+  if (policy === undefined) throw new ExternalReviewConfigurationError(forgeProfile, "missing");
+  if (!policy.requireApproval) throw new ExternalReviewConfigurationError(forgeProfile, "disabled");
+  if (policy.trustedUsers.length === 0 && policy.trustedApps.length === 0)
+    throw new ExternalReviewConfigurationError(forgeProfile, "empty");
+  return policy;
+}
+
 function providerStatusOf(error: unknown): number | undefined {
   if (typeof error !== "object" || error === null || !("status" in error)) return undefined;
   const status = error.status;
@@ -494,6 +529,27 @@ function appIdentityFrom(value: unknown): ForgeAppIdentity {
 }
 
 export function approvalAttestationBody(
+  contract: ResolvedTaskContract,
+  sha: string,
+  check: CheckResult,
+  externalReviewId: number,
+): string {
+  return [
+    `<!-- usine-approval:${contract.id}:${sha} -->`,
+    "Usine exact-SHA delivery approval evidence",
+    `- Task: \`${contract.id}\``,
+    `- Candidate: \`${sha}\``,
+    `- Project check: \`${check.status}\``,
+    `- Trusted external review: \`${externalReviewId}\``,
+  ].join("\n");
+}
+
+/**
+ * The pre-M1 body is retained only to read an attestation created by an
+ * already-running Task before the external-review policy transition. New
+ * attestations always use the trusted-review body above.
+ */
+export function legacyApprovalAttestationBody(
   contract: ResolvedTaskContract,
   sha: string,
   check: CheckResult,

@@ -410,6 +410,22 @@ async function forgeServer(
         );
         return;
       }
+      if (method === "GET" && url.pathname === `/repos/example/${fixture.taskId}/pulls/1/reviews`) {
+        const headSha =
+          mergeCommitSha ??
+          (await git(fixture.remote, "rev-parse", `refs/heads/${deliveryBranch}`));
+        await jsonResponse(response, [
+          {
+            id: 11,
+            state: "APPROVED",
+            commit_id: headSha,
+            body: "approved by the independent reviewer",
+            performed_via_github_app: { id: 42, slug: "external-review-app" },
+            user: { type: "Bot" },
+          },
+        ]);
+        return;
+      }
       if (method === "GET" && url.pathname === `/repos/example/${fixture.taskId}/pulls/1`) {
         const headSha =
           mergeCommitSha ??
@@ -555,6 +571,8 @@ function environment(
     USINE_FORGE_PROFILE_DEFAULT_API_URL: forge.url,
     USINE_FORGE_PROFILE_DEFAULT_GIT_URL: fixture.remote,
     USINE_FORGE_PROFILE_DEFAULT_REPOSITORY: `example/${fixture.taskId}`,
+    USINE_FORGE_PROFILE_DEFAULT_EXTERNAL_REVIEW_REQUIRE_APPROVAL: "true",
+    USINE_FORGE_PROFILE_DEFAULT_EXTERNAL_REVIEW_TRUSTED_APPS: "42",
     ...(forge.pipelineConfigured
       ? { USINE_FORGE_PROFILE_DEFAULT_PIPELINE_CHECK_RUNS: JSON.stringify(["build"]) }
       : {}),
@@ -965,7 +983,7 @@ describe("server-owned delivery milestone", () => {
       expect(terminal).toMatchObject({
         state: "merged",
         candidateSha: waiting.candidateSha,
-        evidence: { implementerActivations: 1, reviewCycles: 1 },
+        evidence: { implementerActivations: 1, reviewCycles: 0 },
         delivery: {
           prNumber: 1,
           attestationId: "7",
@@ -1140,7 +1158,7 @@ describe("server-owned delivery milestone", () => {
             usage: { coverage: string };
           }>;
         };
-        expect(usage.invocations).toHaveLength(3);
+        expect(usage.invocations).toHaveLength(2);
         expect(
           usage.invocations.filter((invocation) => invocation.role === "implementer"),
         ).toHaveLength(2);
@@ -1322,7 +1340,7 @@ describe("server-owned delivery milestone", () => {
             usage: { coverage: string };
           }>;
         };
-        expect(usage.invocations).toHaveLength(3);
+        expect(usage.invocations).toHaveLength(2);
         expect(
           usage.invocations.filter((invocation) => invocation.role === "implementer"),
         ).toHaveLength(2);
@@ -1502,7 +1520,7 @@ describe("server-owned delivery milestone", () => {
         const recoveredHistory = JSON.parse(recoveredHistoryResult.stdout) as PublicHistory;
         expect(
           recoveredHistory.events.filter((event) => event.data.type === "coding_session_started"),
-        ).toHaveLength(3);
+        ).toHaveLength(2);
         expect(
           recoveredHistory.events.filter(
             (event) => event.data.type === "coding_session_interrupted",
@@ -1559,7 +1577,7 @@ describe("server-owned delivery milestone", () => {
           }>;
         };
         expect(taskUsage).toMatchObject({ coverage: "partial" });
-        expect(taskUsage.invocations).toHaveLength(3);
+        expect(taskUsage.invocations).toHaveLength(2);
         expect(taskUsage.invocations[0]).toMatchObject({
           invocationId: recoveredRun.invocationId,
           outcome: recoveredRun.outcome,
@@ -1784,12 +1802,12 @@ describe("server-owned delivery milestone", () => {
     }
   }, 60_000);
 
-  test("stops a long-running reviewer before server shutdown completes", async () => {
-    const fixtureValue = await fixture("reviewer-shutdown");
+  test("stops a long-running implementer before server shutdown completes", async () => {
+    const fixtureValue = await fixture("graceful");
     const forge = await forgeServer(fixtureValue);
     const cliPath = join(process.cwd(), "apps/cli/dist/cli.mjs");
     const server = await startServer(cliPath, fixtureValue, forge, "complete");
-    let reviewerPid: number | null = null;
+    let implementerPid: number | null = null;
     try {
       const registered = await runCli(
         cliPath,
@@ -1814,26 +1832,27 @@ describe("server-owned delivery milestone", () => {
         fixtureValue,
         forge,
         server.url,
-        (result) => result.state === "checked",
+        (result) => result.activeActivation === 1,
       );
+      await waitForMarker(join(fixtureValue.stateDirectory, "activation.marker"));
       for (let attempt = 0; attempt < 100; attempt += 1) {
         try {
-          reviewerPid = Number(
-            await readFile(join(fixtureValue.stateDirectory, "reviewer.pid"), "utf8"),
+          implementerPid = Number(
+            await readFile(join(fixtureValue.stateDirectory, "codex.pid"), "utf8"),
           );
           break;
         } catch {
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
       }
-      if (!reviewerPid) throw new Error("timed out waiting for the reviewer process");
-      expect(processAlive(reviewerPid)).toBe(true);
+      if (!implementerPid) throw new Error("timed out waiting for the implementer process");
+      expect(processAlive(implementerPid)).toBe(true);
 
       await stopServer(server);
 
-      expect(processAlive(reviewerPid)).toBe(false);
+      expect(processAlive(implementerPid)).toBe(false);
     } finally {
-      if (reviewerPid) reapFixtureProcessGroup(reviewerPid);
+      if (implementerPid) reapFixtureProcessGroup(implementerPid);
       await stopServer(server).catch(() => undefined);
       await forge.close();
     }
