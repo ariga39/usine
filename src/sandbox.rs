@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -13,6 +14,7 @@ const EXCHANGE_GUEST_DIR: &str = "/usine/exchange";
 const WORK_GUEST_DIR: &str = "/usine/work";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOVAL_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_DIAGNOSTIC_BYTES: usize = 8192;
 
 /// Resolve the `msb` executable, allowing an explicit local override.
 pub fn executable() -> String {
@@ -114,11 +116,11 @@ pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
         .arg("/bin/bash")
         .arg(script_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let child = match command.spawn() {
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             return Err(Error::unavailable(format!(
@@ -127,19 +129,32 @@ pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
             )));
         }
     };
+    let Some(stderr) = child.stderr.take() else {
+        return Err(Error::internal(format!(
+            "microsandbox {} has no captured stderr",
+            request.name
+        )));
+    };
 
-    match timeout(
-        Duration::from_secs(request.max_duration_seconds),
-        child.wait_with_output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => Ok(SandboxRun {
+    let captured = async move {
+        let (stderr, status) =
+            tokio::join!(capture_bounded(stderr, MAX_DIAGNOSTIC_BYTES), child.wait(),);
+        let (stderr, truncated) = stderr?;
+        let status = status?;
+        let mut stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
+        if truncated {
+            stderr.push('…');
+        }
+        Ok::<SandboxRun, std::io::Error>(SandboxRun {
             timed_out: false,
-            success: output.status.success(),
-            exit_code: output.status.code(),
-            stderr: truncate(String::from_utf8_lossy(&output.stderr).trim(), 8192),
-        }),
+            success: status.success(),
+            exit_code: status.code(),
+            stderr,
+        })
+    };
+
+    match timeout(Duration::from_secs(request.max_duration_seconds), captured).await {
+        Ok(Ok(run)) => Ok(run),
         Ok(Err(error)) => Err(Error::internal(format!(
             "microsandbox {} failed to run: {error}",
             request.name
@@ -154,6 +169,24 @@ pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
             ),
         }),
     }
+}
+
+async fn capture_bounded<R>(reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let read_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let mut limited = reader.take(read_limit);
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes).await?;
+    let truncated = bytes.len() > limit;
+    if truncated {
+        bytes.truncate(limit);
+    }
+    let mut rest = limited.into_inner();
+    let mut sink = tokio::io::sink();
+    tokio::io::copy(&mut rest, &mut sink).await?;
+    Ok((bytes, truncated))
 }
 
 /// Remove one exact VM. No wildcard or label sweep is used. The operation is
@@ -189,16 +222,4 @@ pub async fn remove(msb: &str, name: &str) -> Result<()> {
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::internal(format!("{} is not UTF-8", path.display())))
-}
-
-fn truncate(value: impl Into<String>, limit: usize) -> String {
-    let value = value.into();
-    if value.len() <= limit {
-        return value;
-    }
-    let mut end = limit;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &value[..end])
 }

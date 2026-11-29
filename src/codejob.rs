@@ -503,8 +503,8 @@ fn verification_script(configuration: &RepositoryConfiguration) -> String {
            index=\"$1\"\n\
            limit=\"$2\"\n\
            output=\"$USINE_EXCHANGE/results/$index.output\"\n\
-           timeout --signal=TERM --kill-after=5s \"${limit}s\" /bin/bash \"$USINE_BRIEF/check-$index.sh\" >\"$output\" 2>&1\n\
-           code=$?\n\
+           timeout --signal=TERM --kill-after=5s \"${limit}s\" /bin/bash \"$USINE_BRIEF/check-$index.sh\" 2>&1 | { head -c @EVIDENCE_LIMIT@ > \"$output\"; cat >/dev/null; }\n\
+           code=\"${PIPESTATUS[0]}\"\n\
            printf '%s\\n' \"$code\" > \"$USINE_EXCHANGE/results/$index.exit\"\n\
            return \"$code\"\n\
          }\n",
@@ -526,7 +526,7 @@ fn verification_script(configuration: &RepositoryConfiguration) -> String {
     } else {
         script.push_str("exit 0\n");
     }
-    script
+    script.replace("@EVIDENCE_LIMIT@", &MAX_STORED_OUTPUT.to_string())
 }
 
 fn timeout_seconds(timeout_ms: u64) -> u64 {
