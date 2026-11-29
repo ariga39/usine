@@ -237,8 +237,13 @@ fn enforces_single_daemon_and_recovers_stale_sockets() {
     let second_log = temporary.path().join("second-daemon.log");
     let second_file = File::create(&second_log).expect("second daemon log");
     let mut second = spawn_daemon(&state, &second_file);
-    let status = wait_for_exit(&mut second, Duration::from_secs(10))
-        .expect("a second daemon must exit instead of running");
+    let status = match wait_for_exit(&mut second, Duration::from_secs(10)) {
+        Some(status) => status,
+        None => {
+            let _ = second.kill();
+            panic!("a second daemon kept running");
+        }
+    };
     assert!(!status.success(), "a second daemon must be refused");
     assert!(
         fs::read_to_string(&second_log)
