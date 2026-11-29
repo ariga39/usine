@@ -80,7 +80,8 @@ machine-specific/private data in committed or GitHub-facing surfaces.
 - Match defenses to the local coordinator's threat model. Protect Forge
   credentials, the single-writer lease, exact-SHA evidence, independent host
   checks, and explicit merge authorization. Keep ordinary configuration reads
-  and diagnostic archives simple.
+  and diagnostic archives simple. A debug log needs a recovery protocol only if
+  a documented contract depends on recovering it.
 - Reuse the system that owns each capability. For work using `herdr-core`, use
   its terminal lifecycle and operator view. For work using `compte-rendu`,
   consume its native GitHub review evidence. Keep task state and merge authority
@@ -90,12 +91,20 @@ machine-specific/private data in committed or GitHub-facing surfaces.
   schema, cancellation model, and error format at the boundary being changed.
   Before adding a dependency, identify the code it replaces and weigh that saving
   against the integration and upgrade cost.
+- During v0.x, honor promised compatibility and preserve durable evidence. For an
+  authorized format cutover, prefer a backed-up, verified offline conversion and
+  a new migration baseline. Retire obsolete decoders and aliases once supported
+  data has moved.
+- Build new offline evaluations, benchmarks, telemetry exports, and third-party
+  bridges as tools that consume the public CLI or HTTP interface. The existing
+  PostHog observer and its SQLite acknowledgements remain governed by D-037 until
+  an authorized cutover. Give each durable fact one authoritative representation
+  so reporting can read it directly.
 - Build only the tables and states the current slice calls. Do not reserve later
   Roles, gates, Campaign facts, or recovery machinery without a caller.
-- Keep single-caller modules with their owner. Split a module when its
-  responsibilities change independently, not to match an old TypeScript layout.
-  Separate pure decisions from persistence where that makes each easier to
-  change.
+- Keep single-caller modules with their owner. Extract a crate when a dependency
+  or credential boundary requires one. Separate pure decisions from persistence
+  where that makes each easier to change.
 
 At design and PR review, ask which observable workflow improves or which
 observed failure is fixed, and which old code, dependency, compatibility branch,
@@ -113,8 +122,10 @@ cargo build --release
 ```
 
 `.github/workflows/verify.yml` keeps the existing `Verify` check name and runs
-these Rust commands on every pull request. The TypeScript tree is reference only;
-its pnpm/Vite+ checks are not part of the default CI path.
+`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and
+`cargo test --locked` on every pull request. `cargo build --release` is the local
+binary build. The TypeScript tree is reference only; its pnpm/Vite+ checks are
+not part of the default CI path.
 
 Use [codebase-design](.agents/skills/codebase-design/SKILL.md) for boundaries and
 ownership, [find-simplifications](.agents/skills/find-simplifications/SKILL.md)
