@@ -1,0 +1,629 @@
+use std::fs::{self, File};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use usine::store::DATABASE_FILE;
+
+const USINE: &str = env!("CARGO_BIN_EXE_usine");
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+struct Daemon {
+    child: Child,
+    state: PathBuf,
+    log: PathBuf,
+}
+
+impl Daemon {
+    fn start(state: &Path) -> Self {
+        let log = state.with_extension("daemon.log");
+        if let Some(parent) = log.parent() {
+            fs::create_dir_all(parent).expect("daemon log parent");
+        }
+        let log_file = File::create(&log).expect("daemon log");
+        let child = spawn_daemon(state, &log_file);
+        let mut daemon = Self {
+            child,
+            state: state.to_path_buf(),
+            log,
+        };
+        daemon.wait_until_ready();
+        daemon
+    }
+
+    fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("inspect daemon") {
+                panic!("daemon exited with {status}:\n{}", self.log_text());
+            }
+            let output = usine(&self.state, &["repository", "get", "1"])
+                .output()
+                .expect("probe daemon");
+            if output.status.success()
+                || String::from_utf8_lossy(&output.stderr).contains("does not exist")
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "daemon did not become ready:\nstdout: {}\nstderr: {}\nlog: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                    self.log_text()
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn log_text(&self) -> String {
+        fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn shutdown(mut self) -> ExitStatus {
+        self.stop_with(Signal::SIGTERM)
+    }
+
+    fn interrupt(mut self) -> ExitStatus {
+        self.stop_with(Signal::SIGINT)
+    }
+
+    fn stop_with(&mut self, signal: Signal) -> ExitStatus {
+        let pid = Pid::from_raw(i32::try_from(self.child.id()).expect("daemon pid"));
+        kill(pid, signal).expect("signal daemon");
+        match wait_for_exit(&mut self.child, Duration::from_secs(10)) {
+            Some(status) => status,
+            None => {
+                let _ = self.child.kill();
+                panic!("daemon did not stop:\n{}", self.log_text());
+            }
+        }
+    }
+
+    fn kill(mut self) -> ExitStatus {
+        self.child.kill().expect("kill daemon");
+        self.child.wait().expect("wait for killed daemon")
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_daemon(state: &Path, stderr: &File) -> Child {
+    Command::new(USINE)
+        .arg("--state-dir")
+        .arg(state)
+        .arg("daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr.try_clone().expect("clone daemon log")))
+        .spawn()
+        .expect("start usine daemon")
+}
+
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("inspect process") {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn usine(state: &Path, arguments: &[&str]) -> Command {
+    usine_in(state, None, arguments)
+}
+
+fn usine_in(state: &Path, cwd: Option<&Path>, arguments: &[&str]) -> Command {
+    let mut command = Command::new(USINE);
+    command.arg("--state-dir").arg(state).args(arguments);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command
+}
+
+fn run_json(state: &Path, arguments: &[&str]) -> Value {
+    run_json_in(state, None, arguments)
+}
+
+fn run_json_in(state: &Path, cwd: Option<&Path>, arguments: &[&str]) -> Value {
+    success(usine_in(state, cwd, arguments).output().expect("run usine"))
+}
+
+fn success(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "usine failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "usine did not return JSON: {error}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn failure(output: Output) -> String {
+    assert!(
+        !output.status.success(),
+        "usine unexpectedly succeeded\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn state_directory(temporary: &TempDir) -> PathBuf {
+    let state = temporary.path().join("state");
+    fs::create_dir_all(&state).expect("state directory");
+    state
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path)
+        .expect("path metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+fn git(path: &Path, arguments: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(arguments)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn init_repository(path: &Path) {
+    fs::create_dir_all(path).expect("repository directory");
+    git(path, &["init", "-q"]);
+    fs::write(path.join("README.md"), "usine\n").expect("repository file");
+    git(path, &["add", "."]);
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Usine Test",
+            "-c",
+            "user.email=usine@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+}
+
+#[test]
+fn enforces_single_daemon_and_recovers_stale_sockets() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let socket = state.join("usine.sock");
+
+    let stale = UnixListener::bind(&socket).expect("stale socket");
+    drop(stale);
+    assert!(socket.exists(), "the stale socket must remain on disk");
+
+    let daemon = Daemon::start(&state);
+    let metadata = fs::symlink_metadata(&socket).expect("socket metadata");
+    assert!(metadata.file_type().is_socket());
+    assert_eq!(mode(&socket), 0o600);
+
+    let second_log = temporary.path().join("second-daemon.log");
+    let second_file = File::create(&second_log).expect("second daemon log");
+    let mut second = spawn_daemon(&state, &second_file);
+    let status = wait_for_exit(&mut second, Duration::from_secs(10))
+        .expect("a second daemon must exit instead of running");
+    assert!(!status.success(), "a second daemon must be refused");
+    assert!(
+        fs::read_to_string(&second_log)
+            .expect("second daemon log")
+            .contains("already running"),
+        "{}",
+        fs::read_to_string(&second_log).expect("second daemon log")
+    );
+
+    let probe = failure(
+        usine(&state, &["task", "get", "1"])
+            .output()
+            .expect("probe"),
+    );
+    assert!(probe.contains("task 1 does not exist"), "{probe}");
+
+    let status = daemon.shutdown();
+    assert!(
+        status.success(),
+        "SIGTERM must shut the daemon down cleanly"
+    );
+    assert!(!socket.exists(), "clean shutdown removes the socket");
+
+    let daemon = Daemon::start(&state);
+    let status = daemon.kill();
+    assert!(!status.success(), "SIGKILL terminates the daemon");
+    assert!(socket.exists(), "SIGKILL leaves a stale socket");
+
+    let daemon = Daemon::start(&state);
+    let probe = failure(
+        usine(&state, &["task", "get", "1"])
+            .output()
+            .expect("probe"),
+    );
+    assert!(probe.contains("task 1 does not exist"), "{probe}");
+    assert!(
+        daemon.interrupt().success(),
+        "SIGINT must shut the daemon down cleanly"
+    );
+    assert!(!socket.exists(), "clean shutdown removes the socket");
+}
+
+#[test]
+fn creates_private_state_and_preserves_an_existing_directory_mode() {
+    let temporary = TempDir::new().expect("temp directory");
+    let created = temporary.path().join("nested").join("state");
+    let daemon = Daemon::start(&created);
+    assert_eq!(mode(&created), 0o700);
+    assert_eq!(mode(&created.join("usine.sock")), 0o600);
+    assert_eq!(mode(&created.join(DATABASE_FILE)), 0o600);
+    assert!(daemon.shutdown().success());
+
+    let existing = temporary.path().join("existing");
+    fs::create_dir_all(&existing).expect("existing state directory");
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o755))
+        .expect("permissive state directory");
+    let daemon = Daemon::start(&existing);
+    assert_eq!(
+        mode(&existing),
+        0o755,
+        "the daemon must not take over the supplied directory"
+    );
+    assert_eq!(mode(&existing.join("usine.sock")), 0o600);
+    let database = existing.join(DATABASE_FILE);
+    assert_eq!(mode(&database), 0o600);
+    assert!(daemon.shutdown().success());
+
+    fs::set_permissions(&database, fs::Permissions::from_mode(0o644))
+        .expect("widen database permissions");
+    let daemon = Daemon::start(&existing);
+    assert_eq!(
+        mode(&database),
+        0o600,
+        "restart must restore private database permissions"
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn linked_worktrees_share_one_repository_identity() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let main = temporary.path().join("main");
+    let linked = temporary.path().join("linked");
+    let other = temporary.path().join("other");
+    init_repository(&main);
+    init_repository(&other);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().expect("UTF-8 worktree path"),
+            "HEAD",
+        ],
+    );
+
+    let daemon = Daemon::start(&state);
+    let main_repository = run_json_in(
+        &state,
+        Some(temporary.path()),
+        &["repository", "register", "main"],
+    );
+    let linked_repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            linked.to_str().expect("UTF-8 worktree path"),
+        ],
+    );
+    assert_eq!(main_repository["id"], linked_repository["id"]);
+    assert_eq!(
+        main_repository["common_dir"],
+        linked_repository["common_dir"]
+    );
+
+    let other_repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            other.to_str().expect("UTF-8 other path"),
+        ],
+    );
+    assert_ne!(main_repository["id"], other_repository["id"]);
+
+    let id = main_repository["id"]
+        .as_i64()
+        .expect("repository identifier")
+        .to_string();
+    assert_eq!(
+        run_json(&state, &["repository", "get", &id]),
+        main_repository
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn admits_cancels_and_persists_tasks_across_restart() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json_in(
+        &state,
+        Some(temporary.path()),
+        &["repository", "register", "repository"],
+    );
+    let repository_id = repository["id"]
+        .as_i64()
+        .expect("repository identifier")
+        .to_string();
+
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            SHA,
+            "--acceptance",
+            "build passes",
+            "--acceptance",
+            "tests pass",
+        ],
+    );
+    assert_eq!(task["status"], "admitted");
+    assert_eq!(task["base_sha"], SHA);
+    assert_eq!(task["acceptance"], json!(["build passes", "tests pass"]));
+    let task_id = task["id"].as_i64().expect("task identifier").to_string();
+    assert_eq!(run_json(&state, &["task", "get", &task_id]), task);
+
+    let without_acceptance = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            SHA,
+        ],
+    );
+    assert_eq!(without_acceptance["acceptance"], json!([]));
+    assert_eq!(without_acceptance["status"], "admitted");
+    let second_id = without_acceptance["id"]
+        .as_i64()
+        .expect("task identifier")
+        .to_string();
+
+    let invalid_shas = [
+        SHA[..39].to_owned(),
+        format!("{SHA}0"),
+        SHA.to_uppercase(),
+        format!("g{}", &SHA[1..]),
+        format!(" {SHA} "),
+        String::new(),
+    ];
+    for invalid in invalid_shas {
+        let stderr = failure(
+            usine(
+                &state,
+                &[
+                    "task",
+                    "admit",
+                    "--repository",
+                    &repository_id,
+                    "--base-sha",
+                    &invalid,
+                ],
+            )
+            .output()
+            .expect("run usine"),
+        );
+        assert!(
+            stderr.contains("lowercase hexadecimal"),
+            "{invalid:?}: {stderr}"
+        );
+    }
+
+    for blank in ["", "   "] {
+        let stderr = failure(
+            usine(
+                &state,
+                &[
+                    "task",
+                    "admit",
+                    "--repository",
+                    &repository_id,
+                    "--base-sha",
+                    SHA,
+                    "--acceptance",
+                    blank,
+                ],
+            )
+            .output()
+            .expect("run usine"),
+        );
+        assert!(
+            stderr.contains("acceptance items must not be empty"),
+            "{blank:?}: {stderr}"
+        );
+    }
+
+    let cancelled = run_json(&state, &["task", "cancel", &task_id]);
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(
+        cancelled["acceptance"],
+        json!(["build passes", "tests pass"])
+    );
+    assert_eq!(run_json(&state, &["task", "get", &task_id]), cancelled);
+
+    let stderr = failure(
+        usine(&state, &["task", "cancel", &task_id])
+            .output()
+            .expect("run usine"),
+    );
+    assert!(stderr.contains("already cancelled"), "{stderr}");
+
+    assert!(daemon.shutdown().success());
+    let daemon = Daemon::start(&state);
+
+    assert_eq!(run_json(&state, &["task", "get", &task_id]), cancelled);
+    assert_eq!(
+        run_json(&state, &["task", "get", &second_id])["status"],
+        "admitted"
+    );
+    assert_eq!(
+        run_json(&state, &["repository", "get", &repository_id]),
+        repository
+    );
+    assert!(state.join(DATABASE_FILE).is_file());
+    assert!(!state.join("usine.sqlite").exists());
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn never_touches_the_legacy_typescript_database() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let legacy = state.join("usine.sqlite");
+    fs::write(&legacy, b"legacy-typescript-database").expect("legacy database");
+
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let repository_id = repository["id"]
+        .as_i64()
+        .expect("repository identifier")
+        .to_string();
+    run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            SHA,
+        ],
+    );
+
+    assert_eq!(
+        fs::read(&legacy).expect("legacy database remains"),
+        b"legacy-typescript-database"
+    );
+    assert!(state.join(DATABASE_FILE).is_file());
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn parses_every_normal_cli_invocation() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = temporary.path().join("state");
+    let repository_path = temporary.path().to_str().expect("UTF-8 path");
+
+    for arguments in [
+        &["--help"][..],
+        &["--version"][..],
+        &["repository", "--help"][..],
+        &["repository", "register", "--help"][..],
+        &["repository", "get", "--help"][..],
+        &["task", "--help"][..],
+        &["task", "admit", "--help"][..],
+        &["task", "get", "--help"][..],
+        &["task", "cancel", "--help"][..],
+    ] {
+        let output = usine(&state, arguments).output().expect("run usine");
+        assert!(
+            output.status.success(),
+            "{arguments:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    for arguments in [
+        &["repository", "register", repository_path][..],
+        &["repository", "get", "1"][..],
+        &[
+            "task",
+            "admit",
+            "--repository",
+            "1",
+            "--base-sha",
+            SHA,
+            "--acceptance",
+            "build passes",
+        ][..],
+        &["task", "admit", "--repository", "1", "--base-sha", SHA][..],
+        &["task", "get", "1"][..],
+        &["task", "cancel", "1"][..],
+    ] {
+        let stderr = failure(usine(&state, arguments).output().expect("run usine"));
+        assert!(
+            stderr.contains("usine daemon is not running"),
+            "{arguments:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn cli_fails_fast_without_a_running_daemon() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = temporary.path().join("state");
+
+    let stderr = failure(
+        usine(&state, &["repository", "get", "1"])
+            .output()
+            .expect("run usine"),
+    );
+    assert!(stderr.contains("usine daemon is not running"), "{stderr}");
+    assert!(!state.exists(), "the client must not create state");
+}
