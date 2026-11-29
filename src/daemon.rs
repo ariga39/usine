@@ -1,0 +1,288 @@
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path as RoutePath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use fs2::FileExt;
+use rusqlite::Connection;
+use serde::Deserialize;
+use tokio::net::{UnixListener, UnixSocket};
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::error::{Error, Result};
+use crate::git;
+use crate::store::{self, Repository, Task};
+
+pub const LOCK_FILE: &str = "usine.lock";
+pub const SOCKET_FILE: &str = "usine.sock";
+
+/// Run the daemon until `SIGINT` or `SIGTERM` requests a clean shutdown.
+pub async fn run(state_dir: PathBuf) -> Result<()> {
+    prepare_state_directory(&state_dir)?;
+    let _lock = acquire_lock(&state_dir)?;
+
+    let connection = Arc::new(Mutex::new(store::open(&state_dir)?));
+    let socket_path = state_dir.join(SOCKET_FILE);
+    remove_stale_socket(&socket_path)?;
+
+    let socket = UnixSocket::new_stream()
+        .map_err(|error| Error::internal(format!("cannot create socket: {error}")))?;
+    socket.bind(&socket_path).map_err(|error| {
+        Error::internal(format!(
+            "cannot bind socket {}: {error}",
+            socket_path.display()
+        ))
+    })?;
+    let socket_guard = SocketFile::remove_on_drop(&socket_path);
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+        Error::internal(format!(
+            "cannot restrict socket {}: {error}",
+            socket_path.display()
+        ))
+    })?;
+    let listener = socket.listen(128).map_err(|error| {
+        Error::internal(format!(
+            "cannot listen on socket {}: {error}",
+            socket_path.display()
+        ))
+    })?;
+
+    let result = serve(listener, router(AppState { connection })).await;
+    drop(socket_guard);
+    result
+}
+
+fn prepare_state_directory(state_dir: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(state_dir)
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot create state directory {}: {error}",
+                state_dir.display()
+            ))
+        })?;
+    let metadata = fs::metadata(state_dir).map_err(|error| {
+        Error::internal(format!(
+            "cannot inspect state directory {}: {error}",
+            state_dir.display()
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(Error::invalid(format!(
+            "{} is not a state directory",
+            state_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Take the process-wide state-directory lock before touching any other file.
+fn acquire_lock(state_dir: &Path) -> Result<fs::File> {
+    let lock_path = state_dir.join(LOCK_FILE);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|error| {
+            Error::internal(format!("cannot open lock {}: {error}", lock_path.display()))
+        })?;
+
+    FileExt::try_lock_exclusive(&lock).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            Error::conflict(format!(
+                "another usine daemon is already running for {}",
+                state_dir.display()
+            ))
+        } else {
+            Error::internal(format!("cannot lock {}: {error}", lock_path.display()))
+        }
+    })?;
+
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+        Error::internal(format!(
+            "cannot restrict lock {}: {error}",
+            lock_path.display()
+        ))
+    })?;
+    Ok(lock)
+}
+
+/// Remove a socket left behind by a dead daemon without deleting other files.
+fn remove_stale_socket(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            fs::remove_file(path).map_err(|error| {
+                Error::internal(format!(
+                    "cannot remove stale socket {}: {error}",
+                    path.display()
+                ))
+            })
+        }
+        Ok(_) => Err(Error::conflict(format!(
+            "{} exists and is not a socket",
+            path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::internal(format!(
+            "cannot inspect socket {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+struct SocketFile {
+    path: PathBuf,
+}
+
+impl SocketFile {
+    fn remove_on_drop(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    connection: Arc<Mutex<Connection>>,
+}
+
+impl AppState {
+    fn with<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| Error::internal("database lock is poisoned"))?;
+        operation(&connection)
+    }
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/repositories", post(register_repository))
+        .route("/repositories/{id}", get(get_repository))
+        .route("/tasks", post(admit_task))
+        .route("/tasks/{id}", get(get_task))
+        .route("/tasks/{id}/cancel", post(cancel_task))
+        .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct RegisterRepository {
+    path: String,
+}
+
+async fn register_repository(
+    State(state): State<AppState>,
+    Json(input): Json<RegisterRepository>,
+) -> std::result::Result<Json<Repository>, Error> {
+    let common_dir = git::common_dir(Path::new(&input.path)).await?;
+    Ok(Json(state.with(|connection| {
+        store::register_repository(connection, &common_dir)
+    })?))
+}
+
+async fn get_repository(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<Repository>, Error> {
+    Ok(Json(state.with(|connection| {
+        store::get_repository(connection, id)
+    })?))
+}
+
+#[derive(Deserialize)]
+struct AdmitTask {
+    repository_id: i64,
+    base_sha: String,
+    #[serde(default)]
+    acceptance: Vec<String>,
+}
+
+async fn admit_task(
+    State(state): State<AppState>,
+    Json(input): Json<AdmitTask>,
+) -> std::result::Result<Json<Task>, Error> {
+    Ok(Json(state.with(|connection| {
+        store::admit_task(
+            connection,
+            input.repository_id,
+            &input.base_sha,
+            input.acceptance,
+        )
+    })?))
+}
+
+async fn get_task(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<Task>, Error> {
+    Ok(Json(
+        state.with(|connection| store::get_task(connection, id))?,
+    ))
+}
+
+async fn cancel_task(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<Task>, Error> {
+    Ok(Json(
+        state.with(|connection| store::cancel_task(connection, id))?,
+    ))
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            Self::Invalid(_) => StatusCode::BAD_REQUEST,
+            Self::NotFound(_) => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal(_) | Self::Io(_) | Self::Database(_) | Self::Json(_) | Self::Http(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        let body = Json(serde_json::json!({
+            "error": {
+                "code": self.code(),
+                "message": self.to_string(),
+            }
+        }));
+        (status, body).into_response()
+    }
+}
+
+async fn serve(listener: UnixListener, router: Router) -> Result<()> {
+    let mut interrupt = signal(SignalKind::interrupt())
+        .map_err(|error| Error::internal(format!("cannot listen for SIGINT: {error}")))?;
+    let mut terminate = signal(SignalKind::terminate())
+        .map_err(|error| Error::internal(format!("cannot listen for SIGTERM: {error}")))?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    };
+
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|error| Error::internal(format!("daemon server failed: {error}")))
+}
