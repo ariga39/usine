@@ -178,10 +178,8 @@ impl Engine {
             }
         }
 
-        if run.launched {
-            if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
-                failure = Some(join_failure(failure, format!("{error}")));
-            }
+        if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
+            failure = Some(join_failure(failure, format!("{error}")));
         }
         if let Err(error) = remove_directory(&implementer_dir).await {
             failure = Some(join_failure(failure, format!("{error}")));
@@ -244,10 +242,8 @@ impl Engine {
 
         let checks = read_checks(configuration, &verifier_exchange).await;
         let mut failure = None;
-        if run.launched {
-            if let Err(error) = sandbox::remove(&self.msb, &job.verifier_vm).await {
-                failure = Some(join_failure(failure, format!("{error}")));
-            }
+        if let Err(error) = sandbox::remove(&self.msb, &job.verifier_vm).await {
+            failure = Some(join_failure(failure, format!("{error}")));
         }
         if let Err(error) = remove_directory(&run_dir).await {
             failure = Some(join_failure(failure, format!("{error}")));
