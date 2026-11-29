@@ -15,9 +15,11 @@ use serde::Deserialize;
 use tokio::net::{UnixListener, UnixSocket};
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::codejob::{Engine, RunOutcome};
 use crate::error::{Error, Result};
 use crate::git;
-use crate::store::{self, Repository, Task};
+use crate::sandbox;
+use crate::store::{self, CodeJob, Repository, RepositoryConfiguration, Task};
 
 pub const LOCK_FILE: &str = "usine.lock";
 pub const SOCKET_FILE: &str = "usine.sock";
@@ -25,9 +27,20 @@ pub const SOCKET_FILE: &str = "usine.sock";
 /// Run the daemon until `SIGINT` or `SIGTERM` requests a clean shutdown.
 pub async fn run(state_dir: PathBuf) -> Result<()> {
     prepare_state_directory(&state_dir)?;
+    let state_dir = fs::canonicalize(&state_dir).map_err(|error| {
+        Error::internal(format!(
+            "cannot resolve state directory {}: {error}",
+            state_dir.display()
+        ))
+    })?;
     let _lock = acquire_lock(&state_dir)?;
 
     let connection = Arc::new(Mutex::new(store::open(&state_dir)?));
+    let engine = Arc::new(Engine::new(
+        state_dir.clone(),
+        connection,
+        sandbox::executable(),
+    )?);
     let socket_path = state_dir.join(SOCKET_FILE);
     remove_stale_socket(&socket_path)?;
 
@@ -53,7 +66,7 @@ pub async fn run(state_dir: PathBuf) -> Result<()> {
         ))
     })?;
 
-    let result = serve(listener, router(AppState { connection })).await;
+    let result = serve(listener, router(AppState { engine })).await;
     drop(socket_guard);
     result
 }
@@ -161,16 +174,12 @@ impl Drop for SocketFile {
 
 #[derive(Clone)]
 struct AppState {
-    connection: Arc<Mutex<Connection>>,
+    engine: Arc<Engine>,
 }
 
 impl AppState {
     fn with<T>(&self, operation: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|_| Error::internal("database lock is poisoned"))?;
-        operation(&mut connection)
+        self.engine.with(operation)
     }
 }
 
@@ -178,9 +187,15 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/repositories", post(register_repository))
         .route("/repositories/{id}", get(get_repository))
+        .route(
+            "/repositories/{id}/configuration",
+            get(get_repository_configuration).post(set_repository_configuration),
+        )
         .route("/tasks", post(admit_task))
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/cancel", post(cancel_task))
+        .route("/tasks/{id}/run", post(run_task))
+        .route("/jobs/{id}", get(get_code_job))
         .with_state(state)
 }
 
@@ -205,6 +220,30 @@ async fn get_repository(
 ) -> std::result::Result<Json<Repository>, Error> {
     Ok(Json(state.with(|connection| {
         store::get_repository(connection, id)
+    })?))
+}
+
+async fn get_repository_configuration(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<RepositoryConfiguration>, Error> {
+    state
+        .with(|connection| store::get_repository_configuration(connection, id))?
+        .map(Json)
+        .ok_or_else(|| {
+            Error::not_found(format!(
+                "repository {id} has no sandbox/check configuration"
+            ))
+        })
+}
+
+async fn set_repository_configuration(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    Json(configuration): Json<RepositoryConfiguration>,
+) -> std::result::Result<Json<RepositoryConfiguration>, Error> {
+    Ok(Json(state.with(|connection| {
+        store::set_repository_configuration(connection, id, &configuration)
     })?))
 }
 
@@ -245,6 +284,22 @@ async fn cancel_task(
 ) -> std::result::Result<Json<Task>, Error> {
     Ok(Json(
         state.with(|connection| store::cancel_task(connection, id))?,
+    ))
+}
+
+async fn run_task(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<RunOutcome>, Error> {
+    Ok(Json(state.engine.run(id).await?))
+}
+
+async fn get_code_job(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<CodeJob>, Error> {
+    Ok(Json(
+        state.with(|connection| store::get_code_job(connection, id))?,
     ))
 }
 

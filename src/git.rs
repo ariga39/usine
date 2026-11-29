@@ -1,8 +1,12 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::error::{Error, Result};
+
+const EXACT_SHA_LENGTH: usize = 40;
 
 /// Resolve the canonical common Git directory for a path inside a worktree.
 ///
@@ -57,4 +61,251 @@ pub async fn common_dir(path: &Path) -> Result<String> {
         .to_str()
         .map(str::to_owned)
         .ok_or_else(|| Error::invalid("repository common directory is not UTF-8"))
+}
+
+/// Namespace pinned candidates by the state directory that produced them.
+pub fn state_namespace(state_dir: &Path) -> Result<String> {
+    let bytes = state_dir
+        .to_str()
+        .ok_or_else(|| Error::invalid("state directory is not UTF-8"))?;
+    let digest = Sha256::digest(bytes.as_bytes());
+    Ok(format!("{digest:x}"))
+}
+
+pub fn source_export_ref(namespace: &str, job_id: i64) -> String {
+    format!("refs/usine/{namespace}/exports/{job_id}")
+}
+
+pub fn candidate_ref(namespace: &str, job_id: i64) -> String {
+    format!("refs/usine/{namespace}/activations/{job_id}")
+}
+
+/// Return whether `sha` names a commit in the repository.
+pub async fn commit_exists(common_dir: &str, sha: &str) -> Result<bool> {
+    let output = git(
+        common_dir,
+        &["cat-file", "-e", &format!("{sha}^{{commit}}")],
+    )
+    .await?;
+    Ok(output.status.success())
+}
+
+/// Export one commit as a bundle using a private, temporary ref.
+///
+/// A raw object name alone is not enough for `git bundle create`; the private
+/// ref names the exact exported commit and is removed before returning. The
+/// shared `FETCH_HEAD` is never touched.
+pub async fn export_bundle(
+    common_dir: &str,
+    sha: &str,
+    temporary_ref: &str,
+    bundle: &Path,
+) -> Result<()> {
+    if let Some(parent) = bundle.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let bundle_text = path_text(bundle)?;
+    update_ref(common_dir, temporary_ref, Some(sha)).await?;
+    let output = git(
+        common_dir,
+        &["bundle", "create", bundle_text, temporary_ref],
+    )
+    .await;
+    let cleanup = update_ref(common_dir, temporary_ref, None).await;
+    let output = output?;
+    if !output.status.success() {
+        return Err(Error::internal(format!(
+            "cannot export source bundle: {}",
+            stderr(&output)
+        )));
+    }
+    cleanup?;
+    Ok(())
+}
+
+/// Export an existing private ref as a bundle for a fresh verification VM.
+pub async fn export_ref_bundle(common_dir: &str, reference: &str, bundle: &Path) -> Result<()> {
+    if let Some(parent) = bundle.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let bundle_text = path_text(bundle)?;
+    let output = git(common_dir, &["bundle", "create", bundle_text, reference]).await?;
+    if !output.status.success() {
+        return Err(Error::internal(format!(
+            "cannot export verification bundle: {}",
+            stderr(&output)
+        )));
+    }
+    Ok(())
+}
+
+/// Read the single advertised head of a candidate bundle.
+pub async fn bundle_head(bundle: &Path) -> Result<String> {
+    let output = Command::new("git")
+        .args(["bundle", "list-heads"])
+        .arg(bundle)
+        .output()
+        .await
+        .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+    if !output.status.success() {
+        return Err(Error::invalid(format!(
+            "candidate bundle is not readable: {}",
+            stderr(&output)
+        )));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| Error::invalid("candidate bundle advertised a non-UTF-8 head"))?;
+    let heads = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    if heads.len() != 1 {
+        return Err(Error::invalid(format!(
+            "candidate bundle must advertise exactly one commit, found {}",
+            heads.len()
+        )));
+    }
+    let sha = heads[0]
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| Error::invalid("candidate bundle advertised no commit"))?;
+    if !is_exact_sha(sha) {
+        return Err(Error::invalid(
+            "candidate bundle advertised an invalid commit name",
+        ));
+    }
+    Ok(sha.to_owned())
+}
+
+/// Fetch a bundle directly into a private ref without writing `FETCH_HEAD`.
+pub async fn import_bundle(
+    common_dir: &str,
+    bundle: &Path,
+    sha: &str,
+    destination: &str,
+) -> Result<()> {
+    let bundle_text = path_text(bundle)?;
+    let refspec = format!("+{sha}:{destination}");
+    let output = git(
+        common_dir,
+        &[
+            "fetch",
+            "--no-write-fetch-head",
+            "--no-tags",
+            "--no-recurse-submodules",
+            bundle_text,
+            &refspec,
+        ],
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(Error::invalid(format!(
+            "candidate bundle cannot be imported: {}",
+            stderr(&output)
+        )));
+    }
+    let imported = rev_parse(common_dir, destination).await?;
+    if imported != sha {
+        return Err(Error::invalid(
+            "candidate bundle imported a different commit than it advertised",
+        ));
+    }
+    Ok(())
+}
+
+/// Delete one private ref after a rejected candidate.
+pub async fn delete_ref(common_dir: &str, reference: &str) -> Result<()> {
+    update_ref(common_dir, reference, None).await
+}
+
+/// Return whether `ancestor` is a strict ancestor of `descendant`.
+pub async fn is_strict_ancestor(
+    common_dir: &str,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool> {
+    let output = git(
+        common_dir,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
+    .await?;
+    match output.status.code() {
+        Some(0) => Ok(ancestor != descendant),
+        Some(1) => Ok(false),
+        _ => Err(Error::internal(format!(
+            "cannot inspect candidate ancestry: {}",
+            stderr(&output)
+        ))),
+    }
+}
+
+pub async fn rev_parse(common_dir: &str, reference: &str) -> Result<String> {
+    let output = git(common_dir, &["rev-parse", "--verify", reference]).await?;
+    if !output.status.success() {
+        return Err(Error::internal(format!(
+            "cannot resolve {reference}: {}",
+            stderr(&output)
+        )));
+    }
+    let sha = String::from_utf8(output.stdout)
+        .map_err(|_| Error::internal("git returned a non-UTF-8 object name"))?
+        .trim()
+        .to_owned();
+    if !is_exact_sha(&sha) {
+        return Err(Error::internal("git returned an invalid object name"));
+    }
+    Ok(sha)
+}
+
+async fn update_ref(common_dir: &str, reference: &str, value: Option<&str>) -> Result<()> {
+    let mut arguments = vec!["update-ref"];
+    match value {
+        Some(value) => {
+            arguments.push(reference);
+            arguments.push(value);
+        }
+        None => {
+            arguments.push("-d");
+            arguments.push(reference);
+        }
+    }
+    let output = git(common_dir, &arguments).await?;
+    if !output.status.success() {
+        return Err(Error::internal(format!(
+            "cannot update private ref {reference}: {}",
+            stderr(&output)
+        )));
+    }
+    Ok(())
+}
+
+async fn git(common_dir: &str, arguments: &[&str]) -> Result<Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(common_dir)
+        .args(arguments)
+        .output()
+        .await
+        .map_err(|error| Error::internal(format!("cannot run git: {error}")))
+}
+
+fn path_text(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| Error::internal(format!("{} is not UTF-8", path.display())))
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+fn is_exact_sha(value: &str) -> bool {
+    value.len() == EXACT_SHA_LENGTH
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Resolve the directory that holds one job's exchange data.
+pub fn run_directory(state_dir: &Path, job_id: i64) -> PathBuf {
+    state_dir.join("runs").join(job_id.to_string())
 }
