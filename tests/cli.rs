@@ -340,6 +340,32 @@ fn refuses_a_symlink_alias_to_the_legacy_database_without_modifying_it() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn refuses_a_dangling_database_symlink_without_creating_its_target() {
+    let harness = Harness::new();
+    let target = harness.root().join("missing/usine-v2.sqlite3");
+    let alias = harness.root().join("dangling.sqlite3");
+    std::os::unix::fs::symlink(Path::new("missing/usine-v2.sqlite3"), &alias)
+        .expect("dangling symlink");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
+        .arg("--db")
+        .arg(&alias)
+        .args(["repository", "list"])
+        .output()
+        .expect("run usine");
+    assert_failure_code(&output, "io_error");
+    assert!(!target.exists());
+    assert!(!target.parent().expect("target parent").exists());
+    assert!(
+        fs::symlink_metadata(&alias)
+            .expect("alias metadata")
+            .file_type()
+            .is_symlink()
+    );
+}
+
 #[test]
 fn clap_parse_errors_are_not_json() {
     let output = Command::new(env!("CARGO_BIN_EXE_usine"))

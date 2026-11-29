@@ -25,12 +25,13 @@ The Rust database is a different file from the TypeScript `usine.sqlite`:
 | Default | `$XDG_STATE_HOME/usine-v2/usine-v2.sqlite3`, or `$HOME/.local/state/usine-v2/usine-v2.sqlite3`. |
 
 `usine.sqlite` is rejected with `legacy_database_path` before the file is
-opened, including a symlink whose target resolves to that file name.
-`USINE_STATE_DIR` is not read. An existing database with foreign tables or a
-newer schema version is inspected read-only and rejected with
-`unrecognized_database` or `database_version` before a writable open. A rejected
-database keeps its bytes and journal mode; the binary does not change journal
-mode.
+opened, including a symlink whose target resolves to that file name. A symlink
+with a missing target is rejected with `io_error` rather than followed. A new
+database path may be absent; only a symlink with a missing target is refused.
+`USINE_STATE_DIR` is not read. An existing database with foreign tables or a newer schema version is
+inspected read-only and rejected with `unrecognized_database` or
+`database_version` before a writable open. A rejected database keeps its bytes
+and journal mode; the binary does not change journal mode.
 
 Use a separate database for experiments:
 

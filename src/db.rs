@@ -103,49 +103,38 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-/// Reject the TypeScript file name and symlink aliases that resolve to it
-/// before SQLite sees the path.
+/// Reject the TypeScript file name and symlink aliases before SQLite sees the
+/// path. A symlink with a missing target is rejected rather than followed, so
+/// opening a database cannot create that target.
 fn guard_database_path(path: &Path) -> Result<()> {
     validate_rust_database_path(path)?;
 
-    let mut candidate = path.to_path_buf();
-    for _ in 0..16 {
-        let metadata = match fs::symlink_metadata(&candidate) {
-            Ok(metadata) => metadata,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => break,
-            Err(source) => {
-                return Err(Error::Io {
-                    action: "inspect database path",
-                    path: candidate,
+    match fs::canonicalize(path) {
+        Ok(resolved) => validate_rust_database_path(&resolved),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::Io {
+                    action: "resolve database symlink",
+                    path: path.to_path_buf(),
                     source,
-                });
+                }),
+                Ok(_) => Ok(()),
+                Err(metadata_source) if metadata_source.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(())
+                }
+                Err(metadata_source) => Err(Error::Io {
+                    action: "inspect database path",
+                    path: path.to_path_buf(),
+                    source: metadata_source,
+                }),
             }
-        };
-        if !metadata.file_type().is_symlink() {
-            break;
         }
-        let target = fs::read_link(&candidate).map_err(|source| Error::Io {
-            action: "resolve database symlink",
-            path: candidate.clone(),
+        Err(source) => Err(Error::Io {
+            action: "resolve database path",
+            path: path.to_path_buf(),
             source,
-        })?;
-        let parent = candidate
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .to_path_buf();
-        candidate = if target.is_absolute() {
-            target
-        } else {
-            parent.join(target)
-        };
-        validate_rust_database_path(&candidate)?;
+        }),
     }
-
-    if let Ok(resolved) = fs::canonicalize(&candidate) {
-        validate_rust_database_path(&resolved)?;
-    }
-    Ok(())
 }
 
 /// Inspect an existing file without write access. A foreign or newer database
