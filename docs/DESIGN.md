@@ -74,8 +74,8 @@ Candidate, runs the Repository `projectCheck`, runs `acceptanceChecks` only afte
 the project check passes, reads check logs through a capped byte limit, stores
 bounded outputs, and verifies `HEAD` and tracked files against the Candidate
 between commands so later checks cannot consume earlier tracked changes. It then
-removes the checkout. A timed-out check's process group is
-stopped before checkout removal. Failed
+removes the checkout. A timed-out or normally exited check's
+process group is reclaimed before the next check or checkout removal. Failed
 checks leave the Task at `candidate`; passed checks move it to `checked`.
 A settle that loses the activation-state recheck does not touch the terminal or
 worktree. Failed `hc` cleanup leaves the activation and worktree recoverable;

@@ -81,7 +81,7 @@ pub enum TaskCommand {
     Settle {
         /// Durable Task identifier.
         task_id: String,
-        /// Overall wait limit in seconds.
+        /// Seconds to wait for the Implementer to stop; host checks use their registered timeoutMs.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
     },

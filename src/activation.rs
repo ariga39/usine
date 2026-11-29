@@ -332,7 +332,6 @@ pub fn settle(
                         Some("activation_timeout"),
                         None,
                     )?;
-                    workspace::cleanup_worktree(repository_path, Path::new(&activation.worktree))?;
                     return Err(Error::ActivationTimeout {
                         task_id: task_id.to_owned(),
                         seconds: timeout_seconds.unwrap_or(0),

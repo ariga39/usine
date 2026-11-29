@@ -678,6 +678,59 @@ fn stale_settle_and_failed_terminal_cleanup_preserve_the_worktree() {
 }
 
 #[test]
+fn settle_timeout_records_timed_out_and_preserves_the_dirty_worktree() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "LEAVE_DIRTY");
+    fs::write(harness.hc_state.join("run-hold"), "hold").expect("hold terminal");
+
+    let activated = harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let worktree = PathBuf::from(
+        activated["activation"]["worktree"]
+            .as_str()
+            .expect("worktree"),
+    );
+    assert!(worktree.join("agent-output.txt").exists());
+
+    let output = harness.run(&["--json", "task", "settle", "task-1", "--timeout", "1"]);
+    assert_failure_code(&output, "activation_timeout");
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["activation"]["status"], "timed_out");
+    assert!(
+        worktree.join("agent-output.txt").exists(),
+        "timed-out worktree was removed before explicit cancellation"
+    );
+    assert!(
+        !harness
+            .activation_state(&harness.terminal("task-1", 1))
+            .exists()
+    );
+    harness.run_json(&["--json", "task", "cancel", "task-1"]);
+    assert!(!worktree.exists());
+}
+
+#[test]
+fn normal_check_exit_reclaims_background_process_group() {
+    let harness = Harness::new();
+    harness.register(
+        "(sleep 1; printf late > \"$HOME/normal-check-leak.txt\") & test -f agent-output.txt",
+    );
+    harness.submit("task-1", "Create the implementation output and commit it.");
+    harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let settled = harness.run_json(&["--json", "task", "settle", "task-1"]);
+    assert_eq!(settled["status"], "checked");
+
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(
+        !harness
+            .check_home("task-1", 1)
+            .join("normal-check-leak.txt")
+            .exists(),
+        "a normally exited check left its process group running"
+    );
+}
+
+#[test]
 fn cleanup_leaves_an_unregistered_directory_untouched() {
     let harness = Harness::new();
     let unowned = harness.state_dir.join("unowned");
@@ -993,7 +1046,9 @@ run)
   ( cd "$cwd" && "$@" ) > "$dir/output" 2>&1
   code=$?
   printf '%s' "$code" > "$dir/exit"
-  : > "$dir/finished"
+  if [ ! -f "$state/run-hold" ]; then
+    : > "$dir/finished"
+  fi
   printf '{"address":"t1","agent":"fake","cwd":"%s","name":"%s","state":"live","turn":0}\n' "$cwd" "$name"
   ;;
 get)
@@ -1026,11 +1081,18 @@ wait)
     echo '{"error":{"kind":"not_found"}}'
     exit 3
   fi
+  timeout=1
+  previous=
+  for argument in "$@"; do
+    if [ "$previous" = "--timeout" ]; then timeout=$argument; fi
+    previous=$argument
+  done
   : > "$dir/waiting"
   if [ -f "$state/wait-gate" ]; then
     while [ ! -f "$state/wait-release" ]; do sleep 0.05; done
   fi
   if [ ! -f "$dir/finished" ]; then
+    sleep "$timeout"
     echo '{"terminal":"'"$name"'","ended":false,"reason":"timeout","turn":0,"children":[]}'
     exit 0
   fi

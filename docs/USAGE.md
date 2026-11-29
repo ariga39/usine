@@ -171,6 +171,9 @@ usine task settle task-1 --timeout 3600
 usine task cancel task-1
 ```
 
+`task settle --timeout` limits only the wait for the Implementer to stop. Host
+checks keep the separate `timeoutMs` values registered with the Repository.
+
 `task activate` prepares an isolated detached worktree from the Task base SHA,
 writes a read-only task brief under the state directory, passes its absolute path
 in the prompt, and starts `hc run --bg --no-parent` with:
@@ -221,8 +224,8 @@ credential-free environment with its registered timeout; stdout and stderr are
 read through a capped byte limit and stored bounded to 16,384 characters. After
 each command, Usine verifies that `HEAD` and tracked files still match the frozen
 Candidate; a later check never sees tracked changes from an earlier command. A
-timed-out check's process group is stopped before its disposable checkout is
-removed. A passing project check and all acceptance checks move the Task to
+timed-out or normally exited check's process group is reclaimed before the next
+check or removal of its disposable checkout. A passing project check and all acceptance checks move the Task to
 `checked`. Any failing or timed-out check
 leaves it at `candidate` and `task settle` exits with `checks_failed`.
 
@@ -291,7 +294,7 @@ when `--json` is present; they are not JSON command results.
 | `empty_candidate` | The Implementer produced no commit beyond the base SHA. |
 | `candidate_not_descendant` | The Implementer commit does not descend from the base SHA. |
 | `checks_failed` | A host check failed or timed out. |
-| `activation_timeout` | `task settle --timeout` expired; the terminal was reclaimed. |
+| `activation_timeout` | `task settle --timeout` expired; the terminal was reclaimed and the worktree preserved for cancel/reactivation. |
 | `io_error` | A file or directory operation failed. |
 | `database_error` | SQLite reported a failure. |
 | `corrupt_state` | Persisted rows do not match the stored contract. |

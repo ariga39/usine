@@ -336,6 +336,7 @@ fn run_command(checkout: &Path, check: &ProjectCheck, check_home: &Path) -> Resu
             source,
         })? {
             Some(status) => {
+                reclaim_check_process_group(child.id());
                 let code = status.code().map(i64::from);
                 break (
                     if status.success() {
@@ -382,19 +383,16 @@ fn configure_check_process_group(command: &mut Command) {
 #[cfg(not(unix))]
 fn configure_check_process_group(_: &mut Command) {}
 
-/// Stop the timed-out check and its ordinary process-group children before the
-/// disposable checkout is removed. This uses the OS process group rather than
-/// tracking a process tree.
-fn stop_check_process_group(child: &mut Child) {
+/// Reclaim ordinary process-group children left by a check. This uses the OS
+/// process group rather than tracking a process tree.
+fn reclaim_check_process_group(group: u32) {
     #[cfg(unix)]
     {
-        let group = child.id();
         let group_argument = format!("-{group}");
         let _ = Command::new("kill")
             .args(["-KILL", "--"])
             .arg(&group_argument)
             .status();
-        let _ = child.wait();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             let alive = Command::new("kill")
@@ -411,9 +409,13 @@ fn stop_check_process_group(child: &mut Child) {
     }
     #[cfg(not(unix))]
     {
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = group;
     }
+}
+
+fn stop_check_process_group(child: &mut Child) {
+    reclaim_check_process_group(child.id());
+    let _ = child.wait();
 }
 
 fn read_bounded(path: &Path) -> Result<String> {
