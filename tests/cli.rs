@@ -431,7 +431,7 @@ fn refuses_a_newer_schema_version() {
     {
         let connection = Connection::open(&harness.database).expect("newer database");
         connection
-            .pragma_update(None, "user_version", 3)
+            .pragma_update(None, "user_version", 4)
             .expect("newer schema version");
     }
     let bytes_before = fs::read(&harness.database).expect("newer bytes");
@@ -533,7 +533,7 @@ fn concurrent_first_opens_initialize_one_schema() {
         }));
     }
     for worker in workers {
-        assert_eq!(worker.join().expect("worker").expect("open"), 2);
+        assert_eq!(worker.join().expect("worker").expect("open"), 3);
     }
 }
 
@@ -709,15 +709,17 @@ fn upgrades_an_r1_1_database_and_allows_one_initial_check_configuration() {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("schema version");
-    assert_eq!(version, 2);
-    let activations: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'task_activations'",
-            [],
-            |row| row.get(0),
-        )
-        .expect("activation table");
-    assert_eq!(activations, 1);
+    assert_eq!(version, 3);
+    for table in ["task_activations", "task_deliveries", "review_decisions"] {
+        let found: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .expect("owned table");
+        assert_eq!(found, 1, "{table} must exist after upgrade");
+    }
 }
 
 #[test]
@@ -736,6 +738,9 @@ fn concurrent_admissions_produce_exactly_one_writer() {
             base_branch: "main".to_owned(),
             project_check: None,
             acceptance_checks: Vec::new(),
+            trusted_reviewers: Vec::new(),
+            pipeline_checks: Vec::new(),
+            merge_method: usine::model::default_merge_method(),
         };
         usine::store::register_repository(&mut connection, &registration).expect("registration");
     }
@@ -753,6 +758,7 @@ fn concurrent_admissions_produce_exactly_one_writer() {
                 instructions: "Implement the requested change.".to_owned(),
                 acceptance: vec!["The build passes".to_owned()],
                 non_goals: Vec::new(),
+                authorization: usine::model::TaskAuthorization::default(),
             };
             let mut connection = usine::db::open(&state_dir).expect("database");
             barrier.wait();

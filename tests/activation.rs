@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use usine::model::{ActivationStatus, TaskStatus};
+use usine::model::{ActivationPurpose, ActivationStatus, TaskStatus};
 
 struct Harness {
     temporary: TempDir,
@@ -519,9 +519,14 @@ fn cancellation_fences_late_activation_and_settle_transitions() {
     harness.register("test -f agent-output.txt");
     harness.submit("task-1", "Create the implementation output and commit it.");
     let mut connection = usine::db::open(&harness.state_dir).expect("database");
-    let activation = usine::store::begin_activation(&mut connection, "task-1", |task, number| {
-        (format!("terminal-fence-{number}"), task.id.clone())
-    })
+    let activation = usine::store::begin_activation(
+        &mut connection,
+        "task-1",
+        &harness.base_sha,
+        ActivationPurpose::Implement,
+        None,
+        |task, number| (format!("terminal-fence-{number}"), task.id.clone()),
+    )
     .expect("begin activation");
     assert_eq!(activation.status, ActivationStatus::Preparing);
 
@@ -557,6 +562,46 @@ fn cancellation_fences_late_activation_and_settle_transitions() {
         .expect("task")
         .expect("task exists");
     assert_ne!(task.task.status, TaskStatus::Checked);
+}
+
+#[test]
+fn repair_entry_requires_the_latest_checked_candidate() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+
+    let mut connection = usine::db::open(&harness.state_dir).expect("database");
+    let error = usine::activation::activate_repair(
+        &mut connection,
+        &harness.state_dir,
+        "task-1",
+        &harness.base_sha,
+        1,
+        "Review body",
+        &[],
+    )
+    .expect_err("repair without a checked Candidate must fail");
+    assert_eq!(error.code(), "repair_requires_checked_candidate");
+
+    harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let settled = harness.run_json(&["--json", "task", "settle", "task-1"]);
+    let candidate = settled["activation"]["candidateSha"]
+        .as_str()
+        .expect("candidate")
+        .to_owned();
+    let mut connection = usine::db::open(&harness.state_dir).expect("database");
+    let error = usine::activation::activate_repair(
+        &mut connection,
+        &harness.state_dir,
+        "task-1",
+        "1111111111111111111111111111111111111111",
+        1,
+        "Review body",
+        &[],
+    )
+    .expect_err("repair from a non-latest Candidate must fail");
+    assert_eq!(error.code(), "repair_requires_checked_candidate");
+    assert_ne!(candidate, harness.base_sha);
 }
 
 #[test]

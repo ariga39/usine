@@ -2,42 +2,51 @@
 status: current
 design_version: 2.0
 updated: 2026-11-29
-issue: https://github.com/ariga39/usine/issues/508
+issue: https://github.com/ariga39/usine/issues/509
 ---
 
 # Usine product design
 
-> **Implementation transition.** The active implementation is the Rust v2 R1-2
-> slice in §0. Sections 1–8 retain the TypeScript-era product contract as the
-> reference for R1-3; they are not a description of the current Rust binary.
-> [D-047](DECISIONS.md) records the stack cutover and [D-048](DECISIONS.md)
-> records the R1-2 Implementer boundary.
+> **Implementation transition.** The active implementation is the Rust v2 R1-3
+> slice in §0. Sections 1–8 retain the TypeScript-era product contract as
+> reference for the later Campaign slice; they are not a description of the
+> current Rust binary. [D-047](DECISIONS.md) records the stack cutover,
+> [D-048](DECISIONS.md) the R1-2 Implementer boundary, and
+> [D-049](DECISIONS.md) the R1-3 delivery boundary.
 
-## 0. Rust v2 R1-2 slice
+## 0. Rust v2 R1-3 slice
 
-The current binary is one Rust 2024 crate with a thin CLI over the same library
-functions. It proves the first durable loop and one isolated Implementer
-activation: register and view a Repository, admit and view a Task, validate its
-exact base SHA, reserve one writer lease per Repository, start one Implementer in
-a detached worktree, freeze its clean descendant commit as the exact Candidate
-SHA, and run host checks in a separate exact-SHA checkout. R1-2 does not review,
-call GitHub, deliver, merge, or migrate TypeScript data.
+The current binary is one Rust 2024 crate with a thin CLI and loopback HTTP
+surface over the same library functions. It proves the single-Task delivery
+loop: register and view a Repository, admit and view a Task, validate its exact
+base SHA, reserve one writer lease per Repository, start one Implementer in a
+detached worktree, freeze its clean descendant commit as the exact Candidate
+SHA, run host checks in a separate exact-SHA checkout, push the checked
+Candidate to its task branch, reuse or create the Task PR, observe trusted
+native reviews and selected CI checks at the exact head, repair from one
+actionable review, and end at a reviewed PR or an authorized expected-head
+merge. R1-3 does not migrate TypeScript data, run Campaigns, or create a model
+service, webhook, dashboard, or durable review-thread ledger.
 
 The durable facts are deliberately small:
 
 | Fact | Meaning and owner |
 |---|---|
-| Repository registration | Immutable identifier, canonical local path, `owner`/`name`, base branch, optional `projectCheck`, `acceptanceChecks`, and registration time. A repository identifier, path, and fact set are unique. An R1-1 registration with both check fields absent may set `projectCheck` and acceptance checks once without changing identity. |
-| Task contract | Immutable identifier, registered Repository, full lowercase 40-character base SHA, instructions, acceptance items, and non-goals. |
-| Writer lease | One row per Repository naming the admitted writer Task and acquisition time. It is reserved in the same immediate SQLite transaction as admission. |
-| Activation | One implementer attempt with a monotonic number, deterministic `hc` terminal name, worktree path, status, and optional exact Candidate SHA. |
+| Repository registration | Immutable identifier, canonical local path, `owner`/`name`, base branch, optional `projectCheck`, `acceptanceChecks`, trusted native review identities, selected CI check names, merge method, and registration time. A repository identifier, path, and fact set are unique. An R1-1 registration with both check fields absent may set `projectCheck` and acceptance checks once without changing identity. |
+| Task contract | Immutable identifier, registered Repository, full lowercase 40-character base SHA, instructions, acceptance items, non-goals, and frozen `authorization.merge`. |
+| Writer lease | One row per Repository naming the admitted writer Task and acquisition time. It is reserved in the same immediate SQLite transaction as admission and released only by terminal delivery or abandonment cleanup. |
+| Activation | One implementer or repair attempt with a monotonic number, activation base SHA, purpose, optional review ID, deterministic `hc` terminal name, worktree path, status, and optional exact Candidate SHA. Candidates retain a task-owned Git ref after the writer worktree is removed. |
 | Check result | One bounded host command result for an exact Candidate SHA, recorded as project or acceptance evidence. |
+| Delivery | The current task branch, reusable PR identity, exact head, selected check projection, actionable trusted review, bounded inline feedback, policy or operator decision, and optional exact merge commit for one Task. |
+| Review decision | One deduplicated fact per Task, Candidate SHA, and GitHub review ID. It preserves the COMMENTED or CHANGES_REQUESTED review body and bounded inline feedback. |
 
-The CLI surface is `repository register|list|get` and
-`task submit|activate|settle|cancel|list|get`, with `task admit` as an alias.
-`--json` emits the durable object or an error object; human output is the
-default. The full command, schema examples, and error codes are in
-[USAGE](USAGE.md).
+The CLI surface is `repository register|list|get`,
+`task submit|activate|settle|cancel|deliver|decide|list|get`, and `serve`, with
+`task admit` as an alias. `serve` binds a loopback `host:port` and exposes
+`/health`, `/repositories`, `/tasks`, `/tasks/<id>`,
+`POST /tasks/<id>/deliver`, and `POST /tasks/<id>/decisions`. `--json` emits the
+durable object or an error object; human output is the default. The full
+command, API examples, and error codes are in [USAGE](USAGE.md).
 
 `task activate` prepares `<state>/workspaces/<task>/<activation>` from the
 registered base SHA, writes a read-only task brief under the state directory,
@@ -91,6 +100,51 @@ candidate, or checking state. Failed checks leave the Task at `candidate` so a
 later activation can retry. `task cancel` reclaims the current terminal and worktree without touching
 any terminal whose Usine labels do not match.
 
+`task deliver` requires a checked Candidate and configured trusted review
+identities. It pushes the exact Candidate to `usine/<task-id>` with an ordinary
+non-force push, reuses the single open PR for that owner/branch, or creates one.
+A lost push, PR-create, approval-comment, or merge response is reconciled by
+re-reading the same branch, PR, marker, or merged state. The PR body carries the
+Task base, Candidate, host checks, acceptance, and non-goals, but no approval
+evidence.
+
+Delivery observes the selected CI checks and trusted native reviews at the exact
+PR head. Trust is by stable GitHub user ID, canonical Bot user ID and login, or
+App ID verified through bounded App metadata for a canonical `[bot]` login. The
+latest decisive review for each trusted identity at that head governs; a
+COMMENTED review is only actionable when no trusted decisive review exists. A
+missing or disabled trust configuration blocks delivery before any push or PR
+effect. Green checks alone never approve delivery.
+
+- APPROVED publishes approval evidence and ends at `reviewed_pr` without merge
+  authority. With frozen `authorization.merge` and passing selected checks, it
+  re-reads the live PR and calls GitHub's merge endpoint with the expected head
+  SHA; GitHub repository rules remain the final platform gate.
+- CHANGES_REQUESTED records one repair decision per Candidate SHA and review ID,
+  starts one repair activation from that Candidate, and passes only that
+  review's body and bounded current-head inline comments in the read-only brief.
+  Repair startup uses the same per-task lock and may begin only when that
+  Candidate is the latest `checked` activation; a stale or unchecked base fails
+  with `repair_requires_checked_candidate`. Bystander reviews, stale comments,
+  and other comments are excluded. External feedback cannot add Task scope,
+  permissions, delivery authority, or merge authority. The repaired Candidate
+  is pushed to the same PR.
+- COMMENTED-only records one bounded decision request per Candidate SHA and
+  review ID, carries the current head, selected check results, review body, and
+  bounded inline feedback, and wakes the host-selected responsible orchestrator.
+  A failed wake is retryable; a completed wake is not repeated for the same
+  review. A repair decision follows the repair path. A merge decision uses the
+  same head, check, repository-rule, and frozen-authority gates without needing
+  a separate APPROVED review. Without merge authority it ends at
+  `reviewed_pr`. The orchestrator cannot grant itself authority.
+
+A merged PR observed on re-entry is recorded only when the persisted delivery
+candidate, persisted head, live PR head, exact merge commit, selected checks, and
+prior trusted-review clearance all match. A failed selected check blocks merge
+but does not suppress a trusted CHANGES_REQUESTED repair or a completed COMMENTED
+wake carrying those check results. Approval evidence is published only after the
+review clears the Candidate and selected checks pass.
+
 The Rust state directory is selected by `--state-dir`, `USINE_STATE_DIR`, or the
 Usine XDG state root. It is created and canonicalized before any database,
 worktree, brief, or implementer path is derived, so a relative entry resolves
@@ -99,19 +153,22 @@ once and reaches Git and `hc` as an absolute path. Its fixed leaf is
 opened. A symlink at the fixed leaf is rejected with `database_leaf_symlink`.
 One SQLite connection and an immediate transaction perform initialization,
 reject a foreign or WIP schema and a newer version, and let SQLite recover an
-owned v2 hot journal natively. The full lowercase 40-character SHA is validated
-in Rust before persistence. Lease uniqueness is enforced by an immediate SQLite
-transaction and a unique lease row; activation identity and check uniqueness
-have their own SQLite constraints. An R1-1 schema version 1 file at the fixed
-leaf upgrades in place to version 2, preserving its Repository and Task rows.
-None of these depends on CLI prose.
+owned hot journal natively. The full lowercase 40-character SHA is validated in
+Rust before persistence. Lease uniqueness is enforced by an immediate SQLite
+transaction and a unique lease row; activation, check, delivery, and review
+decision identities have their own SQLite constraints. R1-1 and R1-2 schemas at
+the fixed leaf upgrade in place to version 3, preserving their Repository, Task,
+activation, and check rows. None of these depends on CLI prose.
 
-R1-2 keeps the writer lease after a checked Candidate; R1-3 owns delivery,
-review, terminal release, and re-activation policy. Tests cover the observable
-CLI loop, exact-SHA rejection, same-Repository refusal, concurrent admission,
-untouched TypeScript database evidence, schema upgrade, clean Candidate freeze,
-empty and dirty run rejection, credential-free worker execution, exact-checkout
-checks, and terminal reclamation.
+Terminal delivery releases the writer lease. Tests cover the observable CLI and
+loopback API, exact-SHA rejection, same-Repository refusal, concurrent
+admission, untouched TypeScript database evidence, schema upgrades, clean
+Candidate freeze, empty and dirty run rejection, credential-free worker
+execution, exact-checkout checks, terminal reclamation, reviewed-PR and merged
+delivery, all three review outcomes, missing review, bystander and stale comment
+exclusion, failed-wake retry, non-fast-forward rejection, review deduplication,
+and expected-head merge. Sanitized review fixtures derived from real GitHub
+review shapes live under `tests/fixtures/reviews/`.
 
 ## 1. Problem, product outcome, and boundary
 

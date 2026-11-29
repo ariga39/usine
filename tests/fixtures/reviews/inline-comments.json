@@ -1,0 +1,47 @@
+[
+  {
+    "id": 9200000001,
+    "pull_request_review_id": 9100000005,
+    "commit_id": "cccccccccccccccccccccccccccccccccccccccc",
+    "path": "src/db.rs",
+    "line": 97,
+    "original_line": 97,
+    "body": "REPAIR_MARKER: validate ownership before changing journal mode.",
+    "user": {
+      "login": "fixture-ai-reviewers[bot]",
+      "id": 900000001,
+      "type": "Bot"
+    },
+    "created_at": "2026-11-29T04:20:01Z"
+  },
+  {
+    "id": 9200000002,
+    "pull_request_review_id": 9100000999,
+    "commit_id": "cccccccccccccccccccccccccccccccccccccccc",
+    "path": "src/other.rs",
+    "line": 1,
+    "original_line": 1,
+    "body": "BYSTANDER_MARKER: this belongs to a different review.",
+    "user": {
+      "login": "fixture-ai-reviewers[bot]",
+      "id": 900000001,
+      "type": "Bot"
+    },
+    "created_at": "2026-11-29T04:20:02Z"
+  },
+  {
+    "id": 9200000003,
+    "pull_request_review_id": 9100000005,
+    "commit_id": "dddddddddddddddddddddddddddddddddddddddd",
+    "path": "src/db.rs",
+    "line": 12,
+    "original_line": 12,
+    "body": "STALE_MARKER: this comment belongs to an older head.",
+    "user": {
+      "login": "fixture-ai-reviewers[bot]",
+      "id": 900000001,
+      "type": "Bot"
+    },
+    "created_at": "2026-11-29T04:20:03Z"
+  }
+]

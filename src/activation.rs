@@ -11,7 +11,10 @@ use serde::Deserialize;
 use crate::environment;
 use crate::error::{Error, Result};
 use crate::herdr;
-use crate::model::{ActivationStatus, CheckStatus, RepositoryView, TaskStatus, TaskView};
+use crate::model::{
+    ActivationPurpose, ActivationStatus, CheckStatus, InlineComment, RepositoryView, TaskStatus,
+    TaskView,
+};
 use crate::store;
 use crate::workspace;
 
@@ -97,7 +100,45 @@ fn implementer_prompt(brief: &Path) -> String {
     )
 }
 
+struct RepairContext<'a> {
+    base_sha: &'a str,
+    review_id: i64,
+    review_body: &'a str,
+    feedback: &'a [InlineComment],
+}
+
 pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) -> Result<TaskView> {
+    activate_inner(connection, state_dir, task_id, None)
+}
+
+pub fn activate_repair(
+    connection: &mut Connection,
+    state_dir: &Path,
+    task_id: &str,
+    base_sha: &str,
+    review_id: i64,
+    review_body: &str,
+    feedback: &[InlineComment],
+) -> Result<TaskView> {
+    activate_inner(
+        connection,
+        state_dir,
+        task_id,
+        Some(RepairContext {
+            base_sha,
+            review_id,
+            review_body,
+            feedback,
+        }),
+    )
+}
+
+fn activate_inner(
+    connection: &mut Connection,
+    state_dir: &Path,
+    task_id: &str,
+    repair: Option<RepairContext<'_>>,
+) -> Result<TaskView> {
     if let Some(prior) = store::latest_activation(connection, task_id)? {
         if activation_is_active(prior.status) {
             return Err(Error::ActivationRunning(task_id.to_owned()));
@@ -113,6 +154,15 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
     if repository_view.repository.project_check.is_none() {
         return Err(Error::ChecksNotConfigured(view.task.repository_id.clone()));
     }
+    let base_sha = repair
+        .as_ref()
+        .map_or(view.task.base_sha.as_str(), |repair| repair.base_sha);
+    let purpose = if repair.is_some() {
+        ActivationPurpose::Repair
+    } else {
+        ActivationPurpose::Implement
+    };
+    let review_id = repair.as_ref().map(|repair| repair.review_id);
     let state_token = herdr::state_token(state_dir);
     let repository_identity = format!(
         "{}/{}",
@@ -122,6 +172,16 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
     if let Some(prior) = store::latest_activation(connection, task_id)? {
         if activation_is_active(prior.status) {
             return Err(Error::ActivationRunning(task_id.to_owned()));
+        }
+        if let Some(repair) = repair.as_ref() {
+            // A repair may only start from the latest checked Candidate. This
+            // keeps every activation entry point behind the same delivery gate.
+            if view.task.status != TaskStatus::Checked
+                || prior.status != ActivationStatus::Checked
+                || prior.candidate_sha.as_deref() != Some(repair.base_sha)
+            {
+                return Err(Error::RepairRequiresCheckedCandidate(task_id.to_owned()));
+            }
         }
         stop_then_remove(
             &terminal_identity(
@@ -135,20 +195,29 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
             repository_path,
             Path::new(&prior.worktree),
         )?;
+    } else if repair.is_some() {
+        return Err(Error::RepairRequiresCheckedCandidate(task_id.to_owned()));
     }
 
     let worktree_root = state_dir.join("workspaces");
     let terminal_repository = view.task.repository_id.clone();
-    let activation = store::begin_activation(connection, task_id, |task, number| {
-        (
-            herdr::terminal_name(state_dir, &terminal_repository, &task.id, number),
-            worktree_root
-                .join(&task.id)
-                .join(number.to_string())
-                .to_string_lossy()
-                .into_owned(),
-        )
-    })?;
+    let activation = store::begin_activation(
+        connection,
+        task_id,
+        base_sha,
+        purpose,
+        review_id,
+        |task, number| {
+            (
+                herdr::terminal_name(state_dir, &terminal_repository, &task.id, number),
+                worktree_root
+                    .join(&task.id)
+                    .join(number.to_string())
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        },
+    )?;
     let worktree = PathBuf::from(&activation.worktree);
     let brief = state_dir
         .join("briefs")
@@ -177,8 +246,19 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
         &repository_view.repository,
         &view.task,
         activation.number,
+        base_sha,
         &worktree,
         &brief,
+        repair.as_ref().map_or_else(
+            || (None, None, &[][..]),
+            |repair| {
+                (
+                    Some(repair.review_id),
+                    Some(repair.review_body),
+                    repair.feedback,
+                )
+            },
+        ),
     ) {
         store::finish_activation(
             connection,

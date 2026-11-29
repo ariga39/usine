@@ -1,0 +1,21 @@
+[
+  {
+    "id": 9100000008,
+    "node_id": "PRR_fixture_app_1",
+    "user": {
+      "login": "fixture-app-reviewers[bot]",
+      "id": 900000002,
+      "type": "Bot",
+      "html_url": "https://example.test/apps/fixture-app-reviewers"
+    },
+    "body": "<!-- fixture:run:00000000-0000-4000-8000-000000000008 -->\nTLDR: Approve — fixture App attribution is verified by stable identity.\n\n---\n\n_Fixture AI reviews can be wrong._",
+    "state": "APPROVED",
+    "commit_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "submitted_at": "2026-11-29T04:30:00Z",
+    "author_association": "NONE",
+    "performed_via_github_app": {
+      "id": 7000001,
+      "slug": "fixture-app-reviewers"
+    }
+  }
+]

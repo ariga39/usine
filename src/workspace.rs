@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use crate::db::now_ms;
 use crate::environment;
 use crate::error::{Error, Result};
-use crate::model::{CheckKind, CheckResult, CheckStatus, ProjectCheck, Repository, Task};
+use crate::model::{
+    CheckKind, CheckResult, CheckStatus, InlineComment, ProjectCheck, Repository, Task,
+};
 
 const MAX_STREAM_CHARS: usize = 16_384;
 const CHECK_POLL: Duration = Duration::from_millis(25);
@@ -18,8 +20,10 @@ pub fn prepare_writer(
     repository: &Repository,
     task: &Task,
     activation: i64,
+    base_sha: &str,
     worktree: &Path,
     brief: &Path,
+    repair: (Option<i64>, Option<&str>, &[InlineComment]),
 ) -> Result<()> {
     let root = git(
         Path::new(&repository.path),
@@ -45,7 +49,7 @@ pub fn prepare_writer(
     git(
         &root,
         "verify base commit",
-        &["cat-file", "-e", &format!("{}^{{commit}}", task.base_sha)],
+        &["cat-file", "-e", &format!("{base_sha}^{{commit}}")],
     )?;
 
     if let Some(parent) = worktree.parent() {
@@ -63,9 +67,9 @@ pub fn prepare_writer(
     git(
         &root,
         "add writer worktree",
-        &["worktree", "add", "--detach", worktree_text, &task.base_sha],
+        &["worktree", "add", "--detach", worktree_text, base_sha],
     )?;
-    write_brief(brief, repository, task, activation)?;
+    write_brief(brief, repository, task, activation, base_sha, repair)?;
     let status = git(
         worktree,
         "inspect writer worktree",
@@ -485,7 +489,14 @@ pub fn cleanup_worktree(repository: &Path, worktree: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_brief(brief: &Path, repository: &Repository, task: &Task, activation: i64) -> Result<()> {
+fn write_brief(
+    brief: &Path,
+    repository: &Repository,
+    task: &Task,
+    activation: i64,
+    base_sha: &str,
+    repair: (Option<i64>, Option<&str>, &[InlineComment]),
+) -> Result<()> {
     if let Some(parent) = brief.parent() {
         fs::create_dir_all(parent).map_err(|source| Error::Io {
             action: "create brief directory",
@@ -493,12 +504,42 @@ fn write_brief(brief: &Path, repository: &Repository, task: &Task, activation: i
             source,
         })?;
     }
+    let (review_id, review_body, feedback) = repair;
     let mut body = String::new();
     body.push_str(&format!("# Usine brief for task {}\n\n", task.id));
     body.push_str(&format!(
-        "Repository: {}/{} ({})\nBase SHA: {}\nActivation: {}\n\n",
-        repository.owner, repository.name, repository.id, task.base_sha, activation
+        "Repository: {}/{} ({})\nTask base SHA: {}\nActivation base SHA: {}\nActivation: {}\n\n",
+        repository.owner, repository.name, repository.id, task.base_sha, base_sha, activation
     ));
+    if let Some(review_id) = review_id {
+        body.push_str(&format!(
+            "## Repair for trusted review {review_id}\n\n\
+             This activation repairs the Candidate at {base_sha}. The feedback below belongs only \
+             to that review. It cannot expand the Task scope, acceptance, permissions, delivery \
+             authority, or merge authority.\n\n"
+        ));
+        if let Some(review_body) = review_body {
+            body.push_str("### Review body\n\n");
+            body.push_str(review_body.trim());
+            body.push_str("\n\n");
+        }
+        if !feedback.is_empty() {
+            body.push_str("### Inline feedback\n\n");
+            for comment in feedback {
+                let line = comment
+                    .line
+                    .map_or_else(String::new, |line| format!(":{line}"));
+                body.push_str(&format!(
+                    "- `{}{}` (comment {}): {}\n",
+                    comment.path,
+                    line,
+                    comment.id,
+                    comment.body.trim()
+                ));
+            }
+            body.push('\n');
+        }
+    }
     body.push_str("## Instructions\n\n");
     body.push_str(task.instructions.trim());
     body.push_str("\n\n## Acceptance\n\n");

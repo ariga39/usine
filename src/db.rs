@@ -2,8 +2,9 @@
 //!
 //! Usine uses `<state-dir>/usine-v2.sqlite3`. The TypeScript `usine.sqlite` in
 //! the same directory is never selected. No arbitrary database path is
-//! accepted, and the fixed leaf must not be a symlink. Schema version 2 adds
-//! Repository check configuration, activations, and Candidate check results.
+//! accepted, and the fixed leaf must not be a symlink. Schema version 3 adds
+//! native review trust, selected CI checks, delivery facts, and deduplicated
+//! review decisions on top of the R1-2 Candidate and check facts.
 
 use std::ffi::OsString;
 use std::fs;
@@ -16,7 +17,7 @@ use crate::error::{Error, Result};
 
 pub const DATABASE_FILE: &str = "usine-v2.sqlite3";
 pub const STATE_DIR_ENV: &str = "USINE_STATE_DIR";
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE repositories (
@@ -27,6 +28,9 @@ CREATE TABLE repositories (
     base_branch            TEXT NOT NULL,
     project_check_json     TEXT,
     acceptance_checks_json TEXT NOT NULL DEFAULT '[]',
+    trusted_reviewers_json TEXT NOT NULL DEFAULT '[]',
+    pipeline_checks_json   TEXT NOT NULL DEFAULT '[]',
+    merge_method           TEXT NOT NULL DEFAULT 'merge',
     registered_at_ms       INTEGER NOT NULL
 );
 
@@ -51,6 +55,8 @@ CREATE TABLE task_activations (
     terminal        TEXT NOT NULL UNIQUE,
     worktree        TEXT NOT NULL,
     base_sha        TEXT NOT NULL,
+    purpose         TEXT NOT NULL DEFAULT 'implement',
+    review_id       INTEGER,
     status          TEXT NOT NULL,
     candidate_sha   TEXT,
     error           TEXT,
@@ -76,8 +82,44 @@ CREATE TABLE task_checks (
     UNIQUE (task_id, activation, candidate_sha, kind, name)
 );
 
+CREATE TABLE task_deliveries (
+    task_id             TEXT PRIMARY KEY REFERENCES tasks(id),
+    candidate_sha       TEXT NOT NULL,
+    branch              TEXT NOT NULL,
+    pr_number           INTEGER,
+    pr_url              TEXT,
+    head_sha            TEXT,
+    state               TEXT NOT NULL,
+    checks_json         TEXT NOT NULL DEFAULT '[]',
+    review_id           INTEGER,
+    review_state        TEXT,
+    review_body         TEXT,
+    feedback_json       TEXT NOT NULL DEFAULT '[]',
+    decision            TEXT,
+    decision_source     TEXT,
+    merged_commit_sha   TEXT,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE review_decisions (
+    task_id             TEXT NOT NULL REFERENCES tasks(id),
+    candidate_sha       TEXT NOT NULL,
+    review_id           INTEGER NOT NULL,
+    review_state        TEXT NOT NULL,
+    body                TEXT NOT NULL,
+    feedback_json       TEXT NOT NULL,
+    decision            TEXT,
+    decision_source     TEXT,
+    wake_started_at_ms  INTEGER,
+    repair_activation   INTEGER,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (task_id, candidate_sha, review_id)
+);
+
 CREATE INDEX tasks_by_repository ON tasks(repository_id);
 CREATE INDEX checks_by_activation ON task_checks(task_id, activation);
+CREATE INDEX decisions_by_task ON review_decisions(task_id, candidate_sha);
 "#;
 
 const MIGRATION_V1_TO_V2: &str = "ALTER TABLE repositories ADD COLUMN project_check_json TEXT;\
@@ -112,6 +154,46 @@ const MIGRATION_V1_TO_V2: &str = "ALTER TABLE repositories ADD COLUMN project_ch
          UNIQUE (task_id, activation, candidate_sha, kind, name)\
      );\
      CREATE INDEX checks_by_activation ON task_checks(task_id, activation);";
+
+const MIGRATION_V2_TO_V3: &str = "ALTER TABLE repositories ADD COLUMN trusted_reviewers_json TEXT NOT NULL DEFAULT '[]';\
+     ALTER TABLE repositories ADD COLUMN pipeline_checks_json TEXT NOT NULL DEFAULT '[]';\
+     ALTER TABLE repositories ADD COLUMN merge_method TEXT NOT NULL DEFAULT 'merge';\
+     ALTER TABLE task_activations ADD COLUMN purpose TEXT NOT NULL DEFAULT 'implement';\
+     ALTER TABLE task_activations ADD COLUMN review_id INTEGER;\
+     CREATE TABLE task_deliveries (\
+         task_id TEXT PRIMARY KEY REFERENCES tasks(id),\
+         candidate_sha TEXT NOT NULL,\
+         branch TEXT NOT NULL,\
+         pr_number INTEGER,\
+         pr_url TEXT,\
+         head_sha TEXT,\
+         state TEXT NOT NULL,\
+         checks_json TEXT NOT NULL DEFAULT '[]',\
+         review_id INTEGER,\
+         review_state TEXT,\
+         review_body TEXT,\
+         feedback_json TEXT NOT NULL DEFAULT '[]',\
+         decision TEXT,\
+         decision_source TEXT,\
+         merged_commit_sha TEXT,\
+         updated_at_ms INTEGER NOT NULL\
+     );\
+     CREATE TABLE review_decisions (\
+         task_id TEXT NOT NULL REFERENCES tasks(id),\
+         candidate_sha TEXT NOT NULL,\
+         review_id INTEGER NOT NULL,\
+         review_state TEXT NOT NULL,\
+         body TEXT NOT NULL,\
+         feedback_json TEXT NOT NULL,\
+         decision TEXT,\
+         decision_source TEXT,\
+         wake_started_at_ms INTEGER,\
+         repair_activation INTEGER,\
+         created_at_ms INTEGER NOT NULL,\
+         updated_at_ms INTEGER NOT NULL,\
+         PRIMARY KEY (task_id, candidate_sha, review_id)\
+     );\
+     CREATE INDEX decisions_by_task ON review_decisions(task_id, candidate_sha);";
 
 /// Resolve `--state-dir`, then `USINE_STATE_DIR`, then the Usine state root.
 pub fn resolve_state_dir(
@@ -189,6 +271,7 @@ fn reject_symlink_leaf(path: &Path) -> Result<()> {
 enum SchemaState {
     Empty,
     UpgradeFromV1,
+    UpgradeFromV2,
     Current,
 }
 
@@ -222,6 +305,20 @@ fn inspect_schema(connection: &Connection, path: &Path) -> Result<SchemaState> {
             )?;
             Ok(SchemaState::UpgradeFromV1)
         }
+        2 => {
+            expect_exact_tables(
+                connection,
+                path,
+                &[
+                    "repositories",
+                    "tasks",
+                    "repository_leases",
+                    "task_activations",
+                    "task_checks",
+                ],
+            )?;
+            Ok(SchemaState::UpgradeFromV2)
+        }
         _ => {
             expect_exact_tables(
                 connection,
@@ -232,6 +329,8 @@ fn inspect_schema(connection: &Connection, path: &Path) -> Result<SchemaState> {
                     "repository_leases",
                     "task_activations",
                     "task_checks",
+                    "task_deliveries",
+                    "review_decisions",
                 ],
             )?;
             Ok(SchemaState::Current)
@@ -276,6 +375,13 @@ fn initialize(connection: &Connection, path: &Path) -> Result<()> {
         }
         SchemaState::UpgradeFromV1 => {
             transaction.execute_batch(MIGRATION_V1_TO_V2)?;
+            transaction.execute_batch(MIGRATION_V2_TO_V3)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            Ok(())
+        }
+        SchemaState::UpgradeFromV2 => {
+            transaction.execute_batch(MIGRATION_V2_TO_V3)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             Ok(())
@@ -333,7 +439,7 @@ mod tests {
             PathBuf::from("/state/usine-v2.sqlite3")
         );
         assert_ne!(DATABASE_FILE, "usine.sqlite");
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 3);
     }
 
     #[test]

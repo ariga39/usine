@@ -1,4 +1,4 @@
-//! Command-line surface for the R1-2 durable and activation slice.
+//! Command-line surface for the R1-3 durable, activation, and delivery slice.
 
 use std::fs;
 use std::io::{self, Write};
@@ -11,7 +11,9 @@ use serde::de::DeserializeOwned;
 
 use crate::activation;
 use crate::db;
+use crate::delivery;
 use crate::error::{Error, Result};
+use crate::http;
 use crate::model::{RegistrationInput, RepositoryView, TaskContract, TaskView};
 use crate::store;
 
@@ -19,7 +21,7 @@ use crate::store;
 #[command(
     name = "usine",
     version,
-    about = "Usine local delivery coordinator (Rust v2, R1-2 slice)"
+    about = "Usine local delivery coordinator (Rust v2, R1-3 slice)"
 )]
 pub struct Cli {
     /// State directory containing the fixed usine-v2.sqlite3 file.
@@ -45,6 +47,12 @@ pub enum Command {
     Task {
         #[command(subcommand)]
         command: TaskCommand,
+    },
+    /// Serve the minimal loopback HTTP API.
+    Serve {
+        /// Loopback host:port to bind. Port 0 selects an ephemeral port.
+        #[arg(long, default_value = "127.0.0.1:8787", value_name = "HOST:PORT")]
+        listen: String,
     },
 }
 
@@ -90,6 +98,25 @@ pub enum TaskCommand {
         /// Durable Task identifier.
         task_id: String,
     },
+    /// Push the checked Candidate, observe its PR, and apply the review gate.
+    Deliver {
+        /// Durable Task identifier.
+        task_id: String,
+    },
+    /// Persist the responsible orchestrator's decision for one COMMENTED review.
+    Decide {
+        /// Durable Task identifier.
+        task_id: String,
+        /// Exact Candidate SHA that the reviewed PR head names.
+        #[arg(long, value_name = "SHA")]
+        candidate_sha: String,
+        /// GitHub native review ID.
+        #[arg(long, value_name = "ID")]
+        review_id: i64,
+        /// Decision for this exact head: repair or merge.
+        #[arg(long, value_name = "DECISION")]
+        decision: String,
+    },
     /// List admitted Tasks.
     List,
     /// Show one admitted Task.
@@ -132,9 +159,14 @@ pub fn run(cli: Cli) -> ExitCode {
 fn execute(cli: &Cli) -> Result<String> {
     let state_dir = db::resolve_state_dir(cli.state_dir.clone(), |name| std::env::var_os(name))?;
     let state_dir = db::prepare_state_dir(&state_dir)?;
+    if let Command::Serve { listen } = &cli.command {
+        http::serve(state_dir, listen)?;
+        return Ok(String::new());
+    }
     let mut connection = db::open(&state_dir)?;
 
     match &cli.command {
+        Command::Serve { .. } => Ok(String::new()),
         Command::Repository { command } => match command {
             RepositoryCommand::Register { registration } => {
                 let input: RegistrationInput =
@@ -169,6 +201,25 @@ fn execute(cli: &Cli) -> Result<String> {
             TaskCommand::Cancel { task_id } => {
                 let task = activation::cancel(&mut connection, &state_dir, task_id)?;
                 render_activation(&task, cli.json)
+            }
+            TaskCommand::Deliver { task_id } => {
+                let task = delivery::deliver(&mut connection, &state_dir, task_id)?;
+                render_task(&task, cli.json)
+            }
+            TaskCommand::Decide {
+                task_id,
+                candidate_sha,
+                review_id,
+                decision,
+            } => {
+                let task = delivery::decide(
+                    &mut connection,
+                    task_id,
+                    candidate_sha,
+                    *review_id,
+                    decision,
+                )?;
+                render_task(&task, cli.json)
             }
             TaskCommand::List => {
                 let tasks = store::list_tasks(&connection)?;
@@ -226,13 +277,41 @@ fn render_repository(view: &RepositoryView, json: bool) -> Result<String> {
     }
     let repository = &view.repository;
     let active = view.active_task_id.as_deref().unwrap_or("-");
+    let reviewers = if repository.trusted_reviewers.is_empty() {
+        "none".to_owned()
+    } else {
+        repository
+            .trusted_reviewers
+            .iter()
+            .map(|reviewer| {
+                format!(
+                    "{:?}:{}{}",
+                    reviewer.kind,
+                    reviewer.id,
+                    reviewer
+                        .login
+                        .as_deref()
+                        .map_or_else(String::new, |login| format!(" ({login})"))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let checks = if repository.pipeline_checks.is_empty() {
+        "none".to_owned()
+    } else {
+        repository.pipeline_checks.join(", ")
+    };
     Ok(format!(
-        "id: {}\npath: {}\nowner: {}\nname: {}\nbaseBranch: {}\nregisteredAtMs: {}\nactiveTask: {}\n",
+        "id: {}\npath: {}\nowner: {}\nname: {}\nbaseBranch: {}\nmergeMethod: {}\ntrustedReviewers: {}\npipelineChecks: {}\nregisteredAtMs: {}\nactiveTask: {}\n",
         repository.id,
         repository.path,
         repository.owner,
         repository.name,
         repository.base_branch,
+        repository.merge_method,
+        reviewers,
+        checks,
         repository.registered_at_ms,
         active
     ))
@@ -311,17 +390,38 @@ fn render_task(view: &TaskView, json: bool) -> Result<String> {
             .collect::<Vec<_>>()
             .join(" | ")
     };
+    let delivery = view.delivery.as_ref().map_or_else(
+        || "none".to_owned(),
+        |delivery| {
+            format!(
+                "{} (branch {}, PR {}, head {}, review {} {}, decision {})",
+                delivery.state.as_str(),
+                delivery.branch,
+                delivery
+                    .pr_number
+                    .map_or_else(|| "-".to_owned(), |number| number.to_string()),
+                delivery.head_sha.as_deref().unwrap_or("-"),
+                delivery
+                    .review_id
+                    .map_or_else(|| "-".to_owned(), |id| id.to_string()),
+                delivery.review_state.map_or("-", |state| state.as_str()),
+                delivery.decision.map_or("-", |decision| decision.as_str())
+            )
+        },
+    );
     Ok(format!(
-        "id: {}\nrepository: {}\nbaseSha: {}\nstatus: {}\nadmittedAtMs: {}\nleaseRepository: {}\nactivation: {}\ncandidateSha: {}\nchecks: {}\ninstructions: {}\nacceptance: {}\nnonGoals: {}\n",
+        "id: {}\nrepository: {}\nbaseSha: {}\nstatus: {}\nmergeAuthorized: {}\nadmittedAtMs: {}\nleaseRepository: {}\nactivation: {}\ncandidateSha: {}\nchecks: {}\ndelivery: {}\ninstructions: {}\nacceptance: {}\nnonGoals: {}\n",
         view.task.id,
         view.task.repository_id,
         view.task.base_sha,
         view.task.status.as_str(),
+        view.task.merge_authorized,
         view.task.admitted_at_ms,
         lease,
         activation,
         candidate,
         checks,
+        delivery,
         view.task.instructions,
         view.task.acceptance.join(" | "),
         view.task.non_goals.join(" | ")
@@ -347,12 +447,17 @@ fn render_activation(view: &TaskView, json: bool) -> Result<String> {
             .join(" | ")
     };
     Ok(format!(
-        "task: {}\nactivation: {}\nstatus: {}\nterminal: {}\nworktree: {}\ncandidateSha: {}\nchecks: {}\nerror: {}\n",
+        "task: {}\nactivation: {}\npurpose: {}\nreviewId: {}\nstatus: {}\nterminal: {}\nworktree: {}\nbaseSha: {}\ncandidateSha: {}\nchecks: {}\nerror: {}\n",
         view.task.id,
         activation.number,
+        activation.purpose.as_str(),
+        activation
+            .review_id
+            .map_or_else(|| "-".to_owned(), |id| id.to_string()),
         activation.status.as_str(),
         activation.terminal,
         activation.worktree,
+        activation.base_sha,
         candidate,
         checks,
         error

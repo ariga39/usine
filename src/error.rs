@@ -89,6 +89,89 @@ pub enum Error {
         seconds: u64,
     },
     ImplementerUnavailable(String),
+    TrustNotConfigured(String),
+    DeliveryRequiresCheckedCandidate(String),
+    RepairRequiresCheckedCandidate(String),
+    GitPushRejected {
+        detail: String,
+    },
+    Forge {
+        action: &'static str,
+        detail: String,
+    },
+    ForgeEffectUnknown {
+        action: &'static str,
+        detail: String,
+    },
+    AmbiguousPullRequest {
+        branch: String,
+        count: usize,
+    },
+    PullRequestHeadMismatch {
+        expected: String,
+        observed: String,
+    },
+    PullRequestClosed {
+        number: i64,
+        state: String,
+    },
+    MergedPullRequestMismatch {
+        detail: String,
+    },
+    ReviewPending {
+        task_id: String,
+        head_sha: String,
+    },
+    ReviewOverflow {
+        task_id: String,
+    },
+    ReviewFeedbackOverflow {
+        task_id: String,
+        review_id: i64,
+    },
+    DeliveryChecksPending {
+        task_id: String,
+    },
+    DeliveryChecksFailed {
+        task_id: String,
+    },
+    DeliveryChecksMissing {
+        task_id: String,
+    },
+    CheckObservationOverflow {
+        task_id: String,
+    },
+    DecisionPending {
+        task_id: String,
+        candidate_sha: String,
+        review_id: i64,
+    },
+    ReviewDecisionNotFound {
+        task_id: String,
+        candidate_sha: String,
+        review_id: i64,
+    },
+    ReviewDecisionNotRequired {
+        task_id: String,
+        candidate_sha: String,
+        review_id: i64,
+    },
+    ReviewDecisionConflict {
+        task_id: String,
+        candidate_sha: String,
+        review_id: i64,
+        existing: &'static str,
+    },
+    InvalidReviewDecision(String),
+    OrchestratorUnavailable(String),
+    OrchestratorFailed(String),
+    MergeRefused {
+        detail: String,
+    },
+    InvalidListenAddress(String),
+    Http {
+        detail: String,
+    },
 }
 
 impl Error {
@@ -129,6 +212,33 @@ impl Error {
             Self::CheckModifiedCandidate(_) => "check_modified_candidate",
             Self::ActivationTimeout { .. } => "activation_timeout",
             Self::ImplementerUnavailable(_) => "implementer_unavailable",
+            Self::TrustNotConfigured(_) => "trust_not_configured",
+            Self::DeliveryRequiresCheckedCandidate(_) => "delivery_requires_checked_candidate",
+            Self::RepairRequiresCheckedCandidate(_) => "repair_requires_checked_candidate",
+            Self::GitPushRejected { .. } => "git_push_rejected",
+            Self::Forge { .. } => "forge_error",
+            Self::ForgeEffectUnknown { .. } => "forge_effect_unknown",
+            Self::AmbiguousPullRequest { .. } => "ambiguous_pull_request",
+            Self::PullRequestHeadMismatch { .. } => "pull_request_head_mismatch",
+            Self::PullRequestClosed { .. } => "pull_request_closed",
+            Self::MergedPullRequestMismatch { .. } => "merged_pull_request_mismatch",
+            Self::ReviewPending { .. } => "review_pending",
+            Self::ReviewOverflow { .. } => "review_overflow",
+            Self::ReviewFeedbackOverflow { .. } => "review_feedback_overflow",
+            Self::DeliveryChecksPending { .. } => "delivery_checks_pending",
+            Self::DeliveryChecksFailed { .. } => "delivery_checks_failed",
+            Self::DeliveryChecksMissing { .. } => "delivery_checks_missing",
+            Self::CheckObservationOverflow { .. } => "check_observation_overflow",
+            Self::DecisionPending { .. } => "decision_pending",
+            Self::ReviewDecisionNotFound { .. } => "review_decision_not_found",
+            Self::ReviewDecisionNotRequired { .. } => "review_decision_not_required",
+            Self::ReviewDecisionConflict { .. } => "review_decision_conflict",
+            Self::InvalidReviewDecision(_) => "invalid_review_decision",
+            Self::OrchestratorUnavailable(_) => "orchestrator_unavailable",
+            Self::OrchestratorFailed(_) => "orchestrator_failed",
+            Self::MergeRefused { .. } => "merge_refused",
+            Self::InvalidListenAddress(_) => "invalid_listen_address",
+            Self::Http { .. } => "http_error",
         }
     }
 }
@@ -277,6 +387,123 @@ impl fmt::Display for Error {
                     "no sandboxed implementer CLI is available: {detail}"
                 )
             }
+            Self::TrustNotConfigured(repository_id) => write!(
+                formatter,
+                "repository {repository_id} has no trusted native review configuration; delivery is blocked"
+            ),
+            Self::DeliveryRequiresCheckedCandidate(task_id) => write!(
+                formatter,
+                "task {task_id} has no checked Candidate; run activate and settle before delivery"
+            ),
+            Self::RepairRequiresCheckedCandidate(task_id) => write!(
+                formatter,
+                "task {task_id} can only start a repair from its latest checked Candidate"
+            ),
+            Self::GitPushRejected { detail } => {
+                write!(formatter, "Git push was rejected: {detail}")
+            }
+            Self::Forge { action, detail } => {
+                write!(formatter, "GitHub {action} failed: {detail}")
+            }
+            Self::ForgeEffectUnknown { action, detail } => write!(
+                formatter,
+                "GitHub {action} returned an unknown effect; re-run delivery to reconcile: {detail}"
+            ),
+            Self::AmbiguousPullRequest { branch, count } => write!(
+                formatter,
+                "branch {branch} has {count} open pull requests; exactly one is required"
+            ),
+            Self::PullRequestHeadMismatch { expected, observed } => write!(
+                formatter,
+                "pull request head {observed} does not match Candidate {expected}"
+            ),
+            Self::PullRequestClosed { number, state } => {
+                write!(formatter, "pull request {number} is {state}, not open")
+            }
+            Self::MergedPullRequestMismatch { detail } => write!(
+                formatter,
+                "merged pull request does not match the persisted authorized Candidate: {detail}"
+            ),
+            Self::ReviewPending { task_id, head_sha } => write!(
+                formatter,
+                "no trusted native review for task {task_id} at PR head {head_sha}; checks alone cannot approve delivery"
+            ),
+            Self::ReviewOverflow { task_id } => write!(
+                formatter,
+                "native review observation for task {task_id} exceeded the bounded page; delivery fails closed"
+            ),
+            Self::ReviewFeedbackOverflow { task_id, review_id } => write!(
+                formatter,
+                "inline feedback for task {task_id} review {review_id} exceeded the bounded set; delivery fails closed"
+            ),
+            Self::DeliveryChecksPending { task_id } => write!(
+                formatter,
+                "selected CI checks for task {task_id} are still pending"
+            ),
+            Self::DeliveryChecksFailed { task_id } => {
+                write!(formatter, "selected CI checks for task {task_id} failed")
+            }
+            Self::DeliveryChecksMissing { task_id } => write!(
+                formatter,
+                "selected CI checks for task {task_id} are missing at the PR head"
+            ),
+            Self::CheckObservationOverflow { task_id } => write!(
+                formatter,
+                "CI check observation for task {task_id} exceeded the bounded page; delivery fails closed"
+            ),
+            Self::DecisionPending {
+                task_id,
+                candidate_sha,
+                review_id,
+            } => write!(
+                formatter,
+                "review {review_id} for task {task_id} at {candidate_sha} is awaiting an orchestrator or operator decision"
+            ),
+            Self::ReviewDecisionNotFound {
+                task_id,
+                candidate_sha,
+                review_id,
+            } => write!(
+                formatter,
+                "no actionable review {review_id} for task {task_id} at {candidate_sha}"
+            ),
+            Self::ReviewDecisionNotRequired {
+                task_id,
+                candidate_sha,
+                review_id,
+            } => write!(
+                formatter,
+                "review {review_id} for task {task_id} at {candidate_sha} already has a policy decision"
+            ),
+            Self::ReviewDecisionConflict {
+                task_id,
+                candidate_sha,
+                review_id,
+                existing,
+            } => write!(
+                formatter,
+                "review {review_id} for task {task_id} at {candidate_sha} already decided {existing}"
+            ),
+            Self::InvalidReviewDecision(message) => {
+                write!(formatter, "invalid review decision: {message}")
+            }
+            Self::OrchestratorUnavailable(detail) => write!(
+                formatter,
+                "no responsible orchestrator wake is available: {detail}"
+            ),
+            Self::OrchestratorFailed(detail) => {
+                write!(formatter, "responsible orchestrator wake failed: {detail}")
+            }
+            Self::MergeRefused { detail } => {
+                write!(
+                    formatter,
+                    "GitHub refused the expected-head merge: {detail}"
+                )
+            }
+            Self::InvalidListenAddress(detail) => {
+                write!(formatter, "invalid loopback listen address: {detail}")
+            }
+            Self::Http { detail } => write!(formatter, "HTTP request failed: {detail}"),
         }
     }
 }

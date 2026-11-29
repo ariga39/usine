@@ -1,0 +1,34 @@
+[
+  {
+    "id": 9100000006,
+    "node_id": "PRR_fixture_503_1",
+    "user": {
+      "login": "fixture-ai-reviewers[bot]",
+      "id": 900000001,
+      "type": "Bot",
+      "html_url": "https://example.test/apps/fixture-ai-reviewers"
+    },
+    "body": "<!-- fixture:run:00000000-0000-4000-8000-000000000006 -->\nTLDR: Clarify the fixture guidance before merging; its scope is ambiguous.\n\n- `AGENTS.md:37` and the fixture decision disagree on where observer state lives. Clarify the scope.\n\n---\n\n_Fixture AI reviews can be wrong._",
+    "state": "COMMENTED",
+    "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "submitted_at": "2026-11-29T01:45:48Z",
+    "author_association": "NONE",
+    "performed_via_github_app": null
+  },
+  {
+    "id": 9100000007,
+    "node_id": "PRR_fixture_503_2",
+    "user": {
+      "login": "fixture-ai-reviewers[bot]",
+      "id": 900000001,
+      "type": "Bot",
+      "html_url": "https://example.test/apps/fixture-ai-reviewers"
+    },
+    "body": "<!-- fixture:run:00000000-0000-4000-8000-000000000007 -->\nTLDR: Approve — no blocking issues found.\n\n---\n\n_Fixture AI reviews can be wrong._",
+    "state": "APPROVED",
+    "commit_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "submitted_at": "2026-11-29T01:50:48Z",
+    "author_association": "NONE",
+    "performed_via_github_app": null
+  }
+]

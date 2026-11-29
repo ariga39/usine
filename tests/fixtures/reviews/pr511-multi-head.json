@@ -1,0 +1,66 @@
+[
+  {
+    "id": 9100000001,
+    "node_id": "PRR_fixture_511_1",
+    "user": {
+      "login": "fixture-ai-reviewers[bot]",
+      "id": 900000001,
+      "type": "Bot",
+      "html_url": "https://example.test/apps/fixture-ai-reviewers"
+    },
+    "body": "<!-- fixture:run:00000000-0000-4000-8000-000000000001 -->\nTLDR: Request changes — fixture schema ownership can be modified before rejection.\n\n- `src/db.rs:97-102` enables journaling before validating ownership. Validate first and cover rejection with a fixture test.\n\n---\n\n_Fixture AI reviews can be wrong._",
+    "state": "DISMISSED",
+    "commit_id": "1111111111111111111111111111111111111111",
+    "submitted_at": "2026-11-29T03:35:10Z",
+    "author_association": "NONE",
+    "performed_via_github_app": null
+  },
+  {
+    "id": 9100000002,
+    "node_id": "PRR_fixture_511_2",
+    "user": {
+      "login": "fixture-ai-reviewers[bot]",
+      "id": 900000001,
+      "type": "Bot",
+      "html_url": "https://example.test/apps/fixture-ai-reviewers"
+    },
+    "body": "<!-- fixture:run:00000000-0000-4000-8000-000000000002 -->\nTLDR: Request changes — fixture crash recovery can leave the database inaccessible.\n\n- Allow an owned hot journal to recover before the ownership refusal.\n\n---\n\n_Fixture AI reviews can be wrong._",
+    "state": "DISMISSED",
+    "commit_id": "2222222222222222222222222222222222222222",
+    "submitted_at": "2026-11-29T03:50:06Z",
+    "author_association": "NONE",
+    "performed_via_github_app": null
+  },
+  {
+    "id": 9100000003,
+    "node_id": "PRR_fixture_511_3",
+    "user": {
+      "login": "fixture-ai-reviewers[bot]",
+      "id": 900000001,
+      "type": "Bot",
+      "html_url": "https://example.test/apps/fixture-ai-reviewers"
+    },
+    "body": "<!-- fixture:run:00000000-0000-4000-8000-000000000003 -->\nTLDR: Request changes — the fixture ownership probe can disturb SQLite locks.\n\n- Use a SQLite-managed handle for the header check.\n\n---\n\n_Fixture AI reviews can be wrong._",
+    "state": "DISMISSED",
+    "commit_id": "3333333333333333333333333333333333333333",
+    "submitted_at": "2026-11-29T03:59:54Z",
+    "author_association": "NONE",
+    "performed_via_github_app": null
+  },
+  {
+    "id": 9100000004,
+    "node_id": "PRR_fixture_511_4",
+    "user": {
+      "login": "fixture-ai-reviewers[bot]",
+      "id": 900000001,
+      "type": "Bot",
+      "html_url": "https://example.test/apps/fixture-ai-reviewers"
+    },
+    "body": "<!-- fixture:run:00000000-0000-4000-8000-000000000004 -->\nTLDR: Approve — no blocking issues found.\n\nOptional: document the fixture error code.\n\n---\n\n_Fixture AI reviews can be wrong._",
+    "state": "APPROVED",
+    "commit_id": "4444444444444444444444444444444444444444",
+    "submitted_at": "2026-11-29T04:10:35Z",
+    "author_association": "NONE",
+    "performed_via_github_app": null
+  }
+]
