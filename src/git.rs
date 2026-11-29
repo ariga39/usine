@@ -80,14 +80,16 @@ pub fn candidate_ref(namespace: &str, job_id: i64) -> String {
     format!("refs/usine/{namespace}/activations/{job_id}")
 }
 
-/// Return whether `sha` names a commit in the repository.
-pub async fn commit_exists(common_dir: &str, sha: &str) -> Result<bool> {
-    let output = git(
-        common_dir,
-        &["cat-file", "-e", &format!("{sha}^{{commit}}")],
-    )
-    .await?;
-    Ok(output.status.success())
+/// Return whether the raw object named by `sha` is a commit.
+///
+/// `cat-file -t` does not peel annotated tags or other objects, so a supplied
+/// tag object cannot silently resolve to a different commit.
+pub async fn is_commit(common_dir: &str, sha: &str) -> Result<bool> {
+    let output = git(common_dir, &["cat-file", "-t", sha]).await?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim() == "commit")
 }
 
 /// Export one commit as a bundle using a private, temporary ref.

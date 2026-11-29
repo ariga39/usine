@@ -68,9 +68,9 @@ impl Engine {
         if task.base_sha.is_empty() {
             return Err(Error::invalid(format!("task {task_id} has no source_sha")));
         }
-        if !git::commit_exists(&repository.common_dir, &task.base_sha).await? {
+        if !git::is_commit(&repository.common_dir, &task.base_sha).await? {
             return Err(Error::invalid(format!(
-                "task {task_id} source commit {} does not exist in repository {}",
+                "task {task_id} source {} is not a commit in repository {}",
                 task.base_sha, repository.id
             )));
         }
@@ -364,6 +364,12 @@ impl Engine {
             &destination,
         )
         .await?;
+        if !git::is_commit(&repository.common_dir, &candidate_sha).await? {
+            git::delete_ref(&repository.common_dir, &destination).await?;
+            return Err(Error::invalid(format!(
+                "candidate {candidate_sha} is not a commit"
+            )));
+        }
         if !git::is_strict_ancestor(&repository.common_dir, &job.source_sha, &candidate_sha).await?
         {
             git::delete_ref(&repository.common_dir, &destination).await?;
