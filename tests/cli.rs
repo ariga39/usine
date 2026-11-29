@@ -538,6 +538,34 @@ fn concurrent_first_opens_initialize_one_schema() {
 }
 
 #[test]
+fn rejects_acceptance_checks_without_a_project_check() {
+    let harness = Harness::new();
+    let repository = harness.repository_path("alpha");
+    let document = harness.write_document(
+        "acceptance-only.json",
+        &json!({
+            "id": "alpha",
+            "path": repository,
+            "owner": "acme",
+            "name": "alpha",
+            "baseBranch": "main",
+            "acceptanceChecks": [{
+                "id": "only",
+                "command": "true",
+                "timeoutMs": 1000
+            }]
+        }),
+    );
+    let output = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        document.to_str().expect("registration path"),
+    ]);
+    assert_failure_code(&output, "invalid_registration");
+}
+
+#[test]
 fn upgrades_an_r1_1_database_and_allows_one_initial_check_configuration() {
     let harness = Harness::new();
     let repository = harness.repository_path("alpha");

@@ -104,6 +104,9 @@ fn validate_check_set(
     project_check: Option<&ProjectCheck>,
     acceptance_checks: &[AcceptanceCheck],
 ) -> std::result::Result<(), String> {
+    if project_check.is_none() && !acceptance_checks.is_empty() {
+        return Err("projectCheck is required when acceptanceChecks are present".to_owned());
+    }
     if let Some(check) = project_check {
         validate_check_command("projectCheck", &check.command, check.timeout_ms)?;
     }

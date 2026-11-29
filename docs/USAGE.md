@@ -73,10 +73,10 @@ export USINE_STATE_DIR="$PWD/.tmp/usine-v2-state"
 }
 ```
 
-`projectCheck` and `acceptanceChecks` are optional at registration so an R1-1
-Repository remains readable, but `task activate` requires a `projectCheck`.
-Check commands are nonblank strings bounded to 4096 bytes; each timeout is
-positive and at most 24 hours. Acceptance identifiers must be unique safe
+`projectCheck` is optional at registration so an R1-1 Repository remains
+readable, but `task activate` requires it. `acceptanceChecks` may only be present
+when `projectCheck` is also present. Check commands are nonblank strings bounded
+to 4096 bytes; each timeout is positive and at most 24 hours. Acceptance identifiers must be unique safe
 identifiers. Registration identity and configured checks are immutable. An
 R1-1 registration whose checks are both absent may set `projectCheck` and its
 acceptance checks once; after that, changing or clearing them fails with
