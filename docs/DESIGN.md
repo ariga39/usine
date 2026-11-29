@@ -2,51 +2,116 @@
 status: current
 design_version: 2.0
 updated: 2026-11-29
-issue: https://github.com/ariga39/usine/issues/507
+issue: https://github.com/ariga39/usine/issues/508
 ---
 
 # Usine product design
 
-> **Implementation transition.** The active implementation is the Rust v2 R1-1
+> **Implementation transition.** The active implementation is the Rust v2 R1-2
 > slice in §0. Sections 1–8 retain the TypeScript-era product contract as the
-> reference for R1-2 and R1-3; they are not a description of the current Rust
-> binary. [D-047](DECISIONS.md) records the stack cutover.
+> reference for R1-3; they are not a description of the current Rust binary.
+> [D-047](DECISIONS.md) records the stack cutover and [D-048](DECISIONS.md)
+> records the R1-2 Implementer boundary.
 
-## 0. Rust v2 R1-1 slice
+## 0. Rust v2 R1-2 slice
 
 The current binary is one Rust 2024 crate with a thin CLI over the same library
-functions. It proves the first durable loop: register and view a Repository,
-admit and view a Task, validate its exact base SHA, and reserve one writer lease
-per Repository. R1-1 does not create worktrees, start an Implementer, run
-project checks, review, call GitHub, merge, or migrate TypeScript data.
+functions. It proves the first durable loop and one isolated Implementer
+activation: register and view a Repository, admit and view a Task, validate its
+exact base SHA, reserve one writer lease per Repository, start one Implementer in
+a detached worktree, freeze its clean descendant commit as the exact Candidate
+SHA, and run host checks in a separate exact-SHA checkout. R1-2 does not review,
+call GitHub, deliver, merge, or migrate TypeScript data.
 
 The durable facts are deliberately small:
 
 | Fact | Meaning and owner |
 |---|---|
-| Repository registration | Immutable identifier, canonical local path, `owner`/`name`, base branch, and registration time. A repository identifier, path, and fact set are unique. |
+| Repository registration | Immutable identifier, canonical local path, `owner`/`name`, base branch, optional `projectCheck`, `acceptanceChecks`, and registration time. A repository identifier, path, and fact set are unique. An R1-1 registration with both check fields absent may set `projectCheck` and acceptance checks once without changing identity. |
 | Task contract | Immutable identifier, registered Repository, full lowercase 40-character base SHA, instructions, acceptance items, and non-goals. |
 | Writer lease | One row per Repository naming the admitted writer Task and acquisition time. It is reserved in the same immediate SQLite transaction as admission. |
+| Activation | One implementer attempt with a monotonic number, deterministic `hc` terminal name, worktree path, status, and optional exact Candidate SHA. |
+| Check result | One bounded host command result for an exact Candidate SHA, recorded as project or acceptance evidence. |
 
-The CLI surface is `repository register|list|get` and `task submit|list|get`,
-with `task admit` as an alias. `--json` emits the durable object or an error
-object; human output is the default. The full command, schema examples, and
-error codes are in [USAGE](USAGE.md).
+The CLI surface is `repository register|list|get` and
+`task submit|activate|settle|cancel|list|get`, with `task admit` as an alias.
+`--json` emits the durable object or an error object; human output is the
+default. The full command, schema examples, and error codes are in
+[USAGE](USAGE.md).
+
+`task activate` prepares `<state>/workspaces/<task>/<activation>` from the
+registered base SHA, writes a read-only task brief under the state directory,
+passes its absolute path in the prompt, and starts one host-selected native CLI
+through `hc run --bg --no-parent`. The terminal has a deterministic name bounded
+to 32 characters, derived from one hash of the canonical state directory,
+Repository, Task, and activation plus a short task prefix. Usine labels carry the
+full state token, Repository identity, Task, and activation for cleanup. The brief does not overwrite a project-owned file or change shared Git
+configuration. The worker receives an isolated home and XDG roots under the state
+directory plus only portable values and credential-free Git settings. Host checks
+use a separate empty home under the state directory. Neither environment
+inherits the host `HOME` or XDG configuration, so default `gh` discovery cannot
+see host account credentials. Checks receive only the host rustup toolchain
+location (explicit `RUSTUP_HOME` or existing `$HOME/.rustup`), also provided to
+workers so cargo/rustc shims resolve; Cargo configuration and credentials stay
+in the isolated check home. Workers receive a neutral credential-free commit
+identity instead of host/global Git settings. A host-selected implementer may read provider
+settings only through what its own program provisions, such as a wrapper that
+sets a provider home; Usine forwards no host provider or Forge configuration.
+The Implementer command comes from `USINE_IMPLEMENTER`; it is a JSON
+`{program, args}` document with `{worktree}` and `{prompt}` placeholders and
+must declare `--sandbox workspace-write`. Usine has no default implementer,
+model, or provider profile and does not fall back to another adapter. A command
+that omits the native write sandbox is refused before any terminal starts. The
+trusted boundary is the local host account and the host-selected Implementer; the
+native CLI sandbox remains the worker sandbox.
+
+`task settle` treats `hc wait` as an observation only. After the terminal stops,
+Usine removes its own labeled terminal, requires a clean worktree, reads `HEAD`,
+rejects an unchanged base SHA as an empty run, verifies descent from the base,
+retains the Candidate under `refs/usine/candidates/<full-candidate-sha>` and
+records the exact SHA; a ref failure preserves the only candidate worktree. It then creates a disposable detached checkout at that
+Candidate, runs the Repository `projectCheck`, runs `acceptanceChecks` only after
+the project check passes, reads check logs through a capped byte limit, stores
+bounded outputs, and verifies `HEAD` and tracked files against the Candidate
+between commands so later checks cannot consume earlier tracked changes. It then
+removes the checkout. A timed-out or normally exited check's
+process group is reclaimed before the next check or checkout removal. Failed
+checks leave the Task at `candidate`; passed checks move it to `checked`.
+A settle that loses the activation-state recheck does not touch the terminal or
+worktree. Failed `hc` cleanup leaves the activation and worktree recoverable;
+only the transition owner removes the worktree after `hc` confirms the terminal
+stopped. Activation startup and cancel/cleanup share a real per-task lock; it is
+not held while waiting for the Implementer. Host checks hold the lock and mark the
+activation `checking`, which prevents a replacement activation while checks run.
+A cancel during checking waits for that check's existing timeout before cleanup;
+there is no in-process cancellation mechanism. Activation transitions are also
+fenced by durable status: a committed
+cancellation prevents a late activate or settle from recording running,
+candidate, or checking state. Failed checks leave the Task at `candidate` so a
+later activation can retry. `task cancel` reclaims the current terminal and worktree without touching
+any terminal whose Usine labels do not match.
 
 The Rust state directory is selected by `--state-dir`, `USINE_STATE_DIR`, or the
-Usine XDG state root. Its fixed leaf is `<state-dir>/usine-v2.sqlite3`; there is
-no arbitrary database path. The TypeScript `usine.sqlite` beside it is never
+Usine XDG state root. It is created and canonicalized before any database,
+worktree, brief, or implementer path is derived, so a relative entry resolves
+once and reaches Git and `hc` as an absolute path. Its fixed leaf is
+`<state-dir>/usine-v2.sqlite3`; there is no arbitrary database path. The TypeScript `usine.sqlite` beside it is never
 opened. A symlink at the fixed leaf is rejected with `database_leaf_symlink`.
 One SQLite connection and an immediate transaction perform initialization,
 reject a foreign or WIP schema and a newer version, and let SQLite recover an
 owned v2 hot journal natively. The full lowercase 40-character SHA is validated
 in Rust before persistence. Lease uniqueness is enforced by an immediate SQLite
-transaction and a unique lease row; neither depends on CLI prose.
+transaction and a unique lease row; activation identity and check uniqueness
+have their own SQLite constraints. An R1-1 schema version 1 file at the fixed
+leaf upgrades in place to version 2, preserving its Repository and Task rows.
+None of these depends on CLI prose.
 
-R1-1 keeps the Task at `admitted` and retains its lease. A later slice owns the
-legal terminal transition and release. Tests cover the observable CLI loop,
-exact-SHA rejection, same-Repository refusal, concurrent admission, and
-untouched TypeScript database evidence.
+R1-2 keeps the writer lease after a checked Candidate; R1-3 owns delivery,
+review, terminal release, and re-activation policy. Tests cover the observable
+CLI loop, exact-SHA rejection, same-Repository refusal, concurrent admission,
+untouched TypeScript database evidence, schema upgrade, clean Candidate freeze,
+empty and dirty run rejection, credential-free worker execution, exact-checkout
+checks, and terminal reclamation.
 
 ## 1. Problem, product outcome, and boundary
 

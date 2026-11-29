@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Barrier};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -431,7 +431,7 @@ fn refuses_a_newer_schema_version() {
     {
         let connection = Connection::open(&harness.database).expect("newer database");
         connection
-            .pragma_update(None, "user_version", 2)
+            .pragma_update(None, "user_version", 3)
             .expect("newer schema version");
     }
     let bytes_before = fs::read(&harness.database).expect("newer bytes");
@@ -533,8 +533,191 @@ fn concurrent_first_opens_initialize_one_schema() {
         }));
     }
     for worker in workers {
-        assert_eq!(worker.join().expect("worker").expect("open"), 1);
+        assert_eq!(worker.join().expect("worker").expect("open"), 2);
     }
+}
+
+#[test]
+fn rejects_acceptance_checks_without_a_project_check() {
+    let harness = Harness::new();
+    let repository = harness.repository_path("alpha");
+    let document = harness.write_document(
+        "acceptance-only.json",
+        &json!({
+            "id": "alpha",
+            "path": repository,
+            "owner": "acme",
+            "name": "alpha",
+            "baseBranch": "main",
+            "acceptanceChecks": [{
+                "id": "only",
+                "command": "true",
+                "timeoutMs": 1000
+            }]
+        }),
+    );
+    let output = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        document.to_str().expect("registration path"),
+    ]);
+    assert_failure_code(&output, "invalid_registration");
+}
+
+#[test]
+fn upgrades_an_r1_1_database_and_allows_one_initial_check_configuration() {
+    let harness = Harness::new();
+    let repository = harness.repository_path("alpha");
+    let canonical = fs::canonicalize(&repository).expect("canonical repository");
+    let canonical_text = canonical.to_str().expect("utf-8 path");
+    {
+        let connection = Connection::open(&harness.database).expect("r1-1 database");
+        connection
+            .execute_batch(
+                "CREATE TABLE repositories (\
+                     id TEXT PRIMARY KEY,\
+                     path TEXT NOT NULL UNIQUE,\
+                     owner TEXT NOT NULL,\
+                     name TEXT NOT NULL,\
+                     base_branch TEXT NOT NULL,\
+                     registered_at_ms INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE tasks (\
+                     id TEXT PRIMARY KEY,\
+                     repository_id TEXT NOT NULL REFERENCES repositories(id),\
+                     base_sha TEXT NOT NULL,\
+                     contract_json TEXT NOT NULL,\
+                     status TEXT NOT NULL,\
+                     admitted_at_ms INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE repository_leases (\
+                     repository_id TEXT PRIMARY KEY REFERENCES repositories(id),\
+                     task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),\
+                     acquired_at_ms INTEGER NOT NULL\
+                 );\
+                 CREATE INDEX tasks_by_repository ON tasks(repository_id);",
+            )
+            .expect("r1-1 schema");
+        connection
+            .execute(
+                "INSERT INTO repositories \
+                     (id, path, owner, name, base_branch, registered_at_ms) \
+                     VALUES ('alpha', ?1, 'acme', 'alpha', 'main', 1)",
+                params![canonical_text],
+            )
+            .expect("r1-1 repository");
+        connection
+            .pragma_update(None, "user_version", 1)
+            .expect("r1-1 version");
+    }
+
+    let output = harness.run(&["--json", "repository", "list"]);
+    assert_success(&output);
+    let repositories = stdout_json(&output);
+    assert_eq!(repositories[0]["id"], "alpha");
+    assert!(repositories[0]["projectCheck"].is_null());
+    assert_eq!(repositories[0]["acceptanceChecks"], json!([]));
+    let registered_at_ms = repositories[0]["registeredAtMs"].clone();
+
+    let configured_document = harness.write_document(
+        "configure.json",
+        &json!({
+            "id": "alpha",
+            "path": canonical_text,
+            "owner": "acme",
+            "name": "alpha",
+            "baseBranch": "main",
+            "projectCheck": {
+                "command": "test -f configured",
+                "timeoutMs": 1000
+            },
+            "acceptanceChecks": [{
+                "id": "configured",
+                "command": "test -f configured",
+                "timeoutMs": 1000
+            }]
+        }),
+    );
+    let output = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        configured_document.to_str().expect("configured path"),
+    ]);
+    assert_success(&output);
+    let configured = stdout_json(&output);
+    assert_eq!(configured["projectCheck"]["command"], "test -f configured");
+    assert_eq!(configured["acceptanceChecks"][0]["id"], "configured");
+    assert_eq!(configured["path"], canonical_text);
+    assert_eq!(configured["registeredAtMs"], registered_at_ms);
+
+    let repeated = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        configured_document.to_str().expect("configured path"),
+    ]);
+    assert_success(&repeated);
+    assert_eq!(
+        stdout_json(&repeated)["projectCheck"]["command"],
+        "test -f configured"
+    );
+
+    let changed = harness.write_document(
+        "changed.json",
+        &json!({
+            "id": "alpha",
+            "path": canonical_text,
+            "owner": "acme",
+            "name": "alpha",
+            "baseBranch": "main",
+            "projectCheck": {
+                "command": "test -f changed",
+                "timeoutMs": 1000
+            },
+            "acceptanceChecks": []
+        }),
+    );
+    let output = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        changed.to_str().expect("changed path"),
+    ]);
+    assert_failure_code(&output, "repository_conflict");
+
+    let cleared = harness.write_document(
+        "cleared.json",
+        &json!({
+            "id": "alpha",
+            "path": canonical_text,
+            "owner": "acme",
+            "name": "alpha",
+            "baseBranch": "main"
+        }),
+    );
+    let output = harness.run(&[
+        "--json",
+        "repository",
+        "register",
+        cleared.to_str().expect("cleared path"),
+    ]);
+    assert_failure_code(&output, "repository_conflict");
+
+    let connection = Connection::open(&harness.database).expect("upgraded database");
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("schema version");
+    assert_eq!(version, 2);
+    let activations: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'task_activations'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("activation table");
+    assert_eq!(activations, 1);
 }
 
 #[test]
@@ -551,6 +734,8 @@ fn concurrent_admissions_produce_exactly_one_writer() {
             owner: "acme".to_owned(),
             name: "alpha".to_owned(),
             base_branch: "main".to_owned(),
+            project_check: None,
+            acceptance_checks: Vec::new(),
         };
         usine::store::register_repository(&mut connection, &registration).expect("registration");
     }
