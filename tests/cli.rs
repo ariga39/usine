@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::Command as CargoCommand;
 use nix::sys::signal::{Signal, kill};
+use nix::sys::stat::{Mode, umask};
 use nix::unistd::Pid;
 use predicates::prelude::*;
 use serde_json::{Value, json};
@@ -24,16 +26,23 @@ struct Daemon {
 
 impl Daemon {
     fn start(state: &Path) -> Self {
-        let log = state.join("daemon.log");
+        let log = state.with_extension("daemon.log");
         let file = File::create(&log).expect("daemon log");
-        let child = Command::new(USINE)
+        let mut command = Command::new(USINE);
+        command
             .arg("--state-dir")
             .arg(state)
             .arg("daemon")
             .stdout(Stdio::null())
-            .stderr(Stdio::from(file))
-            .spawn()
-            .expect("start usine daemon");
+            .stderr(Stdio::from(file));
+        // SAFETY: the closure only changes the child's umask before exec.
+        unsafe {
+            command.pre_exec(|| {
+                let _ = umask(Mode::empty());
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("start usine daemon");
         let mut daemon = Self {
             child,
             state: state.to_path_buf(),
@@ -138,6 +147,14 @@ fn state_directory(temporary: &TempDir) -> PathBuf {
     state
 }
 
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path)
+        .expect("path metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
 fn git(path: &Path, arguments: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
@@ -176,6 +193,7 @@ fn daemon_owns_the_state_directory_and_recovers_stale_sockets() {
     let temporary = TempDir::new().expect("temp directory");
     let state = state_directory(&temporary);
     let socket = state.join("usine.sock");
+    let state_mode = mode(&state);
 
     let stale = UnixListener::bind(&socket).expect("stale socket");
     drop(stale);
@@ -184,7 +202,12 @@ fn daemon_owns_the_state_directory_and_recovers_stale_sockets() {
     let daemon = Daemon::start(&state);
     let metadata = fs::symlink_metadata(&socket).expect("socket metadata");
     assert!(metadata.file_type().is_socket());
-    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(mode(&socket), 0o600);
+    assert_eq!(
+        mode(&state),
+        state_mode,
+        "the daemon must leave an existing state directory mode unchanged"
+    );
 
     CargoCommand::cargo_bin("usine")
         .expect("usine binary")
@@ -208,6 +231,20 @@ fn daemon_owns_the_state_directory_and_recovers_stale_sockets() {
     assert!(socket.exists(), "SIGKILL leaves a stale socket");
 
     let daemon = Daemon::start(&state);
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn daemon_creates_private_state_under_permissive_launch_mask() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = temporary.path().join("state");
+    assert!(!state.exists());
+
+    let daemon = Daemon::start(&state);
+    assert_eq!(mode(&state), 0o700);
+    assert_eq!(mode(&state.join("usine.sock")), 0o600);
+    assert!(state.join("usine-v3.sqlite").is_file());
+
     assert!(daemon.shutdown().success());
 }
 
