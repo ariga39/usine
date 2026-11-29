@@ -56,7 +56,6 @@ async fn probe_command(msb: &str, arguments: &[&str]) -> Result<()> {
 /// One executed sandbox phase.
 #[derive(Debug)]
 pub struct SandboxRun {
-    pub launched: bool,
     pub timed_out: bool,
     pub success: bool,
     pub exit_code: Option<i32>,
@@ -80,7 +79,7 @@ pub struct SandboxRequest<'a> {
 /// The host timeout matches the configured maximum duration. The exact VM name
 /// is supplied by the durable job record, and no GitHub credential is passed.
 pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
-    let brief_mount = format!("{}:{BRIEF_GUEST_DIR}", path_text(request.brief_dir)?);
+    let brief_mount = format!("{}:{BRIEF_GUEST_DIR}:ro", path_text(request.brief_dir)?);
     let exchange_mount = format!("{}:{EXCHANGE_GUEST_DIR}", path_text(request.exchange_dir)?);
     let duration = format!("{}s", request.max_duration_seconds);
     let script_path = format!("{BRIEF_GUEST_DIR}/{}", request.script);
@@ -132,7 +131,6 @@ pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
     .await
     {
         Ok(Ok(output)) => Ok(SandboxRun {
-            launched: true,
             timed_out: false,
             success: output.status.success(),
             exit_code: output.status.code(),
@@ -143,7 +141,6 @@ pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
             request.name
         ))),
         Err(_) => Ok(SandboxRun {
-            launched: true,
             timed_out: true,
             success: false,
             exit_code: None,

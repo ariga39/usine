@@ -82,6 +82,32 @@ case "${1:-}" in
       esac
     done
     printf 'run %s\n' "$name" >> "$log"
+    parse_mount() {
+      spec="$1"
+      host="${spec%%:*}"
+      rest="${spec#*:}"
+      guest="${rest%%:*}"
+      options=""
+      case "$rest" in
+        *:*) options="${rest#*:}" ;;
+      esac
+    }
+    for mount in $mounts; do
+      parse_mount "$mount"
+      if [ "$guest" = "/usine/brief" ]; then
+        if [ "$options" != "ro" ]; then
+          echo "brief mount must be read-only: $mount" >&2
+          exit 40
+        fi
+        printf 'mount /usine/brief ro\n' >> "$log"
+      elif [ "$guest" = "/usine/exchange" ]; then
+        if [ -n "$options" ]; then
+          echo "exchange mount must remain writable: $mount" >&2
+          exit 41
+        fi
+        printf 'mount /usine/exchange writable\n' >> "$log"
+      fi
+    done
     old_ifs="$IFS"
     IFS='
 '
@@ -89,8 +115,7 @@ case "${1:-}" in
       key="${pair%%=*}"
       value="${pair#*=}"
       for mount in $mounts; do
-        host="${mount%%:*}"
-        guest="${mount#*:}"
+        parse_mount "$mount"
         case "$value" in
           "$guest"|"$guest"/*) value="$host${value#"$guest"}" ;;
         esac
@@ -100,8 +125,7 @@ case "${1:-}" in
     bash_path="$1"
     script_path="$2"
     for mount in $mounts; do
-      host="${mount%%:*}"
-      guest="${mount#*:}"
+      parse_mount "$mount"
       case "$script_path" in
         "$guest"|"$guest"/*) script_path="$host${script_path#"$guest"}" ;;
       esac
@@ -151,7 +175,10 @@ case "$scenario" in
     ;;
   hold)
     : > "$dir/hold-started"
+    attempts=0
     while [ ! -f "$dir/release" ]; do
+      attempts=$((attempts + 1))
+      [ "$attempts" -ge 600 ] && exit 8
       sleep 0.05
     done
     commit_changes
@@ -159,7 +186,10 @@ case "$scenario" in
   concurrent)
     : > "$dir/concurrent-$$"
     count=0
+    attempts=0
     while [ "$count" -lt 2 ]; do
+      attempts=$((attempts + 1))
+      [ "$attempts" -ge 200 ] && exit 8
       count="$(ls "$dir"/concurrent-* 2>/dev/null | wc -l | tr -d ' ')"
       [ "$count" -ge 2 ] && break
       sleep 0.05
@@ -542,6 +572,10 @@ fn runs_a_dual_vm_codejob_and_persists_check_evidence() {
     assert_eq!(checks[1]["kind"], "acceptance");
     assert_eq!(checks[1]["status"], "passed");
     assert_eq!(checks[1]["command"], multiline);
+
+    let log = fake.log_text();
+    assert!(log.contains("mount /usine/brief ro"), "{log}");
+    assert!(log.contains("mount /usine/exchange writable"), "{log}");
 
     let calls = fake.calls();
     let implementer = job["implementer_vm"].as_str().expect("implementer VM");
@@ -1032,5 +1066,13 @@ fn propagates_bundle_export_failure_before_launching_a_vm() {
     let failure = job["failure"].as_str().expect("failure");
     assert!(failure.contains("cannot export source bundle"), "{failure}");
     assert!(fake.calls().is_empty(), "no VM may be created");
+    assert_eq!(
+        git_stdout(
+            &repository_path,
+            &["for-each-ref", "--format=%(refname)", "refs/usine/"]
+        ),
+        "",
+        "the temporary export ref must be removed after a bundle failure"
+    );
     daemon.stop();
 }

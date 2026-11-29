@@ -189,7 +189,7 @@ fn router(state: AppState) -> Router {
         .route("/repositories/{id}", get(get_repository))
         .route(
             "/repositories/{id}/configuration",
-            get(get_repository_configuration).post(set_repository_configuration),
+            post(set_repository_configuration),
         )
         .route("/tasks", post(admit_task))
         .route("/tasks/{id}", get(get_task))
@@ -221,20 +221,6 @@ async fn get_repository(
     Ok(Json(state.with(|connection| {
         store::get_repository(connection, id)
     })?))
-}
-
-async fn get_repository_configuration(
-    State(state): State<AppState>,
-    RoutePath(id): RoutePath<i64>,
-) -> std::result::Result<Json<RepositoryConfiguration>, Error> {
-    state
-        .with(|connection| store::get_repository_configuration(connection, id))?
-        .map(Json)
-        .ok_or_else(|| {
-            Error::not_found(format!(
-                "repository {id} has no sandbox/check configuration"
-            ))
-        })
 }
 
 async fn set_repository_configuration(

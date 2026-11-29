@@ -77,11 +77,6 @@ pub enum RepositoryCommand {
         #[arg(long, default_value_t = 3600)]
         max_duration_seconds: u64,
     },
-    /// Show a repository's sandbox and check settings.
-    Config {
-        /// Durable repository identifier.
-        repository_id: i64,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -205,11 +200,6 @@ async fn execute(cli: &Cli) -> Result<()> {
                     })),
                 )
             }
-            RepositoryCommand::Config { repository_id } => (
-                Method::GET,
-                format!("/repositories/{repository_id}/configuration"),
-                None,
-            ),
         },
         Command::Task { command } => match command {
             TaskCommand::Admit {

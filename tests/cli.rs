@@ -586,7 +586,6 @@ fn parses_every_normal_cli_invocation() {
         &["repository", "register", "--help"][..],
         &["repository", "get", "--help"][..],
         &["repository", "configure", "--help"][..],
-        &["repository", "config", "--help"][..],
         &["task", "--help"][..],
         &["task", "admit", "--help"][..],
         &["task", "get", "--help"][..],
@@ -620,7 +619,6 @@ fn parses_every_normal_cli_invocation() {
         &["task", "get", "1"][..],
         &["task", "cancel", "1"][..],
         &["task", "run", "1"][..],
-        &["repository", "config", "1"][..],
         &[
             "repository",
             "configure",
