@@ -1,39 +1,53 @@
 # Usine
 
-Usine is a local TypeScript and Node.js software-delivery coordinator. Its product direction is to turn one guardian-authored, user-authorized Campaign plan into accepted Repository outcomes without requiring a person to start, review, merge, or advance every Task. Durable Campaign and Task facts, rather than process state or agent prose, decide recovery and completion.
+Usine is a local software-delivery coordinator. It turns an authorized Task
+into an isolated implementation, project checks, independent exact-SHA review,
+and credential-scoped GitHub delivery. Durable facts, rather than agent prose or
+process state, decide lifecycle and completion.
 
-## Supported boundary
+## Current implementation
 
-The implemented Task delivery leaf is intentionally bounded:
+The active implementation is the Rust v2 R1-1 slice: one `usine` binary backed
+by its own SQLite database. It registers and views Repositories, admits and
+views Tasks, validates full lowercase commit SHAs, and enforces one writer lease
+per Repository.
 
-- one local server and a finite active-Task capacity;
-- one writer lease per registered Repository;
-- statically selected Codex SDK, Codex App Server, or qualified source-internal OpenCode2 implementer/reviewer sessions behind one task-oriented adapter;
-- GitHub as the current forge and bounded read surface;
-- explicit Task Contract delivery authority, with merge authority granted only by `authorization.merge: true`;
-- transient live observation plus durable Task-local event history.
-
-The server also admits a committed Goal Contract through a host-owned publication anchor, accepts its guardian-authored Task Proposals, and after explicit handoff admits eligible Tasks through the delivery leaf, reduces owning accepted exact-SHA delivery into live Outcome evidence, and accepts only complete Campaigns. An exhausted or blocked incomplete plan becomes a durable decision request; explicit host authority can abandon an unresolved Campaign. Automatic semantic decomposition, concurrent writers for one Repository, a distributed scheduler, automatic merge without explicit authority, and provider negotiation remain outside the boundary. The current architecture and durable decisions are documented in [`docs/DESIGN.md`](docs/DESIGN.md) and [`docs/DECISIONS.md`](docs/DECISIONS.md).
+R1-1 does not yet create worktrees, start `hc` Implementers, run project checks,
+call GitHub, review, or merge. The TypeScript tree remains in the repository as
+reference for later slices; the Rust binary never opens its `usine.sqlite`
+database.
 
 ## Quick start
 
-From a fresh checkout with Node 24 and the pinned package manager available:
+With Rust 1.85 or newer:
 
 ```sh
-corepack enable
-corepack pnpm install --frozen-lockfile
-corepack pnpm build
+cargo build --release
+./target/release/usine --help
 ```
 
-For host setup, Repository registration, guardian-authored Campaign handoff, server operation, observation, and bounded retry, follow [`docs/AGENT_QUICKSTART.md`](docs/AGENT_QUICKSTART.md).
+Follow [`docs/USAGE.md`](docs/USAGE.md) for database selection, Repository
+registration, Task admission, JSON output, and error codes.
+
+Verification:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
 
 ## Documentation map
 
-- [`AGENTS.md`](AGENTS.md): short bootstrap for an agent developing Usine itself.
-- [`docs/AGENT_QUICKSTART.md`](docs/AGENT_QUICKSTART.md): task-oriented operation of Usine from prerequisites through recovery.
-- [`docs/DESIGN.md`](docs/DESIGN.md): current product architecture, boundaries, and evidence.
-- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md): Git, testing, review, and repository-development protocol.
-- [`docs/DECISIONS.md`](docs/DECISIONS.md): durable technical decisions and re-entry conditions.
+- [`AGENTS.md`](AGENTS.md): bootstrap for an agent developing Usine itself.
+- [`docs/USAGE.md`](docs/USAGE.md): current Rust CLI operation and guarantees.
+- [`docs/DESIGN.md`](docs/DESIGN.md): current Rust v2 slice and the retained
+  product design for later slices.
+- [`docs/DECISIONS.md`](docs/DECISIONS.md): durable technical decisions and
+  re-entry conditions.
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) and
+  [`docs/AGENT_QUICKSTART.md`](docs/AGENT_QUICKSTART.md): TypeScript-era
+  development and operation reference, not the R1-1 build path.
 
 ## License
 
