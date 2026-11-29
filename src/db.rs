@@ -1,0 +1,223 @@
+//! The Rust state directory and its fixed SQLite file.
+//!
+//! R1-1 uses `<state-dir>/usine-v2.sqlite3`. The TypeScript `usine.sqlite` in
+//! the same directory is never selected. No arbitrary database path is
+//! accepted, and the fixed leaf must not be a symlink.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+
+use crate::error::{Error, Result};
+
+pub const DATABASE_FILE: &str = "usine-v2.sqlite3";
+pub const STATE_DIR_ENV: &str = "USINE_STATE_DIR";
+pub const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE repositories (
+    id              TEXT PRIMARY KEY,
+    path            TEXT NOT NULL UNIQUE,
+    owner           TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    base_branch     TEXT NOT NULL,
+    registered_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE tasks (
+    id              TEXT PRIMARY KEY,
+    repository_id   TEXT NOT NULL REFERENCES repositories(id),
+    base_sha        TEXT NOT NULL,
+    contract_json   TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    admitted_at_ms  INTEGER NOT NULL
+);
+
+CREATE TABLE repository_leases (
+    repository_id   TEXT PRIMARY KEY REFERENCES repositories(id),
+    task_id         TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    acquired_at_ms  INTEGER NOT NULL
+);
+
+CREATE INDEX tasks_by_repository ON tasks(repository_id);
+"#;
+
+/// Resolve `--state-dir`, then `USINE_STATE_DIR`, then the Usine state root.
+pub fn resolve_state_dir(
+    explicit: Option<PathBuf>,
+    get_env: impl Fn(&str) -> Option<OsString>,
+) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    if let Some(path) = non_empty(get_env(STATE_DIR_ENV)) {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(state_home) = non_empty(get_env("XDG_STATE_HOME")) {
+        return Ok(PathBuf::from(state_home).join("usine"));
+    }
+    if let Some(home) = non_empty(get_env("HOME")) {
+        return Ok(PathBuf::from(home).join(".local/state/usine"));
+    }
+    Err(Error::StateDirectoryUnavailable)
+}
+
+fn non_empty(value: Option<OsString>) -> Option<OsString> {
+    value.filter(|candidate| !candidate.is_empty())
+}
+
+pub fn database_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(DATABASE_FILE)
+}
+
+pub fn open(state_dir: &Path) -> Result<Connection> {
+    fs::create_dir_all(state_dir).map_err(|source| Error::Io {
+        action: "create state directory",
+        path: state_dir.to_path_buf(),
+        source,
+    })?;
+
+    let path = database_path(state_dir);
+    reject_symlink_leaf(&path)?;
+
+    let connection = Connection::open(&path)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    initialize(&connection, &path)?;
+    Ok(connection)
+}
+
+/// The fixed leaf is the only database this binary opens. Refuse a symlink
+/// rather than following it into some other file.
+fn reject_symlink_leaf(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(Error::DatabaseLeafSymlink(path.to_path_buf()))
+        }
+        Ok(_) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(Error::Io {
+            action: "inspect database leaf",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaState {
+    Empty,
+    Current,
+}
+
+fn inspect_schema(connection: &Connection, path: &Path) -> Result<SchemaState> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(Error::DatabaseVersion {
+            path: path.to_path_buf(),
+            found: version,
+        });
+    }
+
+    if version == SCHEMA_VERSION {
+        let owned_tables: i64 = connection.query_row(
+            "SELECT count(*) FROM sqlite_master \
+             WHERE type = 'table' AND name IN ('repositories', 'tasks', 'repository_leases')",
+            [],
+            |row| row.get(0),
+        )?;
+        let all_tables: i64 = connection.query_row(
+            "SELECT count(*) FROM sqlite_master \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )?;
+        if owned_tables != 3 || all_tables != 3 {
+            return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
+        }
+        return Ok(SchemaState::Current);
+    }
+
+    let foreign_tables: i64 = connection.query_row(
+        "SELECT count(*) FROM sqlite_master \
+         WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    if foreign_tables != 0 {
+        return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
+    }
+    Ok(SchemaState::Empty)
+}
+
+fn initialize(connection: &Connection, path: &Path) -> Result<()> {
+    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    match inspect_schema(&transaction, path)? {
+        SchemaState::Current => {
+            transaction.commit()?;
+            Ok(())
+        }
+        SchemaState::Empty => {
+            transaction.execute_batch(SCHEMA)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            Ok(())
+        }
+    }
+}
+
+pub fn now_ms() -> Result<i64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(Error::Clock)?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| Error::ClockRange)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    #[test]
+    fn default_state_dir_uses_the_usine_state_root() {
+        let path = resolve_state_dir(None, |name| match name {
+            "XDG_STATE_HOME" => Some(OsString::from("/state")),
+            _ => None,
+        })
+        .expect("path resolves");
+        assert_eq!(path, PathBuf::from("/state/usine"));
+    }
+
+    #[test]
+    fn explicit_state_dir_wins() {
+        let path = resolve_state_dir(Some(PathBuf::from("/explicit")), |name| match name {
+            "USINE_STATE_DIR" => Some(OsString::from("/environment")),
+            _ => None,
+        })
+        .expect("path resolves");
+        assert_eq!(path, PathBuf::from("/explicit"));
+    }
+
+    #[test]
+    fn fixed_leaf_is_separate_from_the_typescript_database() {
+        assert_eq!(
+            database_path(Path::new("/state")),
+            PathBuf::from("/state/usine-v2.sqlite3")
+        );
+        assert_ne!(DATABASE_FILE, "usine.sqlite");
+    }
+
+    #[test]
+    fn missing_state_locations_fail() {
+        let error = resolve_state_dir(None, no_env).expect_err("state root must be required");
+        assert_eq!(error.code(), "state_directory_unavailable");
+    }
+}

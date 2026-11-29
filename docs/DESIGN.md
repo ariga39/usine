@@ -1,11 +1,52 @@
 ---
 status: current
-design_version: 1.1
-updated: 2026-09-11
-issue: https://github.com/ariga39/usine/issues/483
+design_version: 2.0
+updated: 2026-11-29
+issue: https://github.com/ariga39/usine/issues/507
 ---
 
 # Usine product design
+
+> **Implementation transition.** The active implementation is the Rust v2 R1-1
+> slice in §0. Sections 1–8 retain the TypeScript-era product contract as the
+> reference for R1-2 and R1-3; they are not a description of the current Rust
+> binary. [D-047](DECISIONS.md) records the stack cutover.
+
+## 0. Rust v2 R1-1 slice
+
+The current binary is one Rust 2024 crate with a thin CLI over the same library
+functions. It proves the first durable loop: register and view a Repository,
+admit and view a Task, validate its exact base SHA, and reserve one writer lease
+per Repository. R1-1 does not create worktrees, start an Implementer, run
+project checks, review, call GitHub, merge, or migrate TypeScript data.
+
+The durable facts are deliberately small:
+
+| Fact | Meaning and owner |
+|---|---|
+| Repository registration | Immutable identifier, canonical local path, `owner`/`name`, base branch, and registration time. A repository identifier, path, and fact set are unique. |
+| Task contract | Immutable identifier, registered Repository, full lowercase 40-character base SHA, instructions, acceptance items, and non-goals. |
+| Writer lease | One row per Repository naming the admitted writer Task and acquisition time. It is reserved in the same immediate SQLite transaction as admission. |
+
+The CLI surface is `repository register|list|get` and `task submit|list|get`,
+with `task admit` as an alias. `--json` emits the durable object or an error
+object; human output is the default. The full command, schema examples, and
+error codes are in [USAGE](USAGE.md).
+
+The Rust state directory is selected by `--state-dir`, `USINE_STATE_DIR`, or the
+Usine XDG state root. Its fixed leaf is `<state-dir>/usine-v2.sqlite3`; there is
+no arbitrary database path. The TypeScript `usine.sqlite` beside it is never
+opened. A symlink at the fixed leaf is rejected with `database_leaf_symlink`.
+One SQLite connection and an immediate transaction perform initialization,
+reject a foreign or WIP schema and a newer version, and let SQLite recover an
+owned v2 hot journal natively. The full lowercase 40-character SHA is validated
+in Rust before persistence. Lease uniqueness is enforced by an immediate SQLite
+transaction and a unique lease row; neither depends on CLI prose.
+
+R1-1 keeps the Task at `admitted` and retains its lease. A later slice owns the
+legal terminal transition and release. Tests cover the observable CLI loop,
+exact-SHA rejection, same-Repository refusal, concurrent admission, and
+untouched TypeScript database evidence.
 
 ## 1. Problem, product outcome, and boundary
 
@@ -107,7 +148,13 @@ Every crossing in this path carries typed domain evidence, not provider transcri
 
 ## 3. Authority model and invariants
 
-The coordinator is deterministic TypeScript. At Campaign scope it owns publication identity, Outcome and proposal admission, dependency readiness, active capacity, correction reservations, and completion reduction. At Task scope it owns leases, activation reservation, fact validation, stale-evidence rejection, retry decisions, exact-SHA gates, effect reconciliation, and terminal projection. A model may implement code or propose structured evidence or corrective work; it cannot publish authority, admit Task supply, or announce a terminal state. The optional `ai`/`@ai-sdk/openai` integration only normalizes a final role response into its schema and has no lifecycle authority.
+The coordinator is deterministic Rust. At Campaign scope it owns publication
+identity, Outcome and proposal admission, dependency readiness, active capacity,
+correction reservations, and completion reduction. At Task scope it owns leases,
+activation reservation, fact validation, stale-evidence rejection, retry
+decisions, exact-SHA gates, effect reconciliation, and terminal projection. A
+model may implement code or propose structured evidence or corrective work; it
+cannot publish authority, admit Task supply, or announce a terminal state.
 
 The following invariants are product rules:
 
@@ -207,7 +254,7 @@ Task Authority's reducer and the Candidate Workspace enforce the following lifec
 
 ## 5. Behavioral packages and composition
 
-The six implemented behavior packages form the Task delivery leaf. Their package manifests and export barrels are the boundary evidence: [`packages/task-authority/package.json`](../packages/task-authority/package.json), [`candidate-workspace/package.json`](../packages/candidate-workspace/package.json), [`coding-session/package.json`](../packages/coding-session/package.json), [`delivery-run/package.json`](../packages/delivery-run/package.json), [`quality-gate/package.json`](../packages/quality-gate/package.json), and [`forge-delivery/package.json`](../packages/forge-delivery/package.json). `@usine/runtime` and `@usine/cli` are composition roots, not another behavior package.
+The TypeScript-era behavior packages described in this section are reference only during the Rust v2 transition; they are not part of the active R1-1 binary. Their package manifests and export barrels remain the boundary evidence for the retained Task delivery leaf: [`packages/task-authority/package.json`](../packages/task-authority/package.json), [`candidate-workspace/package.json`](../packages/candidate-workspace/package.json), [`coding-session/package.json`](../packages/coding-session/package.json), [`delivery-run/package.json`](../packages/delivery-run/package.json), [`quality-gate/package.json`](../packages/quality-gate/package.json), and [`forge-delivery/package.json`](../packages/forge-delivery/package.json). `@usine/runtime` and `@usine/cli` are composition roots, not another behavior package.
 
 Campaign coordination is a behavior cluster owned by the runtime server's published-goal entry path. The current production slice owns committed Goal Contract validation, immutable publication identity, durable Planned/Ready/Blocked/superseded projection, deterministic admission of Ready proposals through the existing leaf, release of eligible successors from accepted Task facts, reduction of accepted exact-SHA delivery into live Outcome evidence, read-only Outcome assessment at an exhausted frontier or explicit checkpoint, attributable correction/recovery with durable lineage, and terminal Campaign projection; it may reuse Task Authority's SQLite host without overloading `TaskResult`, faking a per-Task GitHub Issue, or teaching Delivery Run about planning. The Campaign plan handoff replaces the guardian-authored per-Task submit/continue loop: after supplying the complete initial plan, the guardian is an observer and exception handler.
 

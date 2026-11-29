@@ -1,0 +1,327 @@
+//! Command-line surface for the R1-1 durable slice.
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::db;
+use crate::error::{Error, Result};
+use crate::model::{RegistrationInput, RepositoryView, TaskContract, TaskView};
+use crate::store;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "usine",
+    version,
+    about = "Usine local delivery coordinator (Rust v2, R1-1 slice)"
+)]
+pub struct Cli {
+    /// State directory containing the fixed usine-v2.sqlite3 file.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub state_dir: Option<PathBuf>,
+
+    /// Print machine-readable JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Register and inspect Repositories.
+    Repository {
+        #[command(subcommand)]
+        command: RepositoryCommand,
+    },
+    /// Admit and inspect Tasks.
+    Task {
+        #[command(subcommand)]
+        command: TaskCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RepositoryCommand {
+    /// Register one local Repository.
+    Register {
+        /// Path to a repository registration JSON document.
+        registration: PathBuf,
+    },
+    /// List registered Repositories.
+    List,
+    /// Show one registered Repository.
+    Get {
+        /// Durable Repository identifier.
+        repository_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// Admit one Task and reserve its Repository writer lease.
+    #[command(alias = "admit")]
+    Submit {
+        /// Path to a Task contract JSON document.
+        contract: PathBuf,
+    },
+    /// List admitted Tasks.
+    List,
+    /// Show one admitted Task.
+    Get {
+        /// Durable Task identifier.
+        task_id: String,
+    },
+}
+
+#[derive(Serialize)]
+struct ErrorReport<'a> {
+    error: ErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: &'a str,
+    message: String,
+}
+
+pub fn run(cli: Cli) -> ExitCode {
+    match execute(&cli) {
+        Ok(output) => match write_stdout(&output) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error[io_error]: cannot write output: {error}"
+                );
+                ExitCode::FAILURE
+            }
+        },
+        Err(error) => {
+            let _ = write_stderr(&report_error(&error, cli.json));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn execute(cli: &Cli) -> Result<String> {
+    let state_dir = db::resolve_state_dir(cli.state_dir.clone(), |name| std::env::var_os(name))?;
+    let mut connection = db::open(&state_dir)?;
+
+    match &cli.command {
+        Command::Repository { command } => match command {
+            RepositoryCommand::Register { registration } => {
+                let input: RegistrationInput =
+                    read_document(registration, DocumentKind::Registration)?;
+                let outcome = store::register_repository(&mut connection, &input)?;
+                render_registration(&outcome.repository, outcome.created, cli.json)
+            }
+            RepositoryCommand::List => {
+                let repositories = store::list_repositories(&connection)?;
+                render_repository_list(&repositories, cli.json)
+            }
+            RepositoryCommand::Get { repository_id } => {
+                let repository = store::get_repository(&connection, repository_id)?
+                    .ok_or_else(|| Error::RepositoryNotFound(repository_id.clone()))?;
+                render_repository(&repository, cli.json)
+            }
+        },
+        Command::Task { command } => match command {
+            TaskCommand::Submit { contract } => {
+                let contract: TaskContract = read_document(contract, DocumentKind::TaskContract)?;
+                let outcome = store::admit_task(&mut connection, &contract)?;
+                render_admission(&outcome.task, outcome.created, cli.json)
+            }
+            TaskCommand::List => {
+                let tasks = store::list_tasks(&connection)?;
+                render_task_list(&tasks, cli.json)
+            }
+            TaskCommand::Get { task_id } => {
+                let task = store::get_task(&connection, task_id)?
+                    .ok_or_else(|| Error::TaskNotFound(task_id.clone()))?;
+                render_task(&task, cli.json)
+            }
+        },
+    }
+}
+
+enum DocumentKind {
+    Registration,
+    TaskContract,
+}
+
+fn read_document<T: DeserializeOwned>(path: &Path, kind: DocumentKind) -> Result<T> {
+    let text = fs::read_to_string(path).map_err(|source| Error::Io {
+        action: "read document",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::from_str(&text).map_err(|source| match kind {
+        DocumentKind::Registration => {
+            Error::InvalidRegistration(format!("{}: {source}", path.display()))
+        }
+        DocumentKind::TaskContract => {
+            Error::InvalidTaskContract(format!("{}: {source}", path.display()))
+        }
+    })
+}
+
+fn render_registration(view: &RepositoryView, created: bool, json: bool) -> Result<String> {
+    if json {
+        return json_line(view);
+    }
+    let repository = &view.repository;
+    let verb = if created {
+        "registered"
+    } else {
+        "already registered"
+    };
+    Ok(format!(
+        "{verb} repository {} ({}/{}, base {}) at {}\n",
+        repository.id, repository.owner, repository.name, repository.base_branch, repository.path
+    ))
+}
+
+fn render_repository(view: &RepositoryView, json: bool) -> Result<String> {
+    if json {
+        return json_line(view);
+    }
+    let repository = &view.repository;
+    let active = view.active_task_id.as_deref().unwrap_or("-");
+    Ok(format!(
+        "id: {}\npath: {}\nowner: {}\nname: {}\nbaseBranch: {}\nregisteredAtMs: {}\nactiveTask: {}\n",
+        repository.id,
+        repository.path,
+        repository.owner,
+        repository.name,
+        repository.base_branch,
+        repository.registered_at_ms,
+        active
+    ))
+}
+
+fn render_repository_list(views: &[RepositoryView], json: bool) -> Result<String> {
+    if json {
+        return json_line(&views);
+    }
+    if views.is_empty() {
+        return Ok("no repositories registered\n".to_owned());
+    }
+    let mut output = String::new();
+    for view in views {
+        let repository = &view.repository;
+        let active = view.active_task_id.as_deref().unwrap_or("-");
+        output.push_str(&format!(
+            "{}\t{}/{}\t{}\t{}\tactive={}\n",
+            repository.id,
+            repository.owner,
+            repository.name,
+            repository.base_branch,
+            repository.path,
+            active
+        ));
+    }
+    Ok(output)
+}
+
+fn render_admission(view: &TaskView, created: bool, json: bool) -> Result<String> {
+    if json {
+        return json_line(view);
+    }
+    let verb = if created {
+        "admitted"
+    } else {
+        "already admitted"
+    };
+    Ok(format!(
+        "{verb} task {} on repository {} at {}\n",
+        view.task.id, view.task.repository_id, view.task.base_sha
+    ))
+}
+
+fn render_task(view: &TaskView, json: bool) -> Result<String> {
+    if json {
+        return json_line(view);
+    }
+    let lease = view
+        .lease
+        .as_ref()
+        .map(|lease| lease.repository_id.as_str())
+        .unwrap_or("-");
+    Ok(format!(
+        "id: {}\nrepository: {}\nbaseSha: {}\nstatus: {}\nadmittedAtMs: {}\nleaseRepository: {}\ninstructions: {}\nacceptance: {}\nnonGoals: {}\n",
+        view.task.id,
+        view.task.repository_id,
+        view.task.base_sha,
+        view.task.status.as_str(),
+        view.task.admitted_at_ms,
+        lease,
+        view.task.instructions,
+        view.task.acceptance.join(" | "),
+        view.task.non_goals.join(" | ")
+    ))
+}
+
+fn render_task_list(views: &[TaskView], json: bool) -> Result<String> {
+    if json {
+        return json_line(&views);
+    }
+    if views.is_empty() {
+        return Ok("no tasks admitted\n".to_owned());
+    }
+    let mut output = String::new();
+    for view in views {
+        output.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            view.task.id,
+            view.task.repository_id,
+            view.task.base_sha,
+            view.task.status.as_str()
+        ));
+    }
+    Ok(output)
+}
+
+fn json_line<T: Serialize + ?Sized>(value: &T) -> Result<String> {
+    let mut encoded = serde_json::to_string(value).map_err(|source| Error::Json {
+        action: "serialize output",
+        path: "<stdout>".into(),
+        source,
+    })?;
+    encoded.push('\n');
+    Ok(encoded)
+}
+
+fn report_error(error: &Error, json: bool) -> String {
+    if json {
+        let report = ErrorReport {
+            error: ErrorBody {
+                code: error.code(),
+                message: error.to_string(),
+            },
+        };
+        if let Ok(mut encoded) = serde_json::to_string(&report) {
+            encoded.push('\n');
+            return encoded;
+        }
+    }
+    format!("error[{}]: {error}\n", error.code())
+}
+
+fn write_stdout(output: &str) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(output.as_bytes())?;
+    stdout.flush()
+}
+
+fn write_stderr(output: &str) -> io::Result<()> {
+    let mut stderr = io::stderr().lock();
+    stderr.write_all(output.as_bytes())?;
+    stderr.flush()
+}
