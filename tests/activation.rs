@@ -153,6 +153,8 @@ if command == "ls":
 sys.exit(2)
 "#;
 
+const SHELL_SHEBANG: &str = "#!/bin/sh\n";
+
 const CODEX_HELP: &str = r#"if [ "$1" = "exec" ] && [ "$2" = "--help" ]; then
   echo "  -s, --sandbox <SANDBOX_MODE> [possible values: read-only, workspace-write, danger-full-access]"
   exit 0
@@ -288,11 +290,17 @@ impl Fixture {
     }
 
     fn codex(&self, body: &str) {
-        write_executable(&self.bin.join("codex"), &format!("{CODEX_HELP}{body}"));
+        write_executable(
+            &self.bin.join("codex"),
+            &format!("{SHELL_SHEBANG}{CODEX_HELP}{body}"),
+        );
     }
 
     fn raw_codex(&self, contents: &str) {
-        write_executable(&self.bin.join("codex"), contents);
+        write_executable(
+            &self.bin.join("codex"),
+            &format!("{SHELL_SHEBANG}{contents}"),
+        );
     }
 
     fn activate(&self, task_id: &str, launcher: Option<&str>) -> Output {
@@ -366,6 +374,11 @@ impl Fixture {
 }
 
 fn write_executable(path: &Path, contents: &str) {
+    assert!(
+        contents.starts_with("#!"),
+        "fixture executable must start with a shebang: {}",
+        path.display()
+    );
     fs::write(path, contents).expect("script");
     let mut permissions = fs::metadata(path).expect("script metadata").permissions();
     permissions.set_mode(0o755);
