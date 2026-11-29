@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::activation;
 use crate::db;
 use crate::error::{Error, Result};
 use crate::model::{RegistrationInput, RepositoryView, TaskContract, TaskView};
@@ -70,6 +71,24 @@ pub enum TaskCommand {
     Submit {
         /// Path to a Task contract JSON document.
         contract: PathBuf,
+    },
+    /// Prepare an isolated worktree and start one implementer terminal.
+    Activate {
+        /// Durable Task identifier.
+        task_id: String,
+    },
+    /// Wait for the implementer, freeze its Candidate, and run host checks.
+    Settle {
+        /// Durable Task identifier.
+        task_id: String,
+        /// Overall wait limit in seconds.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+    },
+    /// Stop and remove this Task's implementer terminal.
+    Cancel {
+        /// Durable Task identifier.
+        task_id: String,
     },
     /// List admitted Tasks.
     List,
@@ -137,6 +156,18 @@ fn execute(cli: &Cli) -> Result<String> {
                 let contract: TaskContract = read_document(contract, DocumentKind::TaskContract)?;
                 let outcome = store::admit_task(&mut connection, &contract)?;
                 render_admission(&outcome.task, outcome.created, cli.json)
+            }
+            TaskCommand::Activate { task_id } => {
+                let task = activation::activate(&mut connection, &state_dir, task_id)?;
+                render_activation(&task, cli.json)
+            }
+            TaskCommand::Settle { task_id, timeout } => {
+                let task = activation::settle(&mut connection, &state_dir, task_id, *timeout)?;
+                render_activation(&task, cli.json)
+            }
+            TaskCommand::Cancel { task_id } => {
+                let task = activation::cancel(&mut connection, &state_dir, task_id)?;
+                render_activation(&task, cli.json)
             }
             TaskCommand::List => {
                 let tasks = store::list_tasks(&connection)?;
@@ -254,17 +285,76 @@ fn render_task(view: &TaskView, json: bool) -> Result<String> {
         .as_ref()
         .map(|lease| lease.repository_id.as_str())
         .unwrap_or("-");
+    let activation = view.activation.as_ref().map_or_else(
+        || "none".to_owned(),
+        |activation| {
+            format!(
+                "{} ({}, terminal {})",
+                activation.number,
+                activation.status.as_str(),
+                activation.terminal
+            )
+        },
+    );
+    let candidate = view
+        .activation
+        .as_ref()
+        .and_then(|activation| activation.candidate_sha.as_deref())
+        .unwrap_or("-");
+    let checks = if view.checks.is_empty() {
+        "none".to_owned()
+    } else {
+        view.checks
+            .iter()
+            .map(|check| format!("{}={}", check.name, check.status.as_str()))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
     Ok(format!(
-        "id: {}\nrepository: {}\nbaseSha: {}\nstatus: {}\nadmittedAtMs: {}\nleaseRepository: {}\ninstructions: {}\nacceptance: {}\nnonGoals: {}\n",
+        "id: {}\nrepository: {}\nbaseSha: {}\nstatus: {}\nadmittedAtMs: {}\nleaseRepository: {}\nactivation: {}\ncandidateSha: {}\nchecks: {}\ninstructions: {}\nacceptance: {}\nnonGoals: {}\n",
         view.task.id,
         view.task.repository_id,
         view.task.base_sha,
         view.task.status.as_str(),
         view.task.admitted_at_ms,
         lease,
+        activation,
+        candidate,
+        checks,
         view.task.instructions,
         view.task.acceptance.join(" | "),
         view.task.non_goals.join(" | ")
+    ))
+}
+
+fn render_activation(view: &TaskView, json: bool) -> Result<String> {
+    if json {
+        return json_line(view);
+    }
+    let Some(activation) = view.activation.as_ref() else {
+        return Ok(format!("task {} has no activation\n", view.task.id));
+    };
+    let candidate = activation.candidate_sha.as_deref().unwrap_or("-");
+    let error = activation.error.as_deref().unwrap_or("-");
+    let checks = if view.checks.is_empty() {
+        "none".to_owned()
+    } else {
+        view.checks
+            .iter()
+            .map(|check| format!("{}={}", check.name, check.status.as_str()))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    Ok(format!(
+        "task: {}\nactivation: {}\nstatus: {}\nterminal: {}\nworktree: {}\ncandidateSha: {}\nchecks: {}\nerror: {}\n",
+        view.task.id,
+        activation.number,
+        activation.status.as_str(),
+        activation.terminal,
+        activation.worktree,
+        candidate,
+        checks,
+        error
     ))
 }
 

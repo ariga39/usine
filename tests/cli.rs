@@ -533,7 +533,7 @@ fn concurrent_first_opens_initialize_one_schema() {
         }));
     }
     for worker in workers {
-        assert_eq!(worker.join().expect("worker").expect("open"), 1);
+        assert_eq!(worker.join().expect("worker").expect("open"), 2);
     }
 }
 
@@ -551,6 +551,8 @@ fn concurrent_admissions_produce_exactly_one_writer() {
             owner: "acme".to_owned(),
             name: "alpha".to_owned(),
             base_branch: "main".to_owned(),
+            project_check: None,
+            acceptance_checks: Vec::new(),
         };
         usine::store::register_repository(&mut connection, &registration).expect("registration");
     }

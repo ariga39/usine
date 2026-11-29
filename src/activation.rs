@@ -1,0 +1,382 @@
+//! One implementer activation: worktree, `hc` terminal, exact Candidate, checks.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use serde::Deserialize;
+
+use crate::error::{Error, Result};
+use crate::herdr;
+use crate::model::{ActivationStatus, CheckStatus, RepositoryView, TaskStatus, TaskView};
+use crate::store;
+use crate::workspace;
+
+const IMPLEMENTER_PROMPT: &str = "Read brief.md in the current working directory and implement the Task it describes. \
+     Commit the completed change to HEAD, leaving the worktree clean. \
+     Do not push or open a pull request.";
+
+pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) -> Result<TaskView> {
+    let Some(view) = store::get_task(connection, task_id)? else {
+        return Err(Error::TaskNotFound(task_id.to_owned()));
+    };
+    let Some(repository_view) = store::get_repository(connection, &view.task.repository_id)? else {
+        return Err(Error::RepositoryNotFound(view.task.repository_id.clone()));
+    };
+    if repository_view.repository.project_check.is_none() {
+        return Err(Error::ChecksNotConfigured(view.task.repository_id.clone()));
+    }
+    if let Some(prior) = store::latest_activation(connection, task_id)? {
+        if matches!(
+            prior.status,
+            ActivationStatus::Preparing | ActivationStatus::Running
+        ) {
+            return Err(Error::ActivationRunning(task_id.to_owned()));
+        }
+        herdr::cleanup(&prior.terminal, task_id, prior.number)?;
+        workspace::cleanup_worktree(
+            Path::new(&repository_view.repository.path),
+            Path::new(&prior.worktree),
+        )?;
+    }
+
+    let worktree_root = state_dir.join("workspaces");
+    let activation = store::begin_activation(connection, task_id, |task, number| {
+        (
+            herdr::terminal_name(&task.id, number),
+            worktree_root
+                .join(&task.id)
+                .join(number.to_string())
+                .to_string_lossy()
+                .into_owned(),
+        )
+    })?;
+    let worktree = PathBuf::from(&activation.worktree);
+    let implementer = match implementer_command(&worktree, IMPLEMENTER_PROMPT) {
+        Ok(implementer) => implementer,
+        Err(error) => {
+            let _ = store::finish_activation(
+                connection,
+                task_id,
+                activation.number,
+                ActivationStatus::Failed,
+                Some(error.code()),
+                None,
+            );
+            return Err(error);
+        }
+    };
+
+    if let Err(error) = workspace::prepare_writer(
+        &repository_view.repository,
+        &view.task,
+        activation.number,
+        &worktree,
+    ) {
+        let _ = store::finish_activation(
+            connection,
+            task_id,
+            activation.number,
+            ActivationStatus::Failed,
+            Some(error.code()),
+            None,
+        );
+        return Err(error);
+    }
+    if let Err(error) = herdr::run_implementer(
+        &activation.terminal,
+        &worktree,
+        &view.task.repository_id,
+        task_id,
+        activation.number,
+        &implementer.program,
+        &implementer.arguments,
+    ) {
+        let _ = herdr::cleanup(&activation.terminal, task_id, activation.number);
+        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), &worktree);
+        let _ = store::finish_activation(
+            connection,
+            task_id,
+            activation.number,
+            ActivationStatus::Failed,
+            Some(error.code()),
+            None,
+        );
+        return Err(error);
+    }
+    store::mark_activation_running(connection, task_id, activation.number)?;
+    store::get_task(connection, task_id)?.ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))
+}
+
+pub fn settle(
+    connection: &mut Connection,
+    state_dir: &Path,
+    task_id: &str,
+    timeout_seconds: Option<u64>,
+) -> Result<TaskView> {
+    let Some(view) = store::get_task(connection, task_id)? else {
+        return Err(Error::TaskNotFound(task_id.to_owned()));
+    };
+    let Some(repository_view) = store::get_repository(connection, &view.task.repository_id)? else {
+        return Err(Error::RepositoryNotFound(view.task.repository_id.clone()));
+    };
+    let Some(activation) = store::latest_activation(connection, task_id)? else {
+        return Err(Error::ActivationNotFound(task_id.to_owned()));
+    };
+    if activation.status != ActivationStatus::Running {
+        return Err(Error::NoRunningActivation(task_id.to_owned()));
+    }
+    let deadline = timeout_seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+    loop {
+        let wait_seconds = match deadline {
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = herdr::cleanup(&activation.terminal, task_id, activation.number);
+                    let _ = workspace::cleanup_worktree(
+                        Path::new(&repository_view.repository.path),
+                        Path::new(&activation.worktree),
+                    );
+                    let _ = store::finish_activation(
+                        connection,
+                        task_id,
+                        activation.number,
+                        ActivationStatus::TimedOut,
+                        Some("activation_timeout"),
+                        None,
+                    );
+                    return Err(Error::ActivationTimeout {
+                        task_id: task_id.to_owned(),
+                        seconds: timeout_seconds.unwrap_or(0),
+                    });
+                }
+                (deadline - now).as_secs().clamp(1, 30)
+            }
+            None => 60,
+        };
+        let outcome = herdr::wait(&activation.terminal, wait_seconds)?;
+        if outcome.ended {
+            break;
+        }
+    }
+
+    herdr::cleanup(&activation.terminal, task_id, activation.number)?;
+    let worktree = Path::new(&activation.worktree);
+    let candidate = match workspace::freeze(task_id, worktree, &activation.base_sha) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            let _ = store::finish_activation(
+                connection,
+                task_id,
+                activation.number,
+                ActivationStatus::Failed,
+                Some(error.code()),
+                None,
+            );
+            if !matches!(error, Error::DirtyWorktree(_)) {
+                let _ = workspace::cleanup_worktree(
+                    Path::new(&repository_view.repository.path),
+                    worktree,
+                );
+            }
+            return Err(error);
+        }
+    };
+    store::record_candidate(connection, task_id, activation.number, &candidate)?;
+
+    let checks = match workspace::run_checks(
+        &repository_view.repository,
+        state_dir,
+        &view.task,
+        activation.number,
+        &candidate,
+    ) {
+        Ok(checks) => checks,
+        Err(error) => {
+            let _ = store::finish_activation(
+                connection,
+                task_id,
+                activation.number,
+                ActivationStatus::Failed,
+                Some(error.code()),
+                Some(TaskStatus::Candidate),
+            );
+            return Err(error);
+        }
+    };
+    for check in &checks {
+        store::insert_check_result(connection, check)?;
+    }
+    let passed = checks
+        .iter()
+        .all(|check| check.status == CheckStatus::Passed);
+    if passed {
+        store::finish_activation(
+            connection,
+            task_id,
+            activation.number,
+            ActivationStatus::Checked,
+            None,
+            Some(TaskStatus::Checked),
+        )?;
+        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree);
+        store::get_task(connection, task_id)?.ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))
+    } else {
+        store::finish_activation(
+            connection,
+            task_id,
+            activation.number,
+            ActivationStatus::Failed,
+            Some("checks_failed"),
+            Some(TaskStatus::Candidate),
+        )?;
+        Err(Error::ChecksFailed(task_id.to_owned()))
+    }
+}
+
+pub fn cancel(connection: &mut Connection, _state_dir: &Path, task_id: &str) -> Result<TaskView> {
+    let Some(activation) = store::latest_activation(connection, task_id)? else {
+        return Err(Error::ActivationNotFound(task_id.to_owned()));
+    };
+    let Some(repository_view) = repository_for_task(connection, task_id)? else {
+        return Err(Error::TaskNotFound(task_id.to_owned()));
+    };
+    herdr::cleanup(&activation.terminal, task_id, activation.number)?;
+    let _ = workspace::cleanup_worktree(
+        Path::new(&repository_view.repository.path),
+        Path::new(&activation.worktree),
+    );
+    if matches!(
+        activation.status,
+        ActivationStatus::Preparing | ActivationStatus::Running
+    ) {
+        store::finish_activation(
+            connection,
+            task_id,
+            activation.number,
+            ActivationStatus::Cancelled,
+            Some("cancelled"),
+            None,
+        )?;
+    }
+    store::get_task(connection, task_id)?.ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))
+}
+
+fn repository_for_task(connection: &Connection, task_id: &str) -> Result<Option<RepositoryView>> {
+    let Some(task) = store::get_task(connection, task_id)? else {
+        return Ok(None);
+    };
+    store::get_repository(connection, &task.task.repository_id)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImplementerConfig {
+    program: String,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+struct ImplementerCommand {
+    program: PathBuf,
+    arguments: Vec<OsString>,
+}
+
+fn implementer_command(worktree: &Path, prompt: &str) -> Result<ImplementerCommand> {
+    let encoded = std::env::var("USINE_IMPLEMENTER").map_err(|_| {
+        Error::ImplementerUnavailable(
+            "set USINE_IMPLEMENTER to a JSON program/args document with the native write sandbox"
+                .to_owned(),
+        )
+    })?;
+    let config: ImplementerConfig = serde_json::from_str(&encoded).map_err(|source| {
+        Error::ImplementerUnavailable(format!("USINE_IMPLEMENTER is not valid JSON: {source}"))
+    })?;
+    if config.program.trim().is_empty() {
+        return Err(Error::ImplementerUnavailable(
+            "USINE_IMPLEMENTER.program must not be blank".to_owned(),
+        ));
+    }
+    validate_native_sandbox(&config.args)?;
+    let has_worktree = config
+        .args
+        .iter()
+        .any(|argument| argument.contains("{worktree}"));
+    let has_prompt = config
+        .args
+        .iter()
+        .any(|argument| argument.contains("{prompt}"));
+    if !has_worktree || !has_prompt {
+        return Err(Error::ImplementerUnavailable(
+            "USINE_IMPLEMENTER.args must contain {worktree} and {prompt}".to_owned(),
+        ));
+    }
+    let worktree = worktree.to_str().ok_or_else(|| {
+        Error::ImplementerUnavailable("worktree path is not valid UTF-8".to_owned())
+    })?;
+    let arguments = config
+        .args
+        .iter()
+        .map(|argument| {
+            OsString::from(
+                argument
+                    .replace("{worktree}", worktree)
+                    .replace("{prompt}", prompt),
+            )
+        })
+        .collect();
+    let program = resolve_program(&config.program)?;
+    Ok(ImplementerCommand { program, arguments })
+}
+
+/// R1-2 accepts one host-selected native CLI whose argv declares the native
+/// write sandbox. It does not supply or infer a model or provider profile.
+fn validate_native_sandbox(arguments: &[String]) -> Result<()> {
+    let mut mode = None;
+    for (index, argument) in arguments.iter().enumerate() {
+        if argument == "--dangerously-bypass-approvals-and-sandbox"
+            || argument.contains("danger-full-access")
+        {
+            return Err(Error::ImplementerUnavailable(
+                "USINE_IMPLEMENTER disables its native sandbox".to_owned(),
+            ));
+        }
+        if let Some(value) = argument.strip_prefix("--sandbox=") {
+            mode = Some(value);
+        } else if argument == "--sandbox" || argument == "-s" {
+            mode = arguments.get(index + 1).map(String::as_str);
+        }
+    }
+    if mode != Some("workspace-write") {
+        return Err(Error::ImplementerUnavailable(
+            "USINE_IMPLEMENTER.args must declare --sandbox workspace-write".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_program(name: &str) -> Result<PathBuf> {
+    let candidate = PathBuf::from(name);
+    if candidate.components().count() > 1 {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        return Err(Error::ImplementerUnavailable(format!(
+            "implementer program {} is not a file",
+            candidate.display()
+        )));
+    }
+    let path = std::env::var_os("PATH").ok_or_else(|| {
+        Error::ImplementerUnavailable("PATH is unavailable for implementer lookup".to_owned())
+    })?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::ImplementerUnavailable(format!(
+        "implementer program {name} was not found on PATH"
+    )))
+}

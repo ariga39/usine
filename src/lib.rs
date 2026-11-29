@@ -6,8 +6,12 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod activation;
 pub mod cli;
 pub mod db;
+pub mod environment;
 pub mod error;
+pub mod herdr;
 pub mod model;
 pub mod store;
+pub mod workspace;

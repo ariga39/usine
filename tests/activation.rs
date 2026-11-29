@@ -1,0 +1,534 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Harness {
+    temporary: TempDir,
+    state_dir: PathBuf,
+    repository: PathBuf,
+    base_sha: String,
+    bin: PathBuf,
+    home: PathBuf,
+    hc_state: PathBuf,
+    implementer: String,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let temporary = TempDir::new().expect("temp dir");
+        let repository = temporary.path().join("repository");
+        let bin = temporary.path().join("bin");
+        let home = temporary.path().join("home");
+        let hc_state = temporary.path().join("hc");
+        fs::create_dir_all(&repository).expect("repository");
+        fs::create_dir_all(&bin).expect("bin");
+        fs::create_dir_all(&home).expect("home");
+        fs::create_dir_all(&hc_state).expect("hc state");
+
+        init_repository(&repository);
+        let base_sha = git_output(&repository, &["rev-parse", "HEAD"]);
+        write_program(&bin.join("hc"), FAKE_HC);
+        write_program(&bin.join("fake-agent"), FAKE_AGENT);
+        let implementer = serde_json::to_string(&json!({
+            "program": "fake-agent",
+            "args": [
+                "--sandbox",
+                "workspace-write",
+                "--cd",
+                "{worktree}",
+                "{prompt}"
+            ]
+        }))
+        .expect("implementer config");
+        Self {
+            state_dir: temporary.path().join("state"),
+            repository,
+            base_sha,
+            bin,
+            home,
+            hc_state,
+            implementer,
+            temporary,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.temporary.path().join(name)
+    }
+
+    fn command(&self) -> Command {
+        let path = format!(
+            "{}:{}",
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_usine"));
+        command
+            .arg("--state-dir")
+            .arg(&self.state_dir)
+            .env("USINE_IMPLEMENTER", &self.implementer)
+            .env("HC_FAKE_STATE", &self.hc_state)
+            .env("HOME", &self.home)
+            .env("PATH", path)
+            .env("GH_TOKEN", "forge-secret")
+            .env("GITHUB_TOKEN", "forge-secret-2")
+            .env("SSH_AUTH_SOCK", "/tmp/agent.sock")
+            .env("GIT_ASKPASS", "/tmp/askpass")
+            .env_remove("USINE_V2_DB")
+            .env_remove("XDG_STATE_HOME");
+        command
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.command().args(arguments).output().expect("run usine")
+    }
+
+    fn run_json(&self, arguments: &[&str]) -> Value {
+        let output = self.run(arguments);
+        assert_success(&output);
+        serde_json::from_slice(&output.stdout).expect("json stdout")
+    }
+
+    fn register(&self, project_check: &str) {
+        let document = self.path("repository.json");
+        fs::write(
+            &document,
+            serde_json::to_vec(&json!({
+                "id": "alpha",
+                "path": self.repository,
+                "owner": "acme",
+                "name": "alpha",
+                "baseBranch": "main",
+                "projectCheck": {
+                    "command": project_check,
+                    "timeoutMs": 10000
+                },
+                "acceptanceChecks": [{
+                    "id": "head",
+                    "command": "git rev-parse HEAD > \"$HOME/check-head.txt\"",
+                    "timeoutMs": 10000
+                }]
+            }))
+            .expect("registration json"),
+        )
+        .expect("write registration");
+        let output = self.run(&[
+            "--json",
+            "repository",
+            "register",
+            document.to_str().expect("registration path"),
+        ]);
+        assert_success(&output);
+    }
+
+    fn submit(&self, task_id: &str, instructions: &str) {
+        let document = self.path(&format!("{task_id}.json"));
+        fs::write(
+            &document,
+            serde_json::to_vec(&json!({
+                "id": task_id,
+                "repositoryId": "alpha",
+                "baseSha": self.base_sha,
+                "instructions": instructions,
+                "acceptance": ["The project check passes"],
+                "nonGoals": ["No deployment"]
+            }))
+            .expect("contract json"),
+        )
+        .expect("write contract");
+        let output = self.run(&[
+            "--json",
+            "task",
+            "submit",
+            document.to_str().expect("contract path"),
+        ]);
+        assert_success(&output);
+    }
+
+    fn activation_state(&self, terminal: &str) -> PathBuf {
+        self.hc_state.join(terminal)
+    }
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_failure_code(output: &Output, code: &str) {
+    assert!(!output.status.success(), "command unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let human = format!("error[{code}]");
+    let json = format!("\"code\":\"{code}\"");
+    assert!(
+        stderr.contains(&human) || stderr.contains(&json),
+        "expected code {code} in stderr: {stderr}"
+    );
+}
+
+fn init_repository(repository: &Path) {
+    git_checked(repository, &["init", "-q", "-b", "main"]);
+    fs::write(repository.join("README.md"), "base\n").expect("readme");
+    git_checked(repository, &["add", "README.md"]);
+    git_checked(repository, &["commit", "-q", "-m", "Base"]);
+}
+
+fn git_command(repository: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(repository)
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Usine Test")
+        .env("GIT_AUTHOR_EMAIL", "usine@example.test")
+        .env("GIT_COMMITTER_NAME", "Usine Test")
+        .env("GIT_COMMITTER_EMAIL", "usine@example.test");
+    command
+}
+
+fn git_output(repository: &Path, arguments: &[&str]) -> String {
+    let output = git_command(repository, arguments)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn git_checked(repository: &Path, arguments: &[&str]) {
+    let _ = git_output(repository, arguments);
+}
+
+fn write_program(path: &Path, body: &str) {
+    fs::write(path, body).expect("write program");
+    let mut permissions = fs::metadata(path).expect("program metadata").permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).expect("program permissions");
+}
+
+#[test]
+fn activates_freezes_a_clean_candidate_runs_exact_checks_and_reclaims_the_terminal() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+
+    let activated = harness.run_json(&["--json", "task", "activate", "task-1"]);
+    assert_eq!(activated["activation"]["status"], "running");
+    assert_eq!(activated["activation"]["terminal"], "usine-task-1-1");
+    let terminal = activated["activation"]["terminal"].as_str().unwrap();
+    let worktree = PathBuf::from(activated["activation"]["worktree"].as_str().unwrap());
+    assert!(worktree.is_dir());
+    let brief = fs::read_to_string(worktree.join("brief.md")).expect("brief");
+    assert!(brief.contains("Create the implementation output"));
+    assert_eq!(
+        fs::metadata(worktree.join("brief.md"))
+            .expect("brief metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+
+    let terminal_state = harness.activation_state(terminal);
+    let labels = fs::read_to_string(terminal_state.join("labels")).expect("labels");
+    assert!(labels.contains("usine=implementer"));
+    assert!(labels.contains("usine-task=task-1"));
+    assert!(labels.contains("usine-activation=1"));
+    assert!(terminal_state.join("finished").is_file());
+
+    let environment = fs::read_to_string(harness.home.join("worker-env.txt")).expect("worker env");
+    assert!(environment.contains("HOME="));
+    for forbidden in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "SSH_AUTH_SOCK",
+        "GIT_ASKPASS",
+        "USINE_IMPLEMENTER",
+        "HC_FAKE_STATE",
+    ] {
+        assert!(
+            !environment.lines().any(|line| line.starts_with(forbidden)),
+            "worker environment leaked {forbidden}: {environment}"
+        );
+    }
+
+    let settled = harness.run_json(&["--json", "task", "settle", "task-1"]);
+    assert_eq!(settled["status"], "checked");
+    assert_eq!(settled["activation"]["status"], "checked");
+    let candidate = settled["activation"]["candidateSha"]
+        .as_str()
+        .expect("candidate");
+    assert_eq!(candidate.len(), 40);
+    assert_ne!(candidate, harness.base_sha);
+    assert!(
+        candidate
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    );
+    let checks = settled["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 2);
+    assert!(checks.iter().all(|check| check["status"] == "passed"));
+    assert_eq!(
+        fs::read_to_string(harness.home.join("check-head.txt"))
+            .expect("check head")
+            .trim(),
+        candidate
+    );
+
+    assert!(!terminal_state.exists(), "terminal was not reclaimed");
+    assert!(!worktree.exists(), "writer worktree was not reclaimed");
+    let worktrees = git_output(&harness.repository, &["worktree", "list", "--porcelain"]);
+    assert!(!worktrees.contains(worktree.to_str().unwrap()));
+    git_checked(
+        &harness.repository,
+        &["cat-file", "-e", &format!("{candidate}^{{commit}}")],
+    );
+    git_checked(
+        &harness.repository,
+        &["merge-base", "--is-ancestor", &harness.base_sha, candidate],
+    );
+    let files = git_output(
+        &harness.repository,
+        &["show", "--name-only", "--format=", candidate],
+    );
+    assert!(!files.lines().any(|line| line == "brief.md"));
+}
+
+#[test]
+fn rejects_an_activation_that_makes_no_commit() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "NO_COMMIT");
+
+    harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let output = harness.run(&["--json", "task", "settle", "task-1"]);
+    assert_failure_code(&output, "empty_candidate");
+
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["status"], "admitted");
+    assert_eq!(task["activation"]["status"], "failed");
+    assert_eq!(task["activation"]["error"], "empty_candidate");
+    assert!(task["activation"]["candidateSha"].is_null());
+    assert!(task["checks"].as_array().unwrap().is_empty());
+    assert!(!harness.activation_state("usine-task-1-1").exists());
+}
+
+#[test]
+fn rejects_a_dirty_worktree_and_cancel_reclaims_it() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "LEAVE_DIRTY");
+
+    harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let output = harness.run(&["--json", "task", "settle", "task-1"]);
+    assert_failure_code(&output, "dirty_worktree");
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["activation"]["error"], "dirty_worktree");
+    let worktree = PathBuf::from(task["activation"]["worktree"].as_str().unwrap());
+    assert!(worktree.exists());
+
+    let cleaned = harness.run_json(&["--json", "task", "cancel", "task-1"]);
+    assert_eq!(cleaned["activation"]["status"], "failed");
+    assert!(!worktree.exists());
+    assert!(!harness.activation_state("usine-task-1-1").exists());
+}
+
+#[test]
+fn records_a_failed_check_without_accepting_the_candidate() {
+    let harness = Harness::new();
+    harness.register("test -f never-created");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+
+    harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let output = harness.run(&["--json", "task", "settle", "task-1"]);
+    assert_failure_code(&output, "checks_failed");
+
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["status"], "candidate");
+    assert_eq!(task["activation"]["status"], "failed");
+    assert_eq!(task["activation"]["error"], "checks_failed");
+    let candidate = task["activation"]["candidateSha"]
+        .as_str()
+        .expect("candidate");
+    let checks = task["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["name"], "project");
+    assert_eq!(checks[0]["candidateSha"], candidate);
+    assert_eq!(checks[0]["status"], "failed");
+    assert!(!harness.activation_state("usine-task-1-1").exists());
+}
+
+#[test]
+fn cancel_reclaims_a_running_terminal_and_worktree() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+
+    let activated = harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let worktree = PathBuf::from(activated["activation"]["worktree"].as_str().unwrap());
+    assert!(worktree.exists());
+
+    let cancelled = harness.run_json(&["--json", "task", "cancel", "task-1"]);
+    assert_eq!(cancelled["activation"]["status"], "cancelled");
+    assert_eq!(cancelled["status"], "admitted");
+    assert!(!worktree.exists());
+    assert!(!harness.activation_state("usine-task-1-1").exists());
+}
+
+#[test]
+fn refuses_to_start_an_implementer_without_the_native_write_sandbox() {
+    let mut harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+    harness.implementer = serde_json::to_string(&json!({
+        "program": "fake-agent",
+        "args": ["--cd", "{worktree}", "{prompt}"]
+    }))
+    .expect("implementer config");
+
+    let output = harness.run(&["--json", "task", "activate", "task-1"]);
+    assert_failure_code(&output, "implementer_unavailable");
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["activation"]["status"], "failed");
+    assert!(!harness.activation_state("usine-task-1-1").exists());
+}
+
+const FAKE_HC: &str = r#"#!/bin/sh
+set -u
+state=${HC_FAKE_STATE:?}
+command=$1
+shift
+case "$command" in
+run)
+  name=
+  cwd=
+  : > "$state/.labels.$$"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name=$2; shift 2 ;;
+      --cwd) cwd=$2; shift 2 ;;
+      --label) printf '%s\n' "$2" >> "$state/.labels.$$"; shift 2 ;;
+      --bg|--json|--no-parent) shift ;;
+      --) shift; break ;;
+      *) shift ;;
+    esac
+  done
+  dir="$state/$name"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  mv "$state/.labels.$$" "$dir/labels"
+  printf '%s' "$cwd" > "$dir/cwd"
+  ( cd "$cwd" && "$@" ) > "$dir/output" 2>&1
+  code=$?
+  printf '%s' "$code" > "$dir/exit"
+  : > "$dir/finished"
+  printf '{"address":"t1","agent":"fake","cwd":"%s","name":"%s","state":"live","turn":0}\n' "$cwd" "$name"
+  ;;
+get)
+  name=$1
+  dir="$state/$name"
+  if [ ! -d "$dir" ]; then
+    echo '{"error":{"kind":"not_found","message":"no terminal"}}'
+    exit 3
+  fi
+  word=finished
+  if [ ! -f "$dir/finished" ]; then word=live; fi
+  code=0
+  if [ -f "$dir/exit" ]; then code=$(cat "$dir/exit"); fi
+  printf '{"name":"%s","state":"%s","exit_code":%s,"labels":{' "$name" "$word" "$code"
+  first=1
+  if [ -f "$dir/labels" ]; then
+    while IFS= read -r line; do
+      key=${line%%=*}
+      value=${line#*=}
+      if [ $first -eq 1 ]; then first=0; else printf ','; fi
+      printf '"%s":"%s"' "$key" "$value"
+    done < "$dir/labels"
+  fi
+  printf '}}\n'
+  ;;
+wait)
+  name=$1
+  dir="$state/$name"
+  if [ ! -d "$dir" ]; then
+    echo '{"error":{"kind":"not_found"}}'
+    exit 3
+  fi
+  if [ ! -f "$dir/finished" ]; then
+    echo '{"terminal":"'"$name"'","ended":false,"reason":"timeout","turn":0,"children":[]}'
+    exit 0
+  fi
+  code=$(cat "$dir/exit")
+  printf '{"terminal":"%s","ended":true,"reason":"exit","status":null,"exit_code":%s,"turn":0,"children":[]}\n' "$name" "$code"
+  ;;
+kill)
+  name=$1
+  dir="$state/$name"
+  if [ ! -d "$dir" ]; then
+    echo '{"error":{"kind":"not_found"}}'
+    exit 3
+  fi
+  : > "$dir/finished"
+  printf '{"name":"%s","state":"finished"}\n' "$name"
+  ;;
+rm)
+  name=$1
+  dir="$state/$name"
+  if [ ! -d "$dir" ]; then
+    echo '{"error":{"kind":"not_found"}}'
+    exit 3
+  fi
+  rm -rf "$dir"
+  printf '{"removed":"t1"}\n'
+  ;;
+*)
+  echo '{}'
+  ;;
+esac
+"#;
+
+const FAKE_AGENT: &str = r#"#!/bin/sh
+set -eu
+sandbox=
+worktree=
+prompt=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --sandbox) sandbox=$2; shift 2 ;;
+    --cd) worktree=$2; shift 2 ;;
+    --*) shift ;;
+    *) prompt=$1; shift ;;
+  esac
+done
+if [ "$sandbox" != "workspace-write" ]; then
+  echo "missing native write sandbox" >&2
+  exit 20
+fi
+if [ -z "$worktree" ]; then
+  echo "missing worktree" >&2
+  exit 21
+fi
+env | sort > "$HOME/worker-env.txt"
+if grep -q 'NO_COMMIT' brief.md; then
+  exit 0
+fi
+if grep -q 'LEAVE_DIRTY' brief.md; then
+  printf 'dirty\n' > agent-output.txt
+  exit 0
+fi
+printf 'agent output\n' > agent-output.txt
+git add -A
+git -c user.name='Usine Test' -c user.email='usine@example.test' commit -q -m 'Implement task'
+"#;

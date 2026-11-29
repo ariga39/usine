@@ -1,8 +1,9 @@
 //! The Rust state directory and its fixed SQLite file.
 //!
-//! R1-1 uses `<state-dir>/usine-v2.sqlite3`. The TypeScript `usine.sqlite` in
+//! Usine uses `<state-dir>/usine-v2.sqlite3`. The TypeScript `usine.sqlite` in
 //! the same directory is never selected. No arbitrary database path is
-//! accepted, and the fixed leaf must not be a symlink.
+//! accepted, and the fixed leaf must not be a symlink. Schema version 2 adds
+//! Repository check configuration, activations, and Candidate check results.
 
 use std::ffi::OsString;
 use std::fs;
@@ -15,16 +16,18 @@ use crate::error::{Error, Result};
 
 pub const DATABASE_FILE: &str = "usine-v2.sqlite3";
 pub const STATE_DIR_ENV: &str = "USINE_STATE_DIR";
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE repositories (
-    id              TEXT PRIMARY KEY,
-    path            TEXT NOT NULL UNIQUE,
-    owner           TEXT NOT NULL,
-    name            TEXT NOT NULL,
-    base_branch     TEXT NOT NULL,
-    registered_at_ms INTEGER NOT NULL
+    id                     TEXT PRIMARY KEY,
+    path                   TEXT NOT NULL UNIQUE,
+    owner                  TEXT NOT NULL,
+    name                   TEXT NOT NULL,
+    base_branch            TEXT NOT NULL,
+    project_check_json     TEXT,
+    acceptance_checks_json TEXT NOT NULL DEFAULT '[]',
+    registered_at_ms       INTEGER NOT NULL
 );
 
 CREATE TABLE tasks (
@@ -42,8 +45,73 @@ CREATE TABLE repository_leases (
     acquired_at_ms  INTEGER NOT NULL
 );
 
+CREATE TABLE task_activations (
+    task_id         TEXT NOT NULL REFERENCES tasks(id),
+    activation      INTEGER NOT NULL,
+    terminal        TEXT NOT NULL UNIQUE,
+    worktree        TEXT NOT NULL,
+    base_sha        TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    candidate_sha   TEXT,
+    error           TEXT,
+    started_at_ms   INTEGER NOT NULL,
+    finished_at_ms  INTEGER,
+    PRIMARY KEY (task_id, activation)
+);
+
+CREATE TABLE task_checks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id         TEXT NOT NULL REFERENCES tasks(id),
+    activation      INTEGER NOT NULL,
+    candidate_sha   TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    command         TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    exit_code       INTEGER,
+    stdout          TEXT NOT NULL,
+    stderr          TEXT NOT NULL,
+    duration_ms     INTEGER NOT NULL,
+    created_at_ms   INTEGER NOT NULL,
+    UNIQUE (task_id, activation, candidate_sha, kind, name)
+);
+
 CREATE INDEX tasks_by_repository ON tasks(repository_id);
+CREATE INDEX checks_by_activation ON task_checks(task_id, activation);
 "#;
+
+const MIGRATION_V1_TO_V2: &str = "ALTER TABLE repositories ADD COLUMN project_check_json TEXT;\
+     ALTER TABLE repositories ADD COLUMN acceptance_checks_json TEXT NOT NULL DEFAULT '[]';\
+     CREATE TABLE task_activations (\
+         task_id TEXT NOT NULL REFERENCES tasks(id),\
+         activation INTEGER NOT NULL,\
+         terminal TEXT NOT NULL UNIQUE,\
+         worktree TEXT NOT NULL,\
+         base_sha TEXT NOT NULL,\
+         status TEXT NOT NULL,\
+         candidate_sha TEXT,\
+         error TEXT,\
+         started_at_ms INTEGER NOT NULL,\
+         finished_at_ms INTEGER,\
+         PRIMARY KEY (task_id, activation)\
+     );\
+     CREATE TABLE task_checks (\
+         id INTEGER PRIMARY KEY AUTOINCREMENT,\
+         task_id TEXT NOT NULL REFERENCES tasks(id),\
+         activation INTEGER NOT NULL,\
+         candidate_sha TEXT NOT NULL,\
+         kind TEXT NOT NULL,\
+         name TEXT NOT NULL,\
+         command TEXT NOT NULL,\
+         status TEXT NOT NULL,\
+         exit_code INTEGER,\
+         stdout TEXT NOT NULL,\
+         stderr TEXT NOT NULL,\
+         duration_ms INTEGER NOT NULL,\
+         created_at_ms INTEGER NOT NULL,\
+         UNIQUE (task_id, activation, candidate_sha, kind, name)\
+     );\
+     CREATE INDEX checks_by_activation ON task_checks(task_id, activation);";
 
 /// Resolve `--state-dir`, then `USINE_STATE_DIR`, then the Usine state root.
 pub fn resolve_state_dir(
@@ -110,6 +178,7 @@ fn reject_symlink_leaf(path: &Path) -> Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaState {
     Empty,
+    UpgradeFromV1,
     Current,
 }
 
@@ -122,41 +191,82 @@ fn inspect_schema(connection: &Connection, path: &Path) -> Result<SchemaState> {
         });
     }
 
-    if version == SCHEMA_VERSION {
-        let owned_tables: i64 = connection.query_row(
-            "SELECT count(*) FROM sqlite_master \
-             WHERE type = 'table' AND name IN ('repositories', 'tasks', 'repository_leases')",
-            [],
-            |row| row.get(0),
-        )?;
-        let all_tables: i64 = connection.query_row(
-            "SELECT count(*) FROM sqlite_master \
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            [],
-            |row| row.get(0),
-        )?;
-        if owned_tables != 3 || all_tables != 3 {
-            return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
+    match version {
+        0 => {
+            let foreign_tables: i64 = connection.query_row(
+                "SELECT count(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )?;
+            if foreign_tables != 0 {
+                return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
+            }
+            Ok(SchemaState::Empty)
         }
-        return Ok(SchemaState::Current);
+        1 => {
+            expect_exact_tables(
+                connection,
+                path,
+                &["repositories", "tasks", "repository_leases"],
+            )?;
+            Ok(SchemaState::UpgradeFromV1)
+        }
+        _ => {
+            expect_exact_tables(
+                connection,
+                path,
+                &[
+                    "repositories",
+                    "tasks",
+                    "repository_leases",
+                    "task_activations",
+                    "task_checks",
+                ],
+            )?;
+            Ok(SchemaState::Current)
+        }
     }
+}
 
-    let foreign_tables: i64 = connection.query_row(
+fn expect_exact_tables(connection: &Connection, path: &Path, tables: &[&str]) -> Result<()> {
+    let all_tables: i64 = connection.query_row(
         "SELECT count(*) FROM sqlite_master \
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         [],
         |row| row.get(0),
     )?;
-    if foreign_tables != 0 {
+    let expected = i64::try_from(tables.len()).unwrap_or(i64::MAX);
+    if all_tables != expected {
         return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
     }
-    Ok(SchemaState::Empty)
+    let encoded = serde_json::to_string(tables).map_err(|source| Error::Json {
+        action: "encode owned table names",
+        path: "<memory>".into(),
+        source,
+    })?;
+    let known_tables: i64 = connection.query_row(
+        "SELECT count(*) FROM sqlite_master \
+         WHERE type = 'table' AND name IN (SELECT value FROM json_each(?1))",
+        [encoded],
+        |row| row.get(0),
+    )?;
+    if known_tables != expected {
+        return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
+    }
+    Ok(())
 }
 
 fn initialize(connection: &Connection, path: &Path) -> Result<()> {
     let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
     match inspect_schema(&transaction, path)? {
         SchemaState::Current => {
+            transaction.commit()?;
+            Ok(())
+        }
+        SchemaState::UpgradeFromV1 => {
+            transaction.execute_batch(MIGRATION_V1_TO_V2)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             transaction.commit()?;
             Ok(())
         }
@@ -213,6 +323,7 @@ mod tests {
             PathBuf::from("/state/usine-v2.sqlite3")
         );
         assert_ne!(DATABASE_FILE, "usine.sqlite");
+        assert_eq!(SCHEMA_VERSION, 2);
     }
 
     #[test]
