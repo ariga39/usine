@@ -278,6 +278,60 @@ fn refuses_symlink_and_hard_link_aliases_to_the_legacy_database() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn refuses_a_dangling_symlink_to_the_legacy_database() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(&fixture.state).expect("state directory");
+    let legacy = fixture.state.join(LEGACY_DATABASE_FILE_NAME);
+    let database = fixture.state.join(DATABASE_FILE_NAME);
+    std::os::unix::fs::symlink(LEGACY_DATABASE_FILE_NAME, &database).expect("database symlink");
+    assert!(!legacy.exists());
+
+    let error = failure(fixture.usine(&["task", "get", "missing"]));
+
+    assert!(!legacy.exists(), "legacy database was created: {error}");
+    assert!(
+        fs::symlink_metadata(&database)
+            .expect("database symlink remains")
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn opens_a_state_directory_reached_through_a_symlink() {
+    let fixture = Fixture::new();
+    let repository = fixture.repository("main");
+    let real_state = fixture.path("real-state");
+    fs::create_dir_all(&real_state).expect("real state directory");
+    let linked_state = fixture.path("linked-state");
+    std::os::unix::fs::symlink(&real_state, &linked_state).expect("state directory symlink");
+    let registration = fixture.registration("repo-main", &repository);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
+        .arg("--state-dir")
+        .arg(&linked_state)
+        .args(["repository", "register", fixture.text(&registration)])
+        .output()
+        .expect("run usine");
+    let registered = success(output);
+    assert_eq!(registered["id"].as_str(), Some("repo-main"));
+    assert!(real_state.join(DATABASE_FILE_NAME).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn preserves_a_repository_path_ending_in_whitespace() {
+    let fixture = Fixture::new();
+    let repository = fixture.repository("repo ");
+    let canonical = fs::canonicalize(&repository).expect("canonical repository path");
+
+    let registered = fixture.register("repo-trailing-space", &repository);
+    assert_eq!(registered["path"].as_str(), canonical.to_str());
+}
+
 #[test]
 fn admits_and_reads_an_empty_acceptance_list() {
     let fixture = Fixture::new();

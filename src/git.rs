@@ -58,7 +58,10 @@ fn git_path(directory: &Path, arguments: &[&str]) -> Result<PathBuf> {
     }
     let stdout = std::str::from_utf8(&output.stdout)
         .map_err(|_| Error::Git("git returned a non-UTF-8 path".to_owned()))?;
-    let reported = stdout.trim();
+    let reported = stdout
+        .strip_suffix("\r\n")
+        .or_else(|| stdout.strip_suffix('\n'))
+        .unwrap_or(stdout);
     if reported.is_empty() {
         return Err(Error::Git(
             "git returned an empty repository path".to_owned(),
