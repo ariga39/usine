@@ -222,6 +222,16 @@ case "${1:-}" in
               ;;
           esac
           ;;
+        candidate_tag)
+          case "$name" in
+            *-implementer)
+              cd "$USINE_WORK/repo" || exit 44
+              git tag -a -m "candidate tag fixture" candidate-tag HEAD || exit 45
+              rm -f "$USINE_EXCHANGE/candidate.bundle"
+              git bundle create "$USINE_EXCHANGE/candidate.bundle" refs/tags/candidate-tag || exit 46
+              ;;
+          esac
+          ;;
         results_symlink)
           case "$name" in
             *-verifier)
@@ -956,6 +966,11 @@ fn rejects_an_implementer_cleanup_failure() {
     assert_implementer_failure("implementer_remove_fails", "cannot remove microsandbox");
 }
 
+#[test]
+fn rejects_a_candidate_tag_object() {
+    assert_implementer_failure("candidate_tag", "is not a commit");
+}
+
 fn assert_verifier_failure(scenario: &str, expected: &str) -> (Value, Vec<String>) {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
@@ -1288,9 +1303,45 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
             &missing_source["id"].as_i64().expect("task id").to_string(),
         ],
     );
-    assert!(stderr.contains("does not exist in repository"), "{stderr}");
+    assert!(stderr.contains("is not a commit in repository"), "{stderr}");
     assert_eq!(task_get(&state, &missing_source)["status"], "admitted");
     assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
+
+    git(
+        &repository_path,
+        &[
+            "-c",
+            "user.name=Usine Test",
+            "-c",
+            "user.email=usine@example.invalid",
+            "tag",
+            "-a",
+            "-m",
+            "annotated fixture tag",
+            "annotated",
+        ],
+    );
+    let tagged_sha = git_stdout(&repository_path, &["rev-parse", "annotated"]);
+    assert_eq!(
+        git_stdout(&repository_path, &["cat-file", "-t", &tagged_sha]),
+        "tag"
+    );
+    let tagged_source = admit(&state, repository_id, &tagged_sha, &["implement"]);
+    let stderr = failure(
+        &state,
+        &[
+            "task",
+            "run",
+            &tagged_source["id"].as_i64().expect("task id").to_string(),
+        ],
+    );
+    assert!(stderr.contains("is not a commit in repository"), "{stderr}");
+    assert_eq!(task_get(&state, &tagged_source)["status"], "admitted");
+    assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
+    assert!(
+        fake.calls().is_empty(),
+        "tag rejection must happen before any VM is created"
+    );
 
     fake.scenario("runtime_unavailable");
     let runtime_task = admit(&state, repository_id, &base_sha, &["implement"]);
@@ -1314,6 +1365,17 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
     );
     assert_eq!(task_get(&state, &runtime_task)["status"], "admitted");
     assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
+
+    fake.scenario("commit");
+    let regular_source = admit(&state, repository_id, &base_sha, &["implement"]);
+    let regular_result = run_task(&state, &regular_source);
+    assert_eq!(regular_result["task"]["status"], "checked");
+    assert_eq!(regular_result["job"]["status"], "succeeded");
+    assert_eq!(regular_result["job"]["id"], 1);
+    assert_eq!(
+        job_get(&state, &regular_result["job"]),
+        regular_result["job"]
+    );
 
     daemon.stop();
 }
