@@ -152,9 +152,14 @@ pub fn import_candidate(
         )));
     }
     let reference = activation_ref(activation_id);
+    if ref_exists(repository, &reference)? {
+        return Err(Error::conflict(format!(
+            "candidate ref {reference} already exists; refusing to overwrite it"
+        )));
+    }
     run(
         repository,
-        &["update-ref", reference.as_str(), sha.as_str()],
+        &["update-ref", reference.as_str(), sha.as_str(), ""],
     )?;
     Ok(sha)
 }
@@ -177,6 +182,23 @@ pub fn rev_parse(repository: &Path, spec: &str) -> Result<String> {
 
 pub fn activation_ref(activation_id: i64) -> String {
     format!("refs/usine/activations/{activation_id}")
+}
+
+fn ref_exists(repository: &Path, reference: &str) -> Result<bool> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["show-ref", "--verify", "--quiet", reference])
+        .output()
+        .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::internal(format!(
+            "cannot inspect ref {reference}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+    }
 }
 
 fn path_arg(path: &Path) -> Result<String> {
@@ -294,6 +316,27 @@ mod tests {
 
         let error = import_candidate(&repository_path, &bundle, &base, 8).expect_err("empty run");
         assert!(error.to_string().contains("empty runs are rejected"));
+    }
+
+    #[test]
+    fn rejects_an_existing_candidate_ref() {
+        let (temporary, repository_path) = repository();
+        let base = rev_parse(&repository_path, "HEAD").expect("base");
+        let guest = temporary.path().join("guest");
+        clone(&repository_path, &guest);
+        commit_descendant(&guest);
+        let bundle = temporary.path().join("candidate.bundle");
+        ref_bundle(&guest, "HEAD", &bundle).expect("bundle");
+        git(&repository_path, &["update-ref", &activation_ref(9), &base]);
+
+        let error = import_candidate(&repository_path, &bundle, &base, 9)
+            .expect_err("existing candidate ref");
+        assert!(error.to_string().contains("already exists"));
+        assert_eq!(
+            rev_parse(&repository_path, &activation_ref(9)).expect("existing ref"),
+            base,
+            "an existing candidate ref must not be overwritten"
+        );
     }
 
     #[test]

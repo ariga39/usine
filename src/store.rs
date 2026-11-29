@@ -487,6 +487,21 @@ pub fn recorded_vms(connection: &Connection) -> Result<Vec<(i64, String)>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// A recorded VM that must be reconciled before this repository runs again.
+pub fn outstanding_vm(connection: &Connection, repository_id: i64) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT a.vm_name FROM activations a \
+             JOIN tasks t ON t.id = a.task_id \
+             WHERE t.repository_id = ?1 AND a.vm_name IS NOT NULL \
+             ORDER BY a.id LIMIT 1",
+            [repository_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Error::from)
+}
+
 pub fn pending_repository_ids(connection: &Connection) -> Result<Vec<i64>> {
     let mut statement = connection.prepare(
         "SELECT DISTINCT t.repository_id FROM tasks t \

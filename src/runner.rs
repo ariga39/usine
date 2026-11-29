@@ -81,7 +81,7 @@ impl AppState {
             self.db(|connection| store::clear_vm(connection, activation_id))?;
         }
         for repository_id in self.db(store::pending_repository_ids)? {
-            self.ensure_runner(repository_id)?;
+            self.wake(repository_id)?;
         }
         Ok(())
     }
@@ -89,14 +89,6 @@ impl AppState {
     /// Stop runners, terminate their VMs, and wait for cleanup.
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
-        let tokens = self
-            .active
-            .lock()
-            .map(|active| active.values().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        for token in tokens {
-            token.cancel();
-        }
         let handles = self
             .handles
             .lock()
@@ -185,6 +177,14 @@ impl AppState {
     }
 
     async fn run_next(&self, repository_id: i64) -> Result<bool> {
+        if let Some(vm_name) =
+            self.db(|connection| store::outstanding_vm(connection, repository_id))?
+        {
+            eprintln!(
+                "repository {repository_id} has recorded VM {vm_name} awaiting reconciliation"
+            );
+            return Ok(false);
+        }
         let Some(task) = self.db(|connection| store::pending_task(connection, repository_id))?
         else {
             return Ok(false);
@@ -224,9 +224,22 @@ impl AppState {
         activation: Activation,
         identity: &Identity,
     ) {
-        let token = CancellationToken::new();
+        let token = self.shutdown.child_token();
         if let Ok(mut active) = self.active.lock() {
             active.insert(activation.id, token.clone());
+        }
+        let cancelled = match self.db(|connection| store::get_task(connection, task.id)) {
+            Ok(current) => current.status == CANCELLED,
+            Err(error) => {
+                eprintln!(
+                    "cannot recheck task {} after registration: {error}",
+                    task.id
+                );
+                true
+            }
+        };
+        if cancelled {
+            token.cancel();
         }
         let completion = match self
             .activation(task, repository, config, &activation, identity, &token)

@@ -202,7 +202,11 @@ cmd="$1"
 shift
 case "$cmd" in
   doctor)
-    exit 0
+    printf 'doctor\n' >> "$log"
+    if [ "${USINE_FAKE_MSB_DOCTOR_FAIL:-0}" = "1" ]; then
+      echo "doctor failed" >&2
+      exit 1
+    fi
     ;;
   create)
     name=
@@ -237,6 +241,10 @@ case "$cmd" in
     name=
     for argument in "$@"; do name="$argument"; done
     printf 'remove %s\n' "$name" >> "$log"
+    if [ "${USINE_FAKE_MSB_REMOVE_FAIL:-0}" = "1" ]; then
+      echo "remove failed" >&2
+      exit 1
+    fi
     ;;
 esac
 "#;
@@ -882,15 +890,34 @@ fn serializes_tasks_for_one_repository() {
     let temporary = TempDir::new().expect("temp directory");
     let state = state_directory(&temporary);
     let repository_path = temporary.path().join("repository");
+    let linked_path = temporary.path().join("linked");
     init_repository(&repository_path);
+    git(
+        &repository_path,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked_path.to_str().expect("UTF-8 worktree path"),
+            "HEAD",
+        ],
+    );
     let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
     let (script, log) = write_fake_msb(temporary.path());
     let daemon = start_fake_daemon(&state, &script, &log, &[("USINE_FAKE_MSB_EXEC_SLEEP", "1")]);
-    let repository = register_repository(&state, Some(temporary.path()), "repository");
-    let repository_id = durable_id(&repository);
-    configure_repository(&state, &repository_id, "image", "cargo test", &[], &[]);
-    let first_id = durable_id(&admit_task(&state, &repository_id, &base, &[]));
-    let second_id = durable_id(&admit_task(&state, &repository_id, &base, &[]));
+    let main = register_repository(&state, Some(temporary.path()), "repository");
+    let linked = register_repository(
+        &state,
+        Some(temporary.path()),
+        linked_path.to_str().expect("UTF-8 worktree path"),
+    );
+    assert_eq!(durable_id(&main), durable_id(&linked));
+    let main_id = durable_id(&main);
+    let linked_id = durable_id(&linked);
+    configure_repository(&state, &main_id, "image", "cargo test", &[], &[]);
+    let first_id = durable_id(&admit_task(&state, &main_id, &base, &[]));
+    let second_id = durable_id(&admit_task(&state, &linked_id, &base, &[]));
     assert_eq!(wait_for_task(&state, &first_id)["status"], "failed");
     assert_eq!(wait_for_task(&state, &second_id)["status"], "failed");
 
@@ -910,6 +937,99 @@ fn serializes_tasks_for_one_repository() {
     assert!(
         first_end < second_start,
         "the second task must not start before the first finishes:\n{text}"
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn startup_resumes_admitted_tasks() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
+    let (script, log) = write_fake_msb(temporary.path());
+
+    let daemon = start_fake_daemon(
+        &state,
+        &script,
+        &log,
+        &[("USINE_FAKE_MSB_DOCTOR_FAIL", "1")],
+    );
+    let repository = register_repository(&state, Some(temporary.path()), "repository");
+    let repository_id = durable_id(&repository);
+    configure_repository(&state, &repository_id, "image", "cargo test", &[], &[]);
+    let task = admit_task(&state, &repository_id, &base, &[]);
+    let task_id = durable_id(&task);
+    wait_for_log(&log, "doctor");
+    assert_eq!(
+        run_json(&state, &["task", "get", &task_id])["status"],
+        "admitted"
+    );
+    assert!(
+        !fs::read_to_string(&log)
+            .expect("fake log")
+            .contains("create ")
+    );
+    assert!(daemon.shutdown().success());
+
+    let daemon = start_fake_daemon(&state, &script, &log, &[]);
+    let completed = wait_for_task(&state, &task_id);
+    assert_eq!(completed["status"], "failed");
+    assert!(completed["activation"].is_object());
+    assert!(
+        fs::read_to_string(&log)
+            .expect("fake log")
+            .contains("exec-start")
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn cleanup_failure_preserves_the_vm_and_blocks_the_repository() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base = git_stdout(&repository_path, &["rev-parse", "HEAD"]);
+    let (script, log) = write_fake_msb(temporary.path());
+    let daemon = start_fake_daemon(
+        &state,
+        &script,
+        &log,
+        &[("USINE_FAKE_MSB_REMOVE_FAIL", "1")],
+    );
+    let repository = register_repository(&state, Some(temporary.path()), "repository");
+    let repository_id = durable_id(&repository);
+    configure_repository(&state, &repository_id, "image", "cargo test", &[], &[]);
+    let first = admit_task(&state, &repository_id, &base, &[]);
+    let first_id = durable_id(&first);
+    wait_for(|| {
+        let task = run_json(&state, &["task", "get", &first_id]);
+        task["activation"]["status"] == "interrupted"
+            && task["activation"]["vm_name"].as_str().is_some()
+    });
+    let interrupted = run_json(&state, &["task", "get", &first_id]);
+    let vm_name = interrupted["activation"]["vm_name"]
+        .as_str()
+        .expect("preserved VM name")
+        .to_owned();
+    assert!(vm_name.contains("-implementer"));
+
+    let second = admit_task(&state, &repository_id, &base, &[]);
+    let second_id = durable_id(&second);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        run_json(&state, &["task", "get", &second_id])["status"],
+        "admitted"
+    );
+    let text = fs::read_to_string(&log).expect("fake log");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("create "))
+            .count(),
+        1,
+        "a repository with an outstanding VM must not start another task:\n{text}"
     );
     assert!(daemon.shutdown().success());
 }
