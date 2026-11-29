@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS writer_leases (
     writer_identity TEXT PRIMARY KEY NOT NULL,
     repository_id TEXT NOT NULL REFERENCES repositories(id),
-    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id)
+    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+    activation_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS repository_checks (
@@ -80,6 +81,7 @@ impl Store {
         let connection = Connection::open(state_directory.join(DATABASE_FILE_NAME))?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch(SCHEMA)?;
+        ensure_lease_activation_column(&connection)?;
         Ok(Self { connection })
     }
 
@@ -286,61 +288,13 @@ impl Store {
         }))
     }
 
-    pub fn ensure_task_lease(&mut self, task_id: &str) -> Result<()> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let repository_id = transaction
-            .query_row(
-                "SELECT repository_id FROM tasks WHERE id = ?1",
-                [task_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .ok_or_else(|| Error::NotFound {
-                kind: "task",
-                id: task_id.to_owned(),
-            })?;
-        let writer_identity = transaction
-            .query_row(
-                "SELECT writer_identity FROM repositories WHERE id = ?1",
-                [&repository_id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .ok_or_else(|| Error::NotFound {
-                kind: "repository",
-                id: repository_id.clone(),
-            })?;
-        let lease = transaction
-            .query_row(
-                "SELECT task_id FROM writer_leases WHERE writer_identity = ?1",
-                [&writer_identity],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        match lease {
-            Some(current) if current == task_id => {}
-            Some(current) => {
-                return Err(Error::Conflict(format!(
-                    "repository '{repository_id}' already has active writer task '{current}'"
-                )));
-            }
-            None => {
-                transaction.execute(
-                    "INSERT INTO writer_leases (writer_identity, repository_id, task_id)
-                     VALUES (?1, ?2, ?3)",
-                    params![writer_identity, repository_id, task_id],
-                )?;
-            }
-        }
-        transaction.commit()?;
-        Ok(())
-    }
-
-    pub fn release_task_lease(&mut self, task_id: &str) -> Result<()> {
-        self.connection
-            .execute("DELETE FROM writer_leases WHERE task_id = ?1", [task_id])?;
+    /// Release only the lease claimed by this activation. A stale activation must
+    /// not release a lease that a newer activation already owns.
+    pub fn release_task_lease(&mut self, task_id: &str, activation_id: i64) -> Result<()> {
+        self.connection.execute(
+            "DELETE FROM writer_leases WHERE task_id = ?1 AND activation_id = ?2",
+            params![task_id, activation_id],
+        )?;
         Ok(())
     }
 
@@ -388,6 +342,22 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task_repository = transaction
+            .query_row(
+                "SELECT repository_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound {
+                kind: "task",
+                id: task_id.to_owned(),
+            })?;
+        if task_repository != repository_id {
+            return Err(Error::Conflict(format!(
+                "task '{task_id}' does not belong to repository '{repository_id}'"
+            )));
+        }
         let active = transaction
             .query_row(
                 "SELECT id FROM activations
@@ -400,10 +370,35 @@ impl Store {
                 |row| row.get::<_, i64>(0),
             )
             .optional()?;
-        if active.is_some() {
+        if let Some(active) = active {
             return Err(Error::Conflict(format!(
-                "task '{task_id}' already has an active activation"
+                "task '{task_id}' already has active activation {active}"
             )));
+        }
+        let writer_identity = transaction
+            .query_row(
+                "SELECT writer_identity FROM repositories WHERE id = ?1",
+                [repository_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound {
+                kind: "repository",
+                id: repository_id.to_owned(),
+            })?;
+        let lease_task = transaction
+            .query_row(
+                "SELECT task_id FROM writer_leases WHERE writer_identity = ?1",
+                [&writer_identity],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(ref current) = lease_task {
+            if current != task_id {
+                return Err(Error::Conflict(format!(
+                    "repository '{repository_id}' already has active writer task '{current}'"
+                )));
+            }
         }
         transaction.execute(
             "INSERT INTO activations
@@ -412,6 +407,20 @@ impl Store {
             params![task_id, repository_id, activation_state::RUNNING, owner_key],
         )?;
         let id = transaction.last_insert_rowid();
+        if lease_task.is_some() {
+            transaction.execute(
+                "UPDATE writer_leases SET activation_id = ?1
+                 WHERE writer_identity = ?2 AND task_id = ?3",
+                params![id, writer_identity, task_id],
+            )?;
+        } else {
+            transaction.execute(
+                "INSERT INTO writer_leases
+                    (writer_identity, repository_id, task_id, activation_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![writer_identity, repository_id, task_id, id],
+            )?;
+        }
         let (terminal_name, worktree_path, brief_path) = layout(id)?;
         transaction.execute(
             "UPDATE activations SET terminal_name = ?1, worktree_path = ?2, brief_path = ?3
@@ -585,6 +594,17 @@ struct StoredTask {
     base_sha: String,
     instructions: String,
     acceptance: String,
+}
+
+fn ensure_lease_activation_column(connection: &Connection) -> Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(writer_leases)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|column| column == "activation_id") {
+        connection.execute_batch("ALTER TABLE writer_leases ADD COLUMN activation_id INTEGER")?;
+    }
+    Ok(())
 }
 
 fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<RepositoryRecord> {

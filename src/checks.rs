@@ -23,6 +23,12 @@ pub struct CheckRunner {
     groups: Vec<u32>,
 }
 
+impl Default for CheckRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CheckRunner {
     pub fn new() -> Self {
         Self { groups: Vec::new() }

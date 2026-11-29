@@ -39,7 +39,6 @@ pub fn activate(
     if let Some(previous) = store.active_activation(task_id)? {
         supersede(store, &repository_path, &previous)?;
     }
-    store.ensure_task_lease(task_id)?;
 
     let owner_key =
         TerminalIdentity::for_activation(state_directory, &repository.id, task_id, 0).owner_key;
@@ -59,7 +58,6 @@ pub fn activate(
         TerminalIdentity::for_activation(state_directory, &repository.id, task_id, activation.id);
     run_activation(
         store,
-        state_directory,
         &task,
         &repository_path,
         &checks,
@@ -89,7 +87,7 @@ pub fn cancel(store: &mut Store, task_id: &str) -> Result<ActivationRecord> {
     if activation.state != activation_state::CHECKING {
         remove_worktree_if_present(store, &activation);
     }
-    store.release_task_lease(task_id)?;
+    store.release_task_lease(task_id, activation.id)?;
     store
         .latest_activation(task_id)?
         .ok_or_else(|| Error::NotFound {
@@ -100,7 +98,6 @@ pub fn cancel(store: &mut Store, task_id: &str) -> Result<ActivationRecord> {
 
 fn run_activation(
     store: &mut Store,
-    state_directory: &Path,
     task: &TaskRecord,
     repository_path: &Path,
     checks: &RepositoryChecksRecord,
@@ -111,14 +108,12 @@ fn run_activation(
     let root = PathBuf::from(&activation.worktree_path)
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| {
-            activation_root(
-                state_directory,
-                &activation.repository_id,
-                &task.id,
-                activation.id,
-            )
-        });
+        .ok_or_else(|| {
+            Error::Validation(format!(
+                "activation worktree '{}' has no parent",
+                activation.worktree_path
+            ))
+        })?;
     let isolation = Isolation::prepare(&root)?;
     let worktree = PathBuf::from(&activation.worktree_path);
     let brief = PathBuf::from(&activation.brief_path);
@@ -168,7 +163,7 @@ fn run_activation(
         }
         TerminalOutcome::Cancelled => {
             cleanup_terminal_and_worktree(identity, repository_path, &worktree);
-            store.release_task_lease(&task.id)?;
+            store.release_task_lease(&task.id, activation.id)?;
             return latest(store, task);
         }
         TerminalOutcome::Lost => {
@@ -194,6 +189,12 @@ fn run_activation(
         }
     };
 
+    if !store.freeze_candidate(activation.id, &candidate)? {
+        cleanup_terminal_and_worktree(identity, repository_path, &worktree);
+        store.release_task_lease(&task.id, activation.id)?;
+        return latest(store, task);
+    }
+
     if let Err(error) = git::pin_candidate(repository_path, &task.id, &candidate) {
         cleanup_terminal(identity);
         return fail(
@@ -209,11 +210,6 @@ fn run_activation(
 
     cleanup_terminal(identity);
     remove_worktree(repository_path, &worktree);
-
-    if !store.freeze_candidate(activation.id, &candidate)? {
-        store.release_task_lease(&task.id)?;
-        return latest(store, task);
-    }
 
     let check_failure = match run_checks(
         store,
@@ -234,7 +230,7 @@ fn run_activation(
             store.finish_activation(activation.id, activation_state::FAILED, Some(&failure))?;
         }
     }
-    store.release_task_lease(&task.id)?;
+    store.release_task_lease(&task.id, activation.id)?;
     latest(store, task)
 }
 
@@ -464,7 +460,7 @@ fn supersede(store: &mut Store, repository_path: &Path, previous: &ActivationRow
         activation_state::CANCELLED,
         Some("superseded by a new activation"),
     )?;
-    store.release_task_lease(&previous.task_id)?;
+    store.release_task_lease(&previous.task_id, previous.id)?;
     Ok(())
 }
 
@@ -529,7 +525,7 @@ fn finish_and_read(
     failure: Option<&str>,
 ) -> Result<ActivationRecord> {
     store.finish_activation(activation.id, state, failure)?;
-    store.release_task_lease(&task.id)?;
+    store.release_task_lease(&task.id, activation.id)?;
     latest(store, task)
 }
 

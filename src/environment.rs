@@ -22,13 +22,7 @@ impl Isolation {
 
 pub fn worker_environment(isolation: &Isolation) -> Vec<(OsString, OsString)> {
     let mut environment = base_environment(isolation);
-    for key in [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "CODEX_HOME",
-        "RUSTUP_HOME",
-        "CARGO_HOME",
-    ] {
+    for key in ["CODEX_HOME", "RUSTUP_HOME", "CARGO_HOME"] {
         if let Some(value) = env::var_os(key) {
             environment.push((OsString::from(key), value));
         }

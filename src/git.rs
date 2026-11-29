@@ -59,11 +59,12 @@ pub fn head(directory: &Path) -> Result<String> {
 
 /// Report working-tree changes. Ignored files never appear.
 pub fn changes(directory: &Path, include_untracked: bool) -> Result<String> {
-    let untracked = if include_untracked { "all" } else { "no" };
-    git_text(
-        directory,
-        &["status", "--porcelain", "--untracked-files", untracked],
-    )
+    let untracked = if include_untracked {
+        "--untracked-files=all"
+    } else {
+        "--untracked-files=no"
+    };
+    git_text(directory, &["status", "--porcelain", untracked])
 }
 
 pub fn add_worktree(repository: &Path, worktree: &Path, sha: &str) -> Result<()> {
