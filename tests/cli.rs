@@ -612,6 +612,36 @@ fn parses_every_normal_cli_invocation() {
             "{arguments:?}: {stderr}"
         );
     }
+
+    let stderr = failure(
+        Command::new(USINE)
+            .args(["repository", "get", "1", "--state-dir"])
+            .arg(&state)
+            .output()
+            .expect("run usine"),
+    );
+    assert!(
+        stderr.contains("usine daemon is not running"),
+        "the state directory may follow the subcommand: {stderr}"
+    );
+
+    let stderr = failure(
+        Command::new(USINE)
+            .args(["repository", "get", "1"])
+            .output()
+            .expect("run usine"),
+    );
+    assert!(stderr.contains("--state-dir is required"), "{stderr}");
+
+    let output = Command::new(USINE)
+        .arg("--help")
+        .output()
+        .expect("run usine");
+    assert!(
+        output.status.success(),
+        "--help must not require a state directory: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

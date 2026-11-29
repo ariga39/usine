@@ -14,8 +14,8 @@ use crate::error::{Error, Result};
 #[command(name = "usine", version, about = "Usine local delivery coordinator")]
 pub struct Cli {
     /// State directory holding usine.lock, usine.sock, and usine-v3.sqlite.
-    #[arg(long, value_name = "PATH")]
-    pub state_dir: PathBuf,
+    #[arg(long, global = true, value_name = "PATH")]
+    pub state_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -88,9 +88,12 @@ pub async fn run(cli: Cli) -> ExitCode {
 }
 
 async fn execute(cli: &Cli) -> Result<()> {
-    let state_dir = &cli.state_dir;
+    let state_dir = cli
+        .state_dir
+        .as_deref()
+        .ok_or_else(|| Error::invalid("--state-dir is required"))?;
     let (method, path, body) = match &cli.command {
-        Command::Daemon => return daemon::run(state_dir.clone()).await,
+        Command::Daemon => return daemon::run(state_dir.to_path_buf()).await,
         Command::Repository { command } => match command {
             RepositoryCommand::Register { path } => {
                 let path = fs::canonicalize(path).map_err(|error| {
