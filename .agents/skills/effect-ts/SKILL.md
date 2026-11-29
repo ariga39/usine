@@ -18,18 +18,5 @@ the source code from `node_modules/effect/src`.
 pnpm add -D effect@beta
 ```
 
-# Step 2: Update AGENTS.md / CLAUDE.md
-
-Ensure that the agent instructions contain the following:
-
-```md
-# Learning more about Effect
-
-This repository uses the Effect Typescript library.
-
-Before writing any Effect code, first read `node_modules/effect/AGENTS.md`
-**completely**, and follow the links in the file when required.
-
-If you need to learn more about particular Effect apis and concepts that the
-guide doesn't cover, search through the source code in `node_modules/effect/src`.
-```
+Before writing Effect code, read `node_modules/effect/AGENTS.md`. Search
+`node_modules/effect/src` for API details.

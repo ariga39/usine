@@ -18,19 +18,13 @@ runs host checks in a separate exact-SHA checkout, and reclaims the terminal.
 The TypeScript tree under `apps/` and `packages/` is reference for later slices;
 the Rust binary never opens its `usine.sqlite` database.
 
-The design authorities are [DESIGN](docs/DESIGN.md) and
-[DECISIONS](docs/DECISIONS.md). [USAGE](docs/USAGE.md) owns the current CLI
-surface. [DEVELOPMENT](docs/DEVELOPMENT.md) and
-[the agent quickstart](docs/AGENT_QUICKSTART.md) retain the TypeScript-era
-protocol as reference and are not the R1-2 build path. GitHub Issues authorize
-individual outcomes. Repo skills under `.agents/skills/` are on-demand methods,
-never competing authority.
+GitHub Issues define the Rust design and authorize individual outcomes.
+Repo skills under `.agents/skills/` provide working methods.
 
 ## Start work
 
 Read the active Issue, its PR and unresolved review threads, then inspect the
-branch, base SHA, status, and complete diff. Read the canonical sections
-relevant to the behavior and identify its owner, active falsifier, and next
+branch, base SHA, status, and complete diff. Identify its owner, active falsifier, and next
 observable outcome before editing. Repeat after compaction, handoff,
 worktree/Issue changes, or user direction corrections. Repository and GitHub
 facts override summaries and agent claims.
@@ -65,7 +59,7 @@ Repository product-code implementation uses a fresh worker in an isolated
 writable workspace. Exact-SHA review uses a fresh context with a read-only
 candidate and no implementer chat. These are repository-development isolation
 rules, not Usine product runtime rules: product Coding Session remains defined by
-the canonical design. Herdr lifecycle state and agent prose are evidence, never
+the relevant Rust Issue. Herdr lifecycle state and agent prose are evidence, never
 completion authority.
 
 Continue through the authorized stopping condition; a plan, local commit, green
@@ -91,7 +85,7 @@ machine-specific/private data in committed or GitHub-facing surfaces.
   consume its native GitHub review evidence. Keep task state and merge authority
   in Usine. Duplicating a sandbox, private CLI protocol, reviewer, or dashboard
   requires a concrete gap in the owning system.
-- Follow the stack decisions in [DECISIONS](docs/DECISIONS.md). Reuse the
+- Reuse the
   schema, cancellation model, and error format at the boundary being changed.
   Before adding a dependency, identify the code it replaces and weigh that saving
   against the integration and upgrade cost.
@@ -100,9 +94,7 @@ machine-specific/private data in committed or GitHub-facing surfaces.
   a new migration baseline. Retire obsolete decoders and aliases once supported
   data has moved.
 - Build new offline evaluations, benchmarks, telemetry exports, and third-party
-  bridges as tools that consume the public CLI or HTTP interface. The existing
-  PostHog observer and its SQLite acknowledgements remain governed by D-037 until
-  an authorized cutover. Give each durable fact one authoritative representation
+  bridges as tools that consume the public CLI or HTTP interface. Give each durable fact one authoritative representation
   so reporting can read it directly.
 - Build only the tables and states the current slice calls. Do not reserve later
   Roles, gates, Campaign facts, or recovery machinery without a caller.
