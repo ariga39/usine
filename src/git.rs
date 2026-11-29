@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use crate::error::{Error, Result};
 
@@ -34,6 +34,166 @@ pub fn inspect(path: &str) -> Result<InspectedRepository> {
         path: path_string(&working_tree)?,
         writer_identity: path_string(&common_directory)?,
     })
+}
+
+/// Confirm that a full SHA names a commit in this repository.
+pub fn ensure_commit(directory: &Path, sha: &str) -> Result<()> {
+    let resolved = git_text(
+        directory,
+        &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
+    )?;
+    if resolved.trim() != sha {
+        return Err(Error::Git(format!(
+            "'{sha}' does not resolve to the exact commit in '{}'",
+            directory.display()
+        )));
+    }
+    Ok(())
+}
+
+pub fn head(directory: &Path) -> Result<String> {
+    Ok(git_text(directory, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_owned())
+}
+
+/// Report working-tree changes. Ignored files never appear.
+pub fn changes(directory: &Path, include_untracked: bool) -> Result<String> {
+    let untracked = if include_untracked {
+        "--untracked-files=all"
+    } else {
+        "--untracked-files=no"
+    };
+    git_text(directory, &["status", "--porcelain", untracked])
+}
+
+pub fn add_worktree(repository: &Path, worktree: &Path, sha: &str) -> Result<()> {
+    let worktree = path_str(worktree)?;
+    run_git(repository, &["worktree", "add", "--detach", worktree, sha])?;
+    Ok(())
+}
+
+pub fn remove_worktree(repository: &Path, worktree: &Path) -> Result<()> {
+    let worktree = path_str(worktree)?;
+    run_git(repository, &["worktree", "remove", "--force", worktree])?;
+    Ok(())
+}
+
+/// Pin a candidate by its immutable SHA so its commit survives worktree cleanup.
+pub fn pin_candidate(repository: &Path, sha: &str) -> Result<()> {
+    let reference = format!("refs/usine/candidates/{sha}");
+    run_git(repository, &["update-ref", &reference, sha])?;
+    Ok(())
+}
+
+pub fn is_ancestor(repository: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let output = git_output(
+        repository,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Git(format!(
+            "could not compare '{ancestor}' with '{descendant}': {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+    }
+}
+
+/// Reject repository-level Git configuration that could expose Forge credentials
+/// to a linked worktree. Such worktrees share this configuration.
+pub fn ensure_no_forge_credentials(directory: &Path) -> Result<()> {
+    for scope in ["--local", "--worktree"] {
+        let output = git_output(directory, &["config", scope, "--null", "--list"])?;
+        if !output.status.success() {
+            continue;
+        }
+        for entry in output.stdout.split(|byte| *byte == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            let text = std::str::from_utf8(entry)
+                .map_err(|_| Error::Git("Git configuration is not valid UTF-8".to_owned()))?;
+            let (key, value) = text.split_once('\n').unwrap_or((text, ""));
+            if forge_config_entry(key, value) {
+                return Err(Error::Validation(format!(
+                    "repository '{}' carries repository-level Forge authentication configuration; refusing to expose it to an isolated activation",
+                    directory.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn forge_config_entry(key: &str, value: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("credential.")
+        || (key.starts_with("http.") && key.ends_with(".extraheader"))
+        || key == "core.sshcommand"
+        || key.starts_with("include.")
+        || key.starts_with("includeif.")
+        || (key.starts_with("url.") && (url_has_credentials(&key) || url_has_credentials(value)))
+        || ((key.starts_with("remote.") || key.starts_with("http.")) && url_has_credentials(value))
+}
+
+fn url_has_credentials(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let scheme = scheme.rsplit('.').next().unwrap_or(scheme);
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let Some((userinfo, _)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    !userinfo.is_empty()
+}
+
+fn git_text(directory: &Path, arguments: &[&str]) -> Result<String> {
+    let output = git_output(directory, arguments)?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Git(format!(
+            "git {} failed in '{}': {}",
+            arguments.join(" "),
+            directory.display(),
+            message.trim()
+        )));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| Error::Git("git returned non-UTF-8 output".to_owned()))
+}
+
+fn run_git(directory: &Path, arguments: &[&str]) -> Result<Output> {
+    let output = git_output(directory, arguments)?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Git(format!(
+            "git {} failed in '{}': {}",
+            arguments.join(" "),
+            directory.display(),
+            message.trim()
+        )));
+    }
+    Ok(output)
+}
+
+fn git_output(directory: &Path, arguments: &[&str]) -> Result<Output> {
+    Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(arguments)
+        .output()
+        .map_err(|error| Error::Git(format!("could not run git: {error}")))
+}
+
+fn path_str(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| Error::Validation(format!("path '{}' is not UTF-8", path.display())))
 }
 
 fn git_path(directory: &Path, arguments: &[&str]) -> Result<PathBuf> {
