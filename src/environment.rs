@@ -22,30 +22,38 @@ impl Isolation {
 
 pub fn worker_environment(isolation: &Isolation) -> Vec<(OsString, OsString)> {
     let mut environment = base_environment(isolation);
-    for key in ["CODEX_HOME", "RUSTUP_HOME", "CARGO_HOME"] {
-        if let Some(value) = env::var_os(key) {
-            environment.push((OsString::from(key), value));
-        }
-    }
-    if env::var_os("CODEX_HOME").is_none() {
-        if let Some(home) = env::var_os("HOME") {
-            let codex_home = PathBuf::from(home).join(".codex");
-            if codex_home.is_dir() {
-                environment.push((OsString::from("CODEX_HOME"), codex_home.into_os_string()));
-            }
-        }
-    }
+    forward_if_set(&mut environment, "CODEX_HOME");
+    forward_if_set(&mut environment, "RUSTUP_HOME");
+    forward_if_set(&mut environment, "CARGO_HOME");
+    forward_isolated_home(&mut environment, "CODEX_HOME", ".codex");
+    forward_isolated_home(&mut environment, "RUSTUP_HOME", ".rustup");
     environment
 }
 
 pub fn check_environment(isolation: &Isolation) -> Vec<(OsString, OsString)> {
     let mut environment = base_environment(isolation);
-    for key in ["RUSTUP_HOME", "CARGO_HOME"] {
-        if let Some(value) = env::var_os(key) {
-            environment.push((OsString::from(key), value));
+    forward_if_set(&mut environment, "RUSTUP_HOME");
+    forward_if_set(&mut environment, "CARGO_HOME");
+    forward_isolated_home(&mut environment, "RUSTUP_HOME", ".rustup");
+    environment
+}
+
+fn forward_if_set(environment: &mut Vec<(OsString, OsString)>, key: &str) {
+    if let Some(value) = env::var_os(key) {
+        environment.push((OsString::from(key), value));
+    }
+}
+
+fn forward_isolated_home(environment: &mut Vec<(OsString, OsString)>, key: &str, directory: &str) {
+    if env::var_os(key).is_some() {
+        return;
+    }
+    if let Some(home) = env::var_os("HOME") {
+        let path = PathBuf::from(home).join(directory);
+        if path.is_dir() {
+            environment.push((OsString::from(key), path.into_os_string()));
         }
     }
-    environment
 }
 
 fn base_environment(isolation: &Isolation) -> Vec<(OsString, OsString)> {

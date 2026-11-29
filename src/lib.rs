@@ -30,10 +30,10 @@ pub const LEGACY_DATABASE_FILE_NAME: &str = "usine.sqlite";
 /// Resolve the state directory from the CLI flag, environment, or user defaults.
 pub fn state_directory(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = explicit {
-        return Ok(path);
+        return absolute(path);
     }
     if let Some(path) = non_empty_env("USINE_STATE_DIR") {
-        return Ok(PathBuf::from(path));
+        return absolute(PathBuf::from(path));
     }
     let base = non_empty_env("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -46,7 +46,15 @@ pub fn state_directory(explicit: Option<PathBuf>) -> Result<PathBuf> {
                     .to_owned(),
             )
         })?;
-    Ok(base.join("usine"))
+    absolute(base.join("usine"))
+}
+
+fn absolute(path: PathBuf) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(env::current_dir()?.join(path))
+    }
 }
 
 fn non_empty_env(key: &str) -> Option<OsString> {

@@ -202,6 +202,7 @@ pub struct CheckResult {
 pub mod activation_state {
     pub const RUNNING: &str = "running";
     pub const CHECKING: &str = "checking";
+    pub const CANCELLING: &str = "cancelling";
     pub const ACCEPTED: &str = "accepted";
     pub const FAILED: &str = "failed";
     pub const CANCELLED: &str = "cancelled";

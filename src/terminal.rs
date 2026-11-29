@@ -161,10 +161,10 @@ impl Terminal {
         }
     }
 
-    /// Kill and remove only a terminal whose labels match this activation.
+    /// Kill and remove only a terminal whose ownership evidence was read successfully.
     pub fn cleanup(&self, identity: &TerminalIdentity) -> Vec<String> {
         let mut warnings = Vec::new();
-        let status = match self.inspect(identity) {
+        let running = match self.inspect(identity) {
             Ok(Some(TerminalStatus::NotOwned)) => {
                 warnings.push(format!(
                     "refusing to clean terminal '{}': it does not carry this activation's labels",
@@ -172,14 +172,15 @@ impl Terminal {
                 ));
                 return warnings;
             }
-            Ok(Some(TerminalStatus::Running)) | Ok(Some(TerminalStatus::Finished { .. })) => true,
-            Ok(None) => false,
+            Ok(Some(TerminalStatus::Running)) => true,
+            Ok(Some(TerminalStatus::Finished { .. })) => false,
+            Ok(None) => return warnings,
             Err(error) => {
                 warnings.push(error.to_string());
-                false
+                return warnings;
             }
         };
-        if status {
+        if running {
             if let Err(error) = self.run_hc(&["kill", &identity.name]) {
                 warnings.push(format!(
                     "could not kill terminal '{}': {error}",

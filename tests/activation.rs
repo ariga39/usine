@@ -2,13 +2,13 @@ use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use usine::{Error, RepositoryRegistration, Store, TaskContract};
+use usine::{DATABASE_FILE_NAME, Error, RepositoryRegistration, Store, TaskContract};
 
 const FAKE_HC: &str = r#"#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, time
@@ -99,7 +99,12 @@ if command == "get":
     if not os.path.exists(path(name)):
         sys.stderr.write("no terminal\n")
         sys.exit(1)
+    if os.environ.get("FAKE_HC_GET_INVALID"):
+        print("not-json")
+        sys.exit(0)
     record = load(name)
+    if os.environ.get("FAKE_HC_GET_FOREIGN"):
+        record["labels"] = {"usine": "1"}
     if record["state"] == "live" and not alive(record["pid"]):
         record["state"] = "finished"
         save(record)
@@ -200,19 +205,55 @@ impl Fixture {
         self.text(&fs::canonicalize(path).expect("canonical test path"))
     }
 
-    fn usine(&self, arguments: &[&str]) -> Output {
+    fn command(&self) -> Command {
         let path = env::var("PATH").unwrap_or_default();
-        Command::new(env!("CARGO_BIN_EXE_usine"))
-            .arg("--state-dir")
-            .arg(&self.state)
-            .args(arguments)
+        let mut command = Command::new(env!("CARGO_BIN_EXE_usine"));
+        command
             .env("PATH", format!("{}:{path}", self.bin.display()))
             .env("FAKE_HC_STATE", &self.hc_state)
             .env("FAKE_HC_LOG", self.path("hc-launch.json"))
             .env("GITHUB_TOKEN", "AUTH_MARKER")
             .env("GH_TOKEN", "AUTH_MARKER")
             .env("OPENAI_API_KEY", "AUTH_MARKER")
-            .env("ANTHROPIC_API_KEY", "AUTH_MARKER")
+            .env("ANTHROPIC_API_KEY", "AUTH_MARKER");
+        command
+    }
+
+    fn usine(&self, arguments: &[&str]) -> Output {
+        self.command()
+            .arg("--state-dir")
+            .arg(&self.state)
+            .args(arguments)
+            .output()
+            .expect("run usine")
+    }
+
+    fn usine_with_env(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
+        let mut command = self.command();
+        command.arg("--state-dir").arg(&self.state).args(arguments);
+        for (key, value) in environment {
+            command.env(key, value);
+        }
+        command.output().expect("run usine")
+    }
+
+    fn usine_with_home(&self, arguments: &[&str], home: &Path) -> Output {
+        self.command()
+            .env("HOME", home)
+            .env_remove("RUSTUP_HOME")
+            .arg("--state-dir")
+            .arg(&self.state)
+            .args(arguments)
+            .output()
+            .expect("run usine")
+    }
+
+    fn usine_relative(&self, arguments: &[&str], state: &str) -> Output {
+        self.command()
+            .current_dir(&self.root)
+            .arg("--state-dir")
+            .arg(state)
+            .args(arguments)
             .output()
             .expect("run usine")
     }
@@ -906,12 +947,11 @@ fn stale_activation_cannot_release_a_newer_writer_lease() {
         ))
     });
     assert!(matches!(overlapping, Err(Error::Conflict(_))));
-    assert!(
-        store
-            .cancel_activation("task-first")
-            .expect("cancel")
-            .is_some()
-    );
+    let cancelled = store
+        .cancel_activation("task-first")
+        .expect("cancel")
+        .expect("active activation");
+    assert!(store.complete_cancellation(cancelled.id).expect("teardown"));
 
     let second = store
         .create_activation("task-first", "repo-main", "owner", |id| {
@@ -952,4 +992,357 @@ fn stale_activation_cannot_release_a_newer_writer_lease() {
             acceptance: Vec::new(),
         })
         .expect("next task after release");
+}
+
+#[test]
+fn cancellation_keeps_the_lease_until_the_owner_completes_teardown() {
+    let fixture = Fixture::new();
+    let (repository, base) = fixture.repository();
+    let mut store = Store::open(&fixture.state).expect("store");
+    store
+        .register_repository(&RepositoryRegistration {
+            id: "repo-main".to_owned(),
+            path: fixture.text(&repository),
+            owner: None,
+            name: None,
+            base_branch: None,
+        })
+        .expect("repository");
+    store
+        .admit_task(&TaskContract {
+            id: "task-cancel".to_owned(),
+            repository_id: "repo-main".to_owned(),
+            base_sha: base.clone(),
+            instructions: "Implement.".to_owned(),
+            acceptance: Vec::new(),
+        })
+        .expect("task");
+    let first = store
+        .create_activation("task-cancel", "repo-main", "owner", |id| {
+            Ok::<_, Error>((
+                format!("terminal-cancel-{id}"),
+                format!("/tmp/cancel-{id}/worktree"),
+                format!("/tmp/cancel-{id}/brief.md"),
+            ))
+        })
+        .expect("activation");
+
+    let requested = store
+        .cancel_activation("task-cancel")
+        .expect("cancel request")
+        .expect("active activation");
+    assert_eq!(requested.state, "cancelling");
+    let overlapping = store.create_activation("task-cancel", "repo-main", "owner", |id| {
+        Ok::<_, Error>((
+            format!("terminal-overlap-{id}"),
+            format!("/tmp/overlap-{id}/worktree"),
+            format!("/tmp/overlap-{id}/brief.md"),
+        ))
+    });
+    assert!(matches!(overlapping, Err(Error::Conflict(_))));
+    let blocked = store.admit_task(&TaskContract {
+        id: "task-after-cancel".to_owned(),
+        repository_id: "repo-main".to_owned(),
+        base_sha: base.clone(),
+        instructions: "Implement.".to_owned(),
+        acceptance: Vec::new(),
+    });
+    assert!(matches!(blocked, Err(Error::Conflict(_))));
+
+    assert!(store.complete_cancellation(first.id).expect("teardown"));
+    let replacement = store
+        .create_activation("task-cancel", "repo-main", "owner", |id| {
+            Ok::<_, Error>((
+                format!("terminal-replacement-{id}"),
+                format!("/tmp/replacement-{id}/worktree"),
+                format!("/tmp/replacement-{id}/brief.md"),
+            ))
+        })
+        .expect("replacement activation");
+    store
+        .release_task_lease("task-cancel", replacement.id)
+        .expect("release replacement");
+}
+
+#[test]
+fn cancellation_does_not_overwrite_a_completed_activation() {
+    let fixture = Fixture::new();
+    let (repository, base) = fixture.repository();
+    let mut store = Store::open(&fixture.state).expect("store");
+    store
+        .register_repository(&RepositoryRegistration {
+            id: "repo-main".to_owned(),
+            path: fixture.text(&repository),
+            owner: None,
+            name: None,
+            base_branch: None,
+        })
+        .expect("repository");
+    store
+        .admit_task(&TaskContract {
+            id: "task-accepted".to_owned(),
+            repository_id: "repo-main".to_owned(),
+            base_sha: base.clone(),
+            instructions: "Implement.".to_owned(),
+            acceptance: Vec::new(),
+        })
+        .expect("task");
+    let activation = store
+        .create_activation("task-accepted", "repo-main", "owner", |id| {
+            Ok::<_, Error>((
+                format!("terminal-accepted-{id}"),
+                format!("/tmp/accepted-{id}/worktree"),
+                format!("/tmp/accepted-{id}/brief.md"),
+            ))
+        })
+        .expect("activation");
+    assert!(
+        store
+            .freeze_candidate(activation.id, &base)
+            .expect("freeze")
+    );
+    store
+        .finish_activation(activation.id, "accepted", None)
+        .expect("accepted");
+
+    assert!(
+        store
+            .cancel_activation("task-accepted")
+            .expect("cancel")
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .latest_activation("task-accepted")
+            .expect("latest")
+            .expect("activation")
+            .state,
+        "accepted"
+    );
+}
+
+#[test]
+fn host_checks_use_the_host_rustup_home_from_an_isolated_home() {
+    let fixture = Fixture::new();
+    fixture.codex(
+        "cd \"$cd_path\"\nprintf ok > worker.txt\ngit add worker.txt\ngit commit -q -m worker\n",
+    );
+    let (repository, base) = fixture.repository();
+    let host_home = fixture.path("host-home");
+    fs::create_dir_all(host_home.join(".rustup")).expect("rustup home");
+    let registration = fixture.json(
+        "repository-rustup.json",
+        &json!({"id": "repo-main", "path": fixture.text(&repository)}),
+    );
+    success(fixture.usine_with_home(&["repository", "register", &registration], &host_home));
+    let checks = fixture.json(
+        "checks-rustup.json",
+        &json!({
+            "projectCheck": {"command": "printf '%s' \"$RUSTUP_HOME\"", "timeoutSeconds": 30},
+            "acceptanceChecks": [],
+        }),
+    );
+    success(fixture.usine_with_home(
+        &["repository", "configure-checks", "repo-main", &checks],
+        &host_home,
+    ));
+    success(fixture.usine_with_home(
+        &[
+            "task",
+            "submit",
+            &fixture.task("task-rustup", &base, json!([])),
+        ],
+        &host_home,
+    ));
+
+    let activation =
+        success(fixture.usine_with_home(&["task", "activate", "task-rustup"], &host_home));
+    assert_eq!(activation["state"].as_str(), Some("accepted"));
+    assert_eq!(
+        activation["checks"][0]["stdout"].as_str(),
+        host_home.join(".rustup").to_str()
+    );
+    let launch = fs::read_to_string(fixture.path("hc-launch.json")).expect("hc launch");
+    assert!(
+        launch.contains(&format!(
+            "RUSTUP_HOME={}",
+            host_home.join(".rustup").display()
+        )),
+        "{launch}"
+    );
+}
+
+#[test]
+fn resolves_a_relative_state_directory_before_using_git_and_hc() {
+    let fixture = Fixture::new();
+    fixture.codex(
+        "cd \"$cd_path\"\nprintf ok > worker.txt\ngit add worker.txt\ngit commit -q -m worker\n",
+    );
+    let (repository, base) = fixture.repository();
+    let registration = fixture.json(
+        "repository-relative.json",
+        &json!({"id": "repo-main", "path": fixture.text(&repository)}),
+    );
+    let checks = fixture.json(
+        "checks-relative.json",
+        &json!({
+            "projectCheck": {"command": "printf project", "timeoutSeconds": 30},
+            "acceptanceChecks": [],
+        }),
+    );
+    success(fixture.usine_relative(&["repository", "register", &registration], "relative-state"));
+    success(fixture.usine_relative(
+        &["repository", "configure-checks", "repo-main", &checks],
+        "relative-state",
+    ));
+    success(fixture.usine_relative(
+        &[
+            "task",
+            "submit",
+            &fixture.task("task-relative", &base, json!([])),
+        ],
+        "relative-state",
+    ));
+
+    let activation =
+        success(fixture.usine_relative(&["task", "activate", "task-relative"], "relative-state"));
+    assert_eq!(activation["state"].as_str(), Some("accepted"));
+    assert!(
+        fixture
+            .root
+            .join("relative-state")
+            .join(DATABASE_FILE_NAME)
+            .exists()
+    );
+    let launch: Value = serde_json::from_str(
+        &fs::read_to_string(fixture.path("hc-launch.json")).expect("hc launch"),
+    )
+    .expect("launch JSON");
+    let cwd = launch["cwd"].as_str().expect("launch cwd");
+    assert!(Path::new(cwd).is_absolute(), "{cwd}");
+}
+
+#[test]
+fn hc_get_failures_never_remove_a_terminal() {
+    for mode in ["FAKE_HC_GET_INVALID", "FAKE_HC_GET_FOREIGN"] {
+        let fixture = Fixture::new();
+        fixture.codex("cd \"$cd_path\"\nprintf ok > worker.txt\ngit add worker.txt\ngit commit -q -m worker\n");
+        let (repository, base) = fixture.repository();
+        fixture.register(&repository);
+        fixture.configure("printf project", &[]);
+        fixture.usine(&[
+            "task",
+            "submit",
+            &fixture.task("task-hc-get", &base, json!([])),
+        ]);
+
+        let activation =
+            success(fixture.usine_with_env(&["task", "activate", "task-hc-get"], &[(mode, "1")]));
+        assert_eq!(activation["state"].as_str(), Some("failed"), "{mode}");
+        assert_eq!(fixture.hc_records().len(), 1, "{mode}");
+    }
+}
+
+#[test]
+fn cancellation_prevents_pinning_after_the_candidate_is_frozen() {
+    let fixture = Fixture::new();
+    let (repository, base) = fixture.repository();
+    let mut store = Store::open(&fixture.state).expect("store");
+    store
+        .register_repository(&RepositoryRegistration {
+            id: "repo-main".to_owned(),
+            path: fixture.text(&repository),
+            owner: None,
+            name: None,
+            base_branch: None,
+        })
+        .expect("repository");
+    store
+        .admit_task(&TaskContract {
+            id: "task-pin".to_owned(),
+            repository_id: "repo-main".to_owned(),
+            base_sha: base.clone(),
+            instructions: "Implement.".to_owned(),
+            acceptance: Vec::new(),
+        })
+        .expect("task");
+    let activation = store
+        .create_activation("task-pin", "repo-main", "owner", |id| {
+            Ok::<_, Error>((
+                format!("terminal-pin-{id}"),
+                format!("/tmp/pin-{id}/worktree"),
+                format!("/tmp/pin-{id}/brief.md"),
+            ))
+        })
+        .expect("activation");
+    assert!(
+        store
+            .freeze_candidate(activation.id, &base)
+            .expect("freeze")
+    );
+    let cancelled = store
+        .cancel_activation("task-pin")
+        .expect("cancel")
+        .expect("active activation");
+    let mut pinned = false;
+    let result = store
+        .with_checking_activation(activation.id, || {
+            pinned = true;
+            Ok::<_, Error>(())
+        })
+        .expect("pin fence");
+    assert!(result.is_none());
+    assert!(!pinned);
+    assert!(store.complete_cancellation(cancelled.id).expect("teardown"));
+}
+
+#[test]
+fn cancels_a_running_activation_before_releasing_the_next_writer() {
+    let fixture = Fixture::new();
+    fixture.codex("sleep 30\n");
+    let (repository, base) = fixture.repository();
+    fixture.register(&repository);
+    fixture.configure("printf project", &[]);
+    fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-cancelled", &base, json!([])),
+    ]);
+
+    let child = fixture
+        .command()
+        .arg("--state-dir")
+        .arg(&fixture.state)
+        .args(["task", "activate", "task-cancelled"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn activation");
+    for _ in 0..100 {
+        if !fixture.hc_records().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!fixture.hc_records().is_empty(), "activation did not start");
+
+    let cancelled = success(fixture.usine(&["task", "cancel", "task-cancelled"]));
+    assert_eq!(cancelled["state"].as_str(), Some("cancelled"));
+
+    let output = child.wait_with_output().expect("activation result");
+    assert!(
+        output.status.success(),
+        "activation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let activation: Value = serde_json::from_slice(&output.stdout).expect("activation JSON");
+    assert_eq!(activation["state"].as_str(), Some("cancelled"));
+    assert_eq!(fixture.hc_records(), Vec::<PathBuf>::new());
+    assert_eq!(
+        fixture.worktrees(&repository),
+        vec![fixture.canonical_text(&repository)]
+    );
+
+    let next = fixture.task("task-after-cancel", &base, json!([]));
+    success(fixture.usine(&["task", "submit", &next]));
 }

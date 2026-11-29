@@ -315,12 +315,13 @@ impl Store {
                 "SELECT id, task_id, repository_id, state, terminal_name, owner_key,
                         worktree_path, brief_path, candidate_sha, failure
                  FROM activations
-                 WHERE task_id = ?1 AND state IN (?2, ?3)
+                 WHERE task_id = ?1 AND state IN (?2, ?3, ?4)
                  ORDER BY id DESC LIMIT 1",
                 params![
                     task_id,
                     activation_state::RUNNING,
-                    activation_state::CHECKING
+                    activation_state::CHECKING,
+                    activation_state::CANCELLING
                 ],
                 activation_row_from_row,
             )
@@ -372,11 +373,12 @@ impl Store {
         let active = transaction
             .query_row(
                 "SELECT id FROM activations
-                 WHERE task_id = ?1 AND state IN (?2, ?3) LIMIT 1",
+                 WHERE task_id = ?1 AND state IN (?2, ?3, ?4) LIMIT 1",
                 params![
                     task_id,
                     activation_state::RUNNING,
-                    activation_state::CHECKING
+                    activation_state::CHECKING,
+                    activation_state::CANCELLING
                 ],
                 |row| row.get::<_, i64>(0),
             )
@@ -453,6 +455,32 @@ impl Store {
         })
     }
 
+    /// Run an external effect only while this activation still owns checking.
+    /// Cancellation uses the same write lock, so it cannot interleave with the effect.
+    pub fn with_checking_activation<T>(
+        &mut self,
+        activation_id: i64,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state = transaction
+            .query_row(
+                "SELECT state FROM activations WHERE id = ?1",
+                [activation_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if state.as_deref() != Some(activation_state::CHECKING) {
+            transaction.commit()?;
+            return Ok(None);
+        }
+        let value = operation()?;
+        transaction.commit()?;
+        Ok(Some(value))
+    }
+
     /// Record the candidate and enter checking in one durable statement.
     pub fn freeze_candidate(&mut self, activation_id: i64, sha: &str) -> Result<bool> {
         let changed = self.connection.execute(
@@ -497,22 +525,85 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        Ok(state.as_deref() == Some(activation_state::CANCELLED))
+        Ok(matches!(
+            state.as_deref(),
+            Some(activation_state::CANCELLING | activation_state::CANCELLED)
+        ))
     }
 
+    /// Request cancellation without claiming the teardown. The owning activation
+    /// completes the transition only after its terminal, worktree and checks stop.
     pub fn cancel_activation(&mut self, task_id: &str) -> Result<Option<ActivationRow>> {
-        let Some(activation) = self.active_activation(task_id)? else {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let activation = transaction
+            .query_row(
+                "SELECT id, task_id, repository_id, state, terminal_name, owner_key,
+                        worktree_path, brief_path, candidate_sha, failure
+                 FROM activations
+                 WHERE task_id = ?1 AND state IN (?2, ?3, ?4)
+                 ORDER BY id DESC LIMIT 1",
+                params![
+                    task_id,
+                    activation_state::RUNNING,
+                    activation_state::CHECKING,
+                    activation_state::CANCELLING
+                ],
+                activation_row_from_row,
+            )
+            .optional()?;
+        let Some(mut activation) = activation else {
+            transaction.commit()?;
             return Ok(None);
         };
-        self.connection.execute(
-            "UPDATE activations SET state = ?1, failure = ?2 WHERE id = ?3",
+        if activation.state != activation_state::CANCELLING {
+            let changed = transaction.execute(
+                "UPDATE activations SET state = ?1, failure = ?2
+                 WHERE id = ?3 AND state IN (?4, ?5)",
+                params![
+                    activation_state::CANCELLING,
+                    "activation cancellation requested",
+                    activation.id,
+                    activation_state::RUNNING,
+                    activation_state::CHECKING
+                ],
+            )?;
+            if changed != 1 {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            activation.state = activation_state::CANCELLING.to_owned();
+            activation.failure = Some("activation cancellation requested".to_owned());
+        }
+        transaction.commit()?;
+        Ok(Some(activation))
+    }
+
+    /// Complete a requested cancellation and release only its lease. This is the
+    /// owner's teardown step, not a second cancellation request.
+    pub fn complete_cancellation(&mut self, activation_id: i64) -> Result<bool> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "UPDATE activations SET state = ?1, failure = ?2
+             WHERE id = ?3 AND state = ?4",
             params![
                 activation_state::CANCELLED,
                 "activation cancelled",
-                activation.id
+                activation_id,
+                activation_state::CANCELLING
             ],
         )?;
-        Ok(Some(activation))
+        if changed == 1 {
+            transaction.execute(
+                "DELETE FROM writer_leases WHERE activation_id = ?1",
+                [activation_id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(changed == 1)
     }
 
     pub fn record_check(
