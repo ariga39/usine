@@ -163,36 +163,39 @@ pub fn run_checks(
         });
     }
 
-    let mut results = Vec::new();
-    let project = run_one(
-        task,
-        activation,
-        candidate_sha,
-        CheckKind::Project,
-        "project",
-        project_check,
-        &checkout,
-    )?;
-    let project_passed = project.status == CheckStatus::Passed;
-    results.push(project);
-    if project_passed {
-        for check in &repository.acceptance_checks {
-            results.push(run_one(
-                task,
-                activation,
-                candidate_sha,
-                CheckKind::Acceptance,
-                &check.id,
-                &ProjectCheck {
-                    command: check.command.clone(),
-                    timeout_ms: check.timeout_ms,
-                },
-                &checkout,
-            )?);
+    let result: Result<Vec<CheckResult>> = (|| {
+        let mut results = Vec::new();
+        let project = run_one(
+            task,
+            activation,
+            candidate_sha,
+            CheckKind::Project,
+            "project",
+            project_check,
+            &checkout,
+        )?;
+        let project_passed = project.status == CheckStatus::Passed;
+        results.push(project);
+        if project_passed {
+            for check in &repository.acceptance_checks {
+                results.push(run_one(
+                    task,
+                    activation,
+                    candidate_sha,
+                    CheckKind::Acceptance,
+                    &check.id,
+                    &ProjectCheck {
+                        command: check.command.clone(),
+                        timeout_ms: check.timeout_ms,
+                    },
+                    &checkout,
+                )?);
+            }
         }
-    }
+        Ok(results)
+    })();
     let _ = cleanup_worktree(Path::new(&repository.path), &checkout);
-    Ok(results)
+    result
 }
 
 fn run_one(
