@@ -1,9 +1,10 @@
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use serde::Serialize;
+use tokio::io::AsyncReadExt;
 
 use crate::error::{Error, Result};
 use crate::git;
@@ -15,6 +16,7 @@ use crate::store::{
 
 const MAX_STORED_OUTPUT: usize = 64 * 1024;
 const MAX_FAILURE_LENGTH: usize = 8192;
+const MAX_EXIT_CODE_READ: usize = 64;
 
 /// One completed on-demand `usine task run` request.
 #[derive(Debug, Serialize)]
@@ -161,7 +163,9 @@ impl Engine {
 
         let mut failure = None;
         let mut candidate_sha = None;
-        if run.timed_out {
+        if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
+            failure = Some(format!("{error}"));
+        } else if run.timed_out {
             failure = Some(format!(
                 "implementer VM exceeded {} seconds",
                 configuration.max_duration_seconds
@@ -178,9 +182,6 @@ impl Engine {
             }
         }
 
-        if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
-            failure = Some(join_failure(failure, format!("{error}")));
-        }
         if let Err(error) = remove_directory(&implementer_dir).await {
             failure = Some(join_failure(failure, format!("{error}")));
         }
@@ -240,14 +241,17 @@ impl Engine {
             }
         };
 
-        let checks = read_checks(configuration, &verifier_exchange).await;
-        let mut failure = None;
         if let Err(error) = sandbox::remove(&self.msb, &job.verifier_vm).await {
-            failure = Some(join_failure(failure, format!("{error}")));
+            let mut failure = format!("{error}");
+            if let Err(error) = remove_directory(&run_dir).await {
+                failure = join_failure(Some(failure), format!("{error}"));
+            }
+            return Ok(Completion::failed(failure).with_candidate(Some(candidate_sha)));
         }
-        if let Err(error) = remove_directory(&run_dir).await {
-            failure = Some(join_failure(failure, format!("{error}")));
-        }
+
+        let checks = read_checks(configuration, &verifier_exchange).await;
+        let directory_cleanup = remove_directory(&run_dir).await;
+        let mut failure = directory_cleanup.err().map(|error| format!("{error}"));
         let checks = match checks {
             Ok(checks) => checks,
             Err(error) => {
@@ -262,7 +266,8 @@ impl Engine {
         if worker_failed {
             failure = Some(join_failure(failure, worker_failure("verification", &run)));
         }
-        let passed = !worker_failed
+        let passed = failure.is_none()
+            && !worker_failed
             && evidence_failure.is_none()
             && checks
                 .iter()
@@ -318,8 +323,9 @@ impl Engine {
         repository: &Repository,
         exchange_dir: &Path,
     ) -> Result<String> {
+        validate_exchange_directory(exchange_dir).await?;
         let bundle = exchange_dir.join("candidate.bundle");
-        let metadata = match tokio::fs::metadata(&bundle).await {
+        let metadata = match tokio::fs::symlink_metadata(&bundle).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Error::invalid(
@@ -333,11 +339,17 @@ impl Engine {
                 )));
             }
         };
+        if !is_regular_single_link(&metadata) {
+            return Err(Error::invalid(
+                "implementer candidate bundle must be a regular file",
+            ));
+        }
         if metadata.len() == 0 {
             return Err(Error::invalid(
                 "implementer produced an empty candidate bundle",
             ));
         }
+        git::verify_bundle(&repository.common_dir, &bundle).await?;
         let candidate_sha = git::bundle_head(&bundle).await?;
         if candidate_sha == job.source_sha {
             return Err(Error::invalid(
@@ -421,6 +433,26 @@ async fn remove_directory(path: &Path) -> Result<()> {
     }
 }
 
+async fn validate_exchange_directory(path: &Path) -> Result<()> {
+    let metadata = tokio::fs::symlink_metadata(path).await.map_err(|error| {
+        Error::internal(format!(
+            "cannot inspect exchange {}: {error}",
+            path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(Error::invalid(format!(
+            "exchange {} must be a regular directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn is_regular_single_link(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_file() && !metadata.file_type().is_symlink() && metadata.nlink() == 1
+}
+
 async fn write_read_only(path: &Path, contents: &[u8]) -> Result<()> {
     tokio::fs::write(path, contents)
         .await
@@ -462,9 +494,9 @@ fn implementer_brief(
 fn verification_script(configuration: &RepositoryConfiguration) -> String {
     let mut script = String::from(
         "set -u\n\
-         mkdir -p \"$USINE_EXCHANGE/repo\" \"$USINE_EXCHANGE/results\"\n\
-         git init -q \"$USINE_EXCHANGE/repo\" || exit 30\n\
-         cd \"$USINE_EXCHANGE/repo\" || exit 31\n\
+         mkdir -p \"$USINE_WORK/repo\" \"$USINE_EXCHANGE/results\"\n\
+         git init -q \"$USINE_WORK/repo\" || exit 30\n\
+         cd \"$USINE_WORK/repo\" || exit 31\n\
          git fetch -q \"$USINE_EXCHANGE/verify.bundle\" \"$USINE_CANDIDATE_SHA\" || exit 32\n\
          git checkout -q \"$USINE_CANDIDATE_SHA\" || exit 33\n\
          run_check() {\n\
@@ -505,6 +537,24 @@ async fn read_checks(
     configuration: &RepositoryConfiguration,
     exchange_dir: &Path,
 ) -> Result<Vec<CheckEvidence>> {
+    validate_exchange_directory(exchange_dir).await?;
+    let results = exchange_dir.join("results");
+    match tokio::fs::symlink_metadata(&results).await {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(Error::invalid(
+                    "verification results must be a regular directory",
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(Error::internal(format!(
+                "cannot inspect {}: {error}",
+                results.display()
+            )));
+        }
+    }
     let mut checks = Vec::new();
     if let Some(check) = read_check(
         exchange_dir,
@@ -548,16 +598,16 @@ async fn read_check(
 ) -> Result<Option<CheckEvidence>> {
     let results = exchange_dir.join("results");
     let exit_path = results.join(format!("{index}.exit"));
-    let exit_text = match tokio::fs::read_to_string(&exit_path).await {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(Error::internal(format!(
-                "cannot read {}: {error}",
-                exit_path.display()
-            )));
-        }
+    let Some((exit_text, truncated)) = read_regular_file(&exit_path, MAX_EXIT_CODE_READ).await?
+    else {
+        return Ok(None);
     };
+    if truncated {
+        return Err(Error::invalid(format!(
+            "verification produced an oversized exit code in {}",
+            exit_path.display()
+        )));
+    }
     let exit_code = exit_text.trim().parse::<i32>().map_err(|_| {
         Error::internal(format!(
             "verification produced an invalid exit code in {}",
@@ -565,15 +615,8 @@ async fn read_check(
         ))
     })?;
     let output_path = results.join(format!("{index}.output"));
-    let output = match tokio::fs::read_to_string(&output_path).await {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(Error::internal(format!(
-                "cannot read {}: {error}",
-                output_path.display()
-            )));
-        }
+    let Some((output, _)) = read_regular_file(&output_path, MAX_STORED_OUTPUT).await? else {
+        return Ok(None);
     };
     Ok(Some(CheckEvidence {
         id,
@@ -585,8 +628,47 @@ async fn read_check(
             CheckStatus::Failed
         },
         exit_code: Some(exit_code),
-        output: truncate(output, MAX_STORED_OUTPUT),
+        output,
     }))
+}
+
+async fn read_regular_file(path: &Path, limit: usize) -> Result<Option<(String, bool)>> {
+    let metadata = match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(Error::internal(format!(
+                "cannot inspect {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if !is_regular_single_link(&metadata) {
+        return Err(Error::invalid(format!(
+            "{} must be a regular file",
+            path.display()
+        )));
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| Error::internal(format!("cannot read {}: {error}", path.display())))?;
+    let read_limit = u64::try_from(limit)
+        .map_err(|_| Error::internal("evidence limit is too large"))?
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| Error::internal(format!("cannot read {}: {error}", path.display())))?;
+    let truncated = bytes.len() > limit;
+    if truncated {
+        bytes.truncate(limit);
+    }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push('…');
+    }
+    Ok(Some((text, truncated)))
 }
 
 fn evidence_failure(
@@ -678,9 +760,9 @@ impl Completion {
 }
 
 const IMPLEMENTER_SCRIPT: &str = r#"set -u
-mkdir -p "$USINE_EXCHANGE/work"
-git init -q "$USINE_EXCHANGE/work" || exit 11
-cd "$USINE_EXCHANGE/work" || exit 12
+mkdir -p "$USINE_WORK/repo" || exit 10
+git init -q "$USINE_WORK/repo" || exit 11
+cd "$USINE_WORK/repo" || exit 12
 git fetch -q "$USINE_EXCHANGE/base.bundle" "$USINE_SOURCE_SHA" || exit 13
 git checkout -q "$USINE_SOURCE_SHA" || exit 14
 git config user.name "Usine Implementer"

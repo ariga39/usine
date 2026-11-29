@@ -43,6 +43,28 @@ case "${1:-}" in
       esac
     done
     printf 'rm %s\n' "$name" >> "$log"
+    scenario="commit"
+    if [ -f "$dir/scenario" ]; then
+      scenario="$(cat "$dir/scenario")"
+    fi
+    case "$scenario" in
+      verifier_remove_fails)
+        case "$name" in
+          *-verifier)
+            echo "verifier removal failed" >&2
+            exit 1
+            ;;
+        esac
+        ;;
+      implementer_remove_fails)
+        case "$name" in
+          *-implementer)
+            echo "implementer removal failed" >&2
+            exit 1
+            ;;
+        esac
+        ;;
+    esac
     exit 0
     ;;
   run)
@@ -120,6 +142,10 @@ case "${1:-}" in
           "$guest"|"$guest"/*) value="$host${value#"$guest"}" ;;
         esac
       done
+      if [ "$key" = "USINE_WORK" ]; then
+        value="$dir/work-$name"
+        mkdir -p "$value"
+      fi
       export "$key=$value"
     done
     bash_path="$1"
@@ -131,7 +157,57 @@ case "${1:-}" in
       esac
     done
     IFS="$old_ifs"
-    exec "$bash_path" "$script_path"
+    "$bash_path" "$script_path"
+    status=$?
+    scenario="commit"
+    if [ -f "$dir/scenario" ]; then
+      scenario="$(cat "$dir/scenario")"
+    fi
+    if [ "$status" -eq 0 ]; then
+      case "$scenario" in
+        candidate_symlink)
+          case "$name" in
+            *-implementer)
+              rm -f "$USINE_EXCHANGE/candidate.bundle"
+              ln -s base.bundle "$USINE_EXCHANGE/candidate.bundle"
+              ;;
+          esac
+          ;;
+        candidate_fifo)
+          case "$name" in
+            *-implementer)
+              rm -f "$USINE_EXCHANGE/candidate.bundle"
+              mkfifo "$USINE_EXCHANGE/candidate.bundle"
+              ;;
+          esac
+          ;;
+        candidate_garbage)
+          case "$name" in
+            *-implementer)
+              printf 'not a git bundle\n' > "$USINE_EXCHANGE/candidate.bundle"
+              ;;
+          esac
+          ;;
+        results_symlink)
+          case "$name" in
+            *-verifier)
+              rm -rf "$USINE_EXCHANGE/results"
+              ln -s "$USINE_BRIEF" "$USINE_EXCHANGE/results"
+              ;;
+          esac
+          ;;
+        large_evidence)
+          case "$name" in
+            *-verifier)
+              if [ -f "$USINE_EXCHANGE/results/project.output" ]; then
+                yes x | head -c 131072 > "$USINE_EXCHANGE/results/project.output"
+              fi
+              ;;
+          esac
+          ;;
+      esac
+    fi
+    exit "$status"
     ;;
 esac
 exit 0
@@ -144,6 +220,20 @@ if [ -w "$USINE_BRIEF/brief.md" ]; then
   echo "the brief must be read-only" >&2
   exit 9
 fi
+case "$PWD" in
+  "$USINE_EXCHANGE"/*)
+    echo "checkout must not live inside the exchange" >&2
+    exit 42
+    ;;
+esac
+case "$PWD" in
+  "$USINE_WORK"/*)
+    ;;
+  *)
+    echo "checkout must live on guest-local storage" >&2
+    exit 43
+    ;;
+esac
 scenario="commit"
 if [ -f "$dir/scenario" ]; then
   scenario="$(cat "$dir/scenario")"
@@ -195,6 +285,9 @@ case "$scenario" in
       sleep 0.05
     done
     [ "$count" -ge 2 ] || exit 8
+    commit_changes
+    ;;
+  *)
     commit_changes
     ;;
 esac
@@ -544,13 +637,8 @@ fn runs_a_dual_vm_codejob_and_persists_check_evidence() {
     let repository_id = repository["id"].as_i64().expect("repository id");
     let multiline = "if [ -f implementation.txt ]; then\n  echo implemented\nelse\n  exit 1\nfi";
     let acceptance = format!("changed={multiline}");
-    configure(
-        &state,
-        repository_id,
-        "test -f implementation.txt",
-        &[acceptance],
-        60,
-    );
+    let project_check = "case \"$PWD\" in \"$USINE_WORK\"/*) ;; *) exit 1;; esac\ncase \"$PWD\" in \"$USINE_EXCHANGE\"/*) exit 1;; esac\ntest -f implementation.txt";
+    configure(&state, repository_id, project_check, &[acceptance], 60);
     let task = admit(&state, repository_id, &base_sha, &["implement the brief"]);
     let result = run_task(&state, &task);
     let job = result["job"].clone();
@@ -811,6 +899,136 @@ fn rejects_a_non_descendant_candidate() {
         "a rejected candidate must not leave a pinned ref"
     );
     assert_only_implementer_vm(job, &fake.calls());
+    daemon.stop();
+}
+
+#[test]
+fn rejects_a_linked_candidate_bundle() {
+    assert_implementer_failure("candidate_symlink", "must be a regular file");
+}
+
+#[test]
+fn rejects_a_special_candidate_bundle() {
+    assert_implementer_failure("candidate_fifo", "must be a regular file");
+}
+
+#[test]
+fn rejects_an_invalid_candidate_bundle() {
+    assert_implementer_failure("candidate_garbage", "failed verification");
+}
+
+#[test]
+fn rejects_an_implementer_cleanup_failure() {
+    assert_implementer_failure("implementer_remove_fails", "cannot remove microsandbox");
+}
+
+fn assert_verifier_failure(scenario: &str, expected: &str) -> (Value, Vec<String>) {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario(scenario);
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["implement"],
+    );
+    let result = run_task(&state, &task);
+    let job = result["job"].clone();
+    assert_eq!(result["task"]["status"], "failed", "{job}");
+    assert_eq!(job["status"], "failed", "{job}");
+    assert!(job["candidate_sha"].is_string(), "{job}");
+    assert_eq!(result["task"]["candidate_sha"], job["candidate_sha"]);
+    assert_eq!(job["checks"].as_array().expect("checks").len(), 0, "{job}");
+    let failure = job["failure"].as_str().expect("failure");
+    assert!(failure.contains(expected), "{failure}");
+    let calls = fake.calls();
+    daemon.stop();
+    (job, calls)
+}
+
+#[test]
+fn rejects_a_linked_results_directory() {
+    let (job, calls) = assert_verifier_failure(
+        "results_symlink",
+        "verification results must be a regular directory",
+    );
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    assert_eq!(
+        calls,
+        vec![
+            format!("run {implementer}"),
+            format!("rm {implementer}"),
+            format!("run {verifier}"),
+            format!("rm {verifier}"),
+        ]
+    );
+}
+
+#[test]
+fn verification_cleanup_failure_prevents_success() {
+    let (job, calls) =
+        assert_verifier_failure("verifier_remove_fails", "cannot remove microsandbox");
+    assert!(
+        job["failure"]
+            .as_str()
+            .expect("failure")
+            .contains("verifier removal failed")
+    );
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    assert_eq!(
+        calls,
+        vec![
+            format!("run {implementer}"),
+            format!("rm {implementer}"),
+            format!("run {verifier}"),
+            format!("rm {verifier}"),
+        ]
+    );
+}
+
+#[test]
+fn bounds_large_evidence_reads() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("large_evidence");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["implement"],
+    );
+    let result = run_task(&state, &task);
+    let job = &result["job"];
+    assert_eq!(result["task"]["status"], "checked", "{job}");
+    assert_eq!(job["status"], "succeeded", "{job}");
+    let checks = job["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["status"], "passed");
+    let output = checks[0]["output"].as_str().expect("output");
+    assert!(
+        output.len() <= 64 * 1024 + 8,
+        "evidence output was not bounded: {} bytes",
+        output.len()
+    );
+    assert!(output.ends_with('…'), "truncation marker is missing");
     daemon.stop();
 }
 

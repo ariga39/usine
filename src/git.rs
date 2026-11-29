@@ -139,6 +139,18 @@ pub async fn export_ref_bundle(common_dir: &str, reference: &str, bundle: &Path)
     Ok(())
 }
 
+/// Verify the bundle itself before any object or ref is imported.
+pub async fn verify_bundle(common_dir: &str, bundle: &Path) -> Result<()> {
+    let output = git(common_dir, &["bundle", "verify", path_text(bundle)?]).await?;
+    if !output.status.success() {
+        return Err(Error::invalid(format!(
+            "candidate bundle failed verification: {}",
+            stderr(&output)
+        )));
+    }
+    Ok(())
+}
+
 /// Read the single advertised head of a candidate bundle.
 pub async fn bundle_head(bundle: &Path) -> Result<String> {
     let output = Command::new("git")
