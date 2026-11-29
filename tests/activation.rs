@@ -936,6 +936,7 @@ fn stale_activation_cannot_release_a_newer_writer_lease() {
             base_sha: base.clone(),
             instructions: "Implement.".to_owned(),
             acceptance: Vec::new(),
+            authorization: Default::default(),
         })
         .expect("task");
 
@@ -986,6 +987,7 @@ fn stale_activation_cannot_release_a_newer_writer_lease() {
         base_sha: base.clone(),
         instructions: "Implement.".to_owned(),
         acceptance: Vec::new(),
+        authorization: Default::default(),
     });
     assert!(matches!(blocked, Err(Error::Conflict(_))));
 
@@ -999,6 +1001,7 @@ fn stale_activation_cannot_release_a_newer_writer_lease() {
             base_sha: base,
             instructions: "Implement.".to_owned(),
             acceptance: Vec::new(),
+            authorization: Default::default(),
         })
         .expect("next task after release");
 }
@@ -1024,6 +1027,7 @@ fn cancellation_keeps_the_lease_until_the_owner_completes_teardown() {
             base_sha: base.clone(),
             instructions: "Implement.".to_owned(),
             acceptance: Vec::new(),
+            authorization: Default::default(),
         })
         .expect("task");
     let first = store
@@ -1055,6 +1059,7 @@ fn cancellation_keeps_the_lease_until_the_owner_completes_teardown() {
         base_sha: base.clone(),
         instructions: "Implement.".to_owned(),
         acceptance: Vec::new(),
+        authorization: Default::default(),
     });
     assert!(matches!(blocked, Err(Error::Conflict(_))));
 
@@ -1094,6 +1099,7 @@ fn cancellation_does_not_overwrite_a_completed_activation() {
             base_sha: base.clone(),
             instructions: "Implement.".to_owned(),
             acceptance: Vec::new(),
+            authorization: Default::default(),
         })
         .expect("task");
     let activation = store
@@ -1309,6 +1315,7 @@ fn cancellation_prevents_pinning_after_the_candidate_is_frozen() {
             base_sha: base.clone(),
             instructions: "Implement.".to_owned(),
             acceptance: Vec::new(),
+            authorization: Default::default(),
         })
         .expect("task");
     let activation = store

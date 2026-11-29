@@ -7,8 +7,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavio
 use crate::error::{Error, Result};
 use crate::git;
 use crate::model::{
-    ActivationRecord, CheckResult, RepositoryChecksInput, RepositoryChecksRecord, RepositoryRecord,
-    RepositoryRegistration, TaskContract, TaskRecord, activation_state,
+    ActivationRecord, ActivationSeed, CheckResult, DeliveryDecisionRecord, DeliveryRecord,
+    DeliveryReviewRecord, PendingDecisionRecord, RepositoryChecksInput, RepositoryChecksRecord,
+    RepositoryDeliveryInput, RepositoryDeliveryRecord, RepositoryRecord, RepositoryRegistration,
+    TaskAuthorization, TaskContract, TaskRecord, activation_purpose, activation_state, decision,
 };
 use crate::{DATABASE_FILE_NAME, LEGACY_DATABASE_FILE_NAME};
 
@@ -53,7 +55,10 @@ CREATE TABLE IF NOT EXISTS activations (
     worktree_path TEXT NOT NULL,
     brief_path TEXT NOT NULL,
     candidate_sha TEXT,
-    failure TEXT
+    failure TEXT,
+    purpose TEXT NOT NULL DEFAULT 'implementation',
+    source_sha TEXT,
+    review_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS check_results (
@@ -68,6 +73,55 @@ CREATE TABLE IF NOT EXISTS check_results (
     stderr TEXT NOT NULL,
     tracked_changes TEXT NOT NULL,
     PRIMARY KEY (activation_id, position)
+);
+
+CREATE TABLE IF NOT EXISTS repository_delivery (
+    repository_id TEXT PRIMARY KEY NOT NULL REFERENCES repositories(id),
+    trusted_reviewers TEXT NOT NULL,
+    required_checks TEXT NOT NULL,
+    orchestrator_terminal TEXT
+);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id),
+    repository_id TEXT NOT NULL REFERENCES repositories(id),
+    branch TEXT NOT NULL,
+    pr_number INTEGER,
+    candidate_sha TEXT,
+    head_sha TEXT,
+    state TEXT NOT NULL,
+    detail TEXT
+);
+
+CREATE TABLE IF NOT EXISTS delivery_reviews (
+    task_id TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    review_id INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    author_id INTEGER NOT NULL,
+    author_login TEXT NOT NULL,
+    trusted INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    submitted_at TEXT,
+    PRIMARY KEY (task_id, sha, review_id)
+);
+
+CREATE TABLE IF NOT EXISTS delivery_decisions (
+    task_id TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    review_id INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    PRIMARY KEY (task_id, sha, review_id)
+);
+
+CREATE TABLE IF NOT EXISTS delivery_wakes (
+    task_id TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    review_id INTEGER NOT NULL,
+    payload_path TEXT NOT NULL,
+    woken INTEGER NOT NULL,
+    PRIMARY KEY (task_id, sha, review_id)
 );
 "#;
 
@@ -93,6 +147,13 @@ impl Store {
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch(SCHEMA)?;
         ensure_lease_activation_column(&connection)?;
+        ensure_task_authorization_column(&connection)?;
+        ensure_activation_round_columns(&connection)?;
+        connection.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS activations_repair_key
+                 ON activations(task_id, source_sha, review_id)
+                 WHERE review_id IS NOT NULL;",
+        )?;
         Ok(Self { connection })
     }
 
@@ -111,13 +172,42 @@ impl Store {
             base_branch: registration.base_branch.clone(),
         };
         if let Some(existing) = self.find_repository(&registration.id)? {
-            if existing == record {
+            if existing.path != record.path {
+                return Err(Error::Conflict(format!(
+                    "repository '{}' is already registered at '{}' and cannot move to '{}'",
+                    registration.id, existing.path, record.path
+                )));
+            }
+            if existing.writer_identity != record.writer_identity {
+                return Err(Error::Conflict(format!(
+                    "repository '{}' writer identity no longer matches its registration",
+                    registration.id
+                )));
+            }
+            let owner = fill_optional("owner", existing.owner.clone(), record.owner.clone())?;
+            let name = fill_optional("name", existing.name.clone(), record.name.clone())?;
+            let base_branch = fill_optional(
+                "baseBranch",
+                existing.base_branch.clone(),
+                record.base_branch.clone(),
+            )?;
+            let updated = RepositoryRecord {
+                id: existing.id.clone(),
+                path: existing.path.clone(),
+                writer_identity: existing.writer_identity.clone(),
+                owner,
+                name,
+                base_branch,
+            };
+            if updated == existing {
                 return Ok(existing);
             }
-            return Err(Error::Conflict(format!(
-                "repository '{}' is already registered with different facts",
-                registration.id
-            )));
+            self.connection.execute(
+                "UPDATE repositories SET owner = ?1, name = ?2, base_branch = ?3
+                 WHERE id = ?4",
+                params![updated.owner, updated.name, updated.base_branch, updated.id,],
+            )?;
+            return Ok(updated);
         }
         self.connection.execute(
             "INSERT INTO repositories (id, path, writer_identity, owner, name, base_branch)
@@ -183,15 +273,17 @@ impl Store {
             )));
         }
         let acceptance = serde_json::to_string(&contract.acceptance)?;
+        let authorization = serde_json::to_string(&contract.authorization)?;
         transaction.execute(
-            "INSERT INTO tasks (id, repository_id, base_sha, instructions, acceptance)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO tasks (id, repository_id, base_sha, instructions, acceptance, authorization)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 contract.id,
                 contract.repository_id,
                 contract.base_sha,
                 contract.instructions,
                 acceptance,
+                authorization,
             ],
         )?;
         transaction.execute(
@@ -206,6 +298,7 @@ impl Store {
             base_sha: contract.base_sha.clone(),
             instructions: contract.instructions.clone(),
             acceptance: contract.acceptance.clone(),
+            authorization: contract.authorization.clone(),
         })
     }
 
@@ -213,7 +306,7 @@ impl Store {
         let stored = self
             .connection
             .query_row(
-                "SELECT id, repository_id, base_sha, instructions, acceptance
+                "SELECT id, repository_id, base_sha, instructions, acceptance, authorization
                  FROM tasks WHERE id = ?1",
                 [id],
                 |row| {
@@ -223,6 +316,7 @@ impl Store {
                         base_sha: row.get(2)?,
                         instructions: row.get(3)?,
                         acceptance: row.get(4)?,
+                        authorization: row.get(5)?,
                     })
                 },
             )
@@ -232,12 +326,14 @@ impl Store {
                 id: id.to_owned(),
             })?;
         let acceptance: Vec<String> = serde_json::from_str(&stored.acceptance)?;
+        let authorization: TaskAuthorization = serde_json::from_str(&stored.authorization)?;
         Ok(TaskRecord {
             id: stored.id,
             repository_id: stored.repository_id,
             base_sha: stored.base_sha,
             instructions: stored.instructions,
             acceptance,
+            authorization,
         })
     }
 
@@ -313,7 +409,8 @@ impl Store {
         self.connection
             .query_row(
                 "SELECT id, task_id, repository_id, state, terminal_name, owner_key,
-                        worktree_path, brief_path, candidate_sha, failure
+                        worktree_path, brief_path, candidate_sha, failure, purpose,
+                        source_sha, review_id
                  FROM activations
                  WHERE task_id = ?1 AND state IN (?2, ?3, ?4)
                  ORDER BY id DESC LIMIT 1",
@@ -334,7 +431,8 @@ impl Store {
             .connection
             .query_row(
                 "SELECT id, task_id, repository_id, state, terminal_name, owner_key,
-                        worktree_path, brief_path, candidate_sha, failure
+                        worktree_path, brief_path, candidate_sha, failure, purpose,
+                        source_sha, review_id
                  FROM activations WHERE task_id = ?1
                  ORDER BY id DESC LIMIT 1",
                 [task_id],
@@ -344,11 +442,65 @@ impl Store {
         row.map(|row| self.activation_record(row)).transpose()
     }
 
+    pub fn latest_accepted_activation(&self, task_id: &str) -> Result<Option<ActivationRow>> {
+        self.connection
+            .query_row(
+                "SELECT id, task_id, repository_id, state, terminal_name, owner_key,
+                        worktree_path, brief_path, candidate_sha, failure, purpose,
+                        source_sha, review_id
+                 FROM activations
+                 WHERE task_id = ?1 AND state = ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![task_id, activation_state::ACCEPTED],
+                activation_row_from_row,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn activation_for_review(
+        &self,
+        task_id: &str,
+        source_sha: &str,
+        review_id: i64,
+    ) -> Result<Option<ActivationRow>> {
+        self.connection
+            .query_row(
+                "SELECT id, task_id, repository_id, state, terminal_name, owner_key,
+                        worktree_path, brief_path, candidate_sha, failure, purpose,
+                        source_sha, review_id
+                 FROM activations
+                 WHERE task_id = ?1 AND source_sha = ?2 AND review_id = ?3
+                 ORDER BY id DESC LIMIT 1",
+                params![task_id, source_sha, review_id],
+                activation_row_from_row,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
     pub fn create_activation(
         &mut self,
         task_id: &str,
         repository_id: &str,
         owner_key: &str,
+        layout: impl FnOnce(i64) -> Result<(String, String, String)>,
+    ) -> Result<ActivationRow> {
+        let task = self.task(task_id)?;
+        let seed = ActivationSeed {
+            purpose: activation_purpose::IMPLEMENTATION.to_owned(),
+            source_sha: task.base_sha,
+            review_id: None,
+        };
+        self.create_activation_round(task_id, repository_id, owner_key, &seed, layout)
+    }
+
+    pub fn create_activation_round(
+        &mut self,
+        task_id: &str,
+        repository_id: &str,
+        owner_key: &str,
+        seed: &ActivationSeed,
         layout: impl FnOnce(i64) -> Result<(String, String, String)>,
     ) -> Result<ActivationRow> {
         let transaction = self
@@ -415,9 +567,18 @@ impl Store {
         }
         transaction.execute(
             "INSERT INTO activations
-                (task_id, repository_id, state, terminal_name, owner_key, worktree_path, brief_path)
-             VALUES (?1, ?2, ?3, '', ?4, '', '')",
-            params![task_id, repository_id, activation_state::RUNNING, owner_key],
+                (task_id, repository_id, state, terminal_name, owner_key, worktree_path,
+                 brief_path, purpose, source_sha, review_id)
+             VALUES (?1, ?2, ?3, '', ?4, '', '', ?5, ?6, ?7)",
+            params![
+                task_id,
+                repository_id,
+                activation_state::RUNNING,
+                owner_key,
+                seed.purpose,
+                seed.source_sha,
+                seed.review_id,
+            ],
         )?;
         let id = transaction.last_insert_rowid();
         if lease_task.is_some() {
@@ -452,6 +613,9 @@ impl Store {
             brief_path,
             candidate_sha: None,
             failure: None,
+            purpose: seed.purpose.clone(),
+            source_sha: Some(seed.source_sha.clone()),
+            review_id: seed.review_id,
         })
     }
 
@@ -571,7 +735,8 @@ impl Store {
         let activation = transaction
             .query_row(
                 "SELECT id, task_id, repository_id, state, terminal_name, owner_key,
-                        worktree_path, brief_path, candidate_sha, failure
+                        worktree_path, brief_path, candidate_sha, failure, purpose,
+                        source_sha, review_id
                  FROM activations
                  WHERE task_id = ?1 AND state IN (?2, ?3, ?4)
                  ORDER BY id DESC LIMIT 1",
@@ -692,12 +857,343 @@ impl Store {
             id: row.id,
             task_id: row.task_id,
             repository_id: row.repository_id,
+            purpose: row.purpose,
             state: row.state,
             terminal_name: row.terminal_name,
             candidate_sha: row.candidate_sha,
             failure: row.failure,
             checks,
         })
+    }
+
+    pub fn set_repository_delivery(
+        &mut self,
+        repository_id: &str,
+        input: &RepositoryDeliveryInput,
+    ) -> Result<RepositoryDeliveryRecord> {
+        input.validate()?;
+        let exists = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM repositories WHERE id = ?1",
+                [repository_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(Error::NotFound {
+                kind: "repository",
+                id: repository_id.to_owned(),
+            });
+        }
+        let trusted_reviewers = serde_json::to_string(&input.trusted_reviewers)?;
+        let required_checks = serde_json::to_string(&input.required_checks)?;
+        self.connection.execute(
+            "INSERT INTO repository_delivery
+                (repository_id, trusted_reviewers, required_checks, orchestrator_terminal)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(repository_id) DO UPDATE SET
+                trusted_reviewers = excluded.trusted_reviewers,
+                required_checks = excluded.required_checks,
+                orchestrator_terminal = excluded.orchestrator_terminal",
+            params![
+                repository_id,
+                trusted_reviewers,
+                required_checks,
+                input.orchestrator_terminal,
+            ],
+        )?;
+        Ok(RepositoryDeliveryRecord {
+            repository_id: repository_id.to_owned(),
+            trusted_reviewers: input.trusted_reviewers.clone(),
+            required_checks: input.required_checks.clone(),
+            orchestrator_terminal: input.orchestrator_terminal.clone(),
+        })
+    }
+
+    pub fn repository_delivery(
+        &self,
+        repository_id: &str,
+    ) -> Result<Option<RepositoryDeliveryRecord>> {
+        let stored = self
+            .connection
+            .query_row(
+                "SELECT trusted_reviewers, required_checks, orchestrator_terminal
+                 FROM repository_delivery WHERE repository_id = ?1",
+                [repository_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((trusted_reviewers, required_checks, orchestrator_terminal)) = stored else {
+            return Ok(None);
+        };
+        Ok(Some(RepositoryDeliveryRecord {
+            repository_id: repository_id.to_owned(),
+            trusted_reviewers: serde_json::from_str(&trusted_reviewers)?,
+            required_checks: serde_json::from_str(&required_checks)?,
+            orchestrator_terminal,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_delivery(
+        &mut self,
+        task_id: &str,
+        repository_id: &str,
+        branch: &str,
+        pr_number: Option<u64>,
+        candidate_sha: Option<&str>,
+        head_sha: Option<&str>,
+        state: &str,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO deliveries
+                (task_id, repository_id, branch, pr_number, candidate_sha, head_sha, state, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(task_id) DO UPDATE SET
+                repository_id = excluded.repository_id,
+                branch = excluded.branch,
+                pr_number = COALESCE(excluded.pr_number, deliveries.pr_number),
+                candidate_sha = COALESCE(excluded.candidate_sha, deliveries.candidate_sha),
+                head_sha = COALESCE(excluded.head_sha, deliveries.head_sha),
+                state = excluded.state,
+                detail = excluded.detail",
+            params![
+                task_id,
+                repository_id,
+                branch,
+                pr_number.and_then(|value| i64::try_from(value).ok()),
+                candidate_sha,
+                head_sha,
+                state,
+                detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_review(&mut self, task_id: &str, review: &DeliveryReviewRecord) -> Result<()> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO delivery_reviews
+                (task_id, sha, review_id, state, author_id, author_login, trusted, body,
+                 submitted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                task_id,
+                review.sha,
+                review.review_id,
+                review.state,
+                i64::try_from(review.author_id).unwrap_or(i64::MAX),
+                review.author_login,
+                review.trusted,
+                review.body,
+                review.submitted_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delivery_reviews(&self, task_id: &str) -> Result<Vec<DeliveryReviewRecord>> {
+        let mut statement = self.connection.prepare(
+            "SELECT sha, review_id, state, author_id, author_login, trusted, body, submitted_at
+             FROM delivery_reviews WHERE task_id = ?1
+             ORDER BY sha, review_id",
+        )?;
+        let reviews = statement
+            .query_map([task_id], |row| {
+                Ok(DeliveryReviewRecord {
+                    sha: row.get(0)?,
+                    review_id: row.get(1)?,
+                    state: row.get(2)?,
+                    author_id: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
+                    author_login: row.get(4)?,
+                    trusted: row.get(5)?,
+                    body: row.get(6)?,
+                    submitted_at: row.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(reviews)
+    }
+
+    pub fn delivery_decision(
+        &self,
+        task_id: &str,
+        sha: &str,
+        review_id: i64,
+    ) -> Result<Option<DeliveryDecisionRecord>> {
+        self.connection
+            .query_row(
+                "SELECT sha, review_id, decision, rationale
+                 FROM delivery_decisions
+                 WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3",
+                params![task_id, sha, review_id],
+                decision_from_row,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn record_decision(
+        &mut self,
+        task_id: &str,
+        sha: &str,
+        review_id: i64,
+        decision: &str,
+        rationale: &str,
+    ) -> Result<DeliveryDecisionRecord> {
+        if !matches!(decision, decision::MERGE | decision::REPAIR) {
+            return Err(Error::Validation(format!(
+                "decision '{decision}' must be '{}' or '{}'",
+                decision::MERGE,
+                decision::REPAIR
+            )));
+        }
+        if rationale.trim().is_empty() {
+            return Err(Error::Validation(
+                "decision rationale must not be blank".to_owned(),
+            ));
+        }
+        if let Some(existing) = self.delivery_decision(task_id, sha, review_id)? {
+            if existing.decision == decision && existing.rationale == rationale {
+                return Ok(existing);
+            }
+            return Err(Error::Conflict(format!(
+                "a different decision was already recorded for review {review_id} at {sha}"
+            )));
+        }
+        self.connection.execute(
+            "INSERT INTO delivery_decisions (task_id, sha, review_id, decision, rationale)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![task_id, sha, review_id, decision, rationale],
+        )?;
+        Ok(DeliveryDecisionRecord {
+            sha: sha.to_owned(),
+            review_id,
+            decision: decision.to_owned(),
+            rationale: rationale.to_owned(),
+        })
+    }
+
+    pub fn save_wake(
+        &mut self,
+        task_id: &str,
+        sha: &str,
+        review_id: i64,
+        payload_path: &str,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO delivery_wakes
+                (task_id, sha, review_id, payload_path, woken)
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            params![task_id, sha, review_id, payload_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_woken(&mut self, task_id: &str, sha: &str, review_id: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE delivery_wakes SET woken = 1
+             WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3",
+            params![task_id, sha, review_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn decision_woken(&self, task_id: &str, sha: &str, review_id: i64) -> Result<Option<bool>> {
+        self.connection
+            .query_row(
+                "SELECT woken FROM delivery_wakes
+                 WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3",
+                params![task_id, sha, review_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn pending_decision(&self, task_id: &str) -> Result<Option<PendingDecisionRecord>> {
+        self.connection
+            .query_row(
+                "SELECT w.sha, w.review_id, w.payload_path, w.woken
+                 FROM delivery_wakes w
+                 LEFT JOIN delivery_decisions d
+                    ON d.task_id = w.task_id AND d.sha = w.sha AND d.review_id = w.review_id
+                 WHERE w.task_id = ?1 AND d.decision IS NULL
+                 ORDER BY w.rowid DESC LIMIT 1",
+                [task_id],
+                |row| {
+                    Ok(PendingDecisionRecord {
+                        sha: row.get(0)?,
+                        review_id: row.get(1)?,
+                        payload_path: row.get(2)?,
+                        woken: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn latest_decision(&self, task_id: &str) -> Result<Option<DeliveryDecisionRecord>> {
+        self.connection
+            .query_row(
+                "SELECT sha, review_id, decision, rationale
+                 FROM delivery_decisions WHERE task_id = ?1
+                 ORDER BY rowid DESC LIMIT 1",
+                [task_id],
+                decision_from_row,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    pub fn delivery(&self, task_id: &str) -> Result<Option<DeliveryRecord>> {
+        let stored = self
+            .connection
+            .query_row(
+                "SELECT repository_id, branch, pr_number, candidate_sha, head_sha, state, detail
+                 FROM deliveries WHERE task_id = ?1",
+                [task_id],
+                |row| {
+                    Ok(StoredDelivery {
+                        repository_id: row.get(0)?,
+                        branch: row.get(1)?,
+                        pr_number: row
+                            .get::<_, Option<i64>>(2)?
+                            .and_then(|value| u64::try_from(value).ok()),
+                        candidate_sha: row.get(3)?,
+                        head_sha: row.get(4)?,
+                        state: row.get(5)?,
+                        detail: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        Ok(Some(DeliveryRecord {
+            task_id: task_id.to_owned(),
+            repository_id: stored.repository_id,
+            branch: stored.branch,
+            pr_number: stored.pr_number,
+            candidate_sha: stored.candidate_sha,
+            head_sha: stored.head_sha,
+            state: stored.state,
+            detail: stored.detail,
+            reviews: self.delivery_reviews(task_id)?,
+            decision: self.latest_decision(task_id)?,
+            pending_decision: self.pending_decision(task_id)?,
+        }))
     }
 
     fn find_repository(&self, id: &str) -> Result<Option<RepositoryRecord>> {
@@ -725,6 +1221,9 @@ pub struct ActivationRow {
     pub brief_path: String,
     pub candidate_sha: Option<String>,
     pub failure: Option<String>,
+    pub purpose: String,
+    pub source_sha: Option<String>,
+    pub review_id: Option<i64>,
 }
 
 struct StoredTask {
@@ -733,6 +1232,26 @@ struct StoredTask {
     base_sha: String,
     instructions: String,
     acceptance: String,
+    authorization: String,
+}
+
+struct StoredDelivery {
+    repository_id: String,
+    branch: String,
+    pr_number: Option<u64>,
+    candidate_sha: Option<String>,
+    head_sha: Option<String>,
+    state: String,
+    detail: Option<String>,
+}
+
+fn decision_from_row(row: &Row<'_>) -> rusqlite::Result<DeliveryDecisionRecord> {
+    Ok(DeliveryDecisionRecord {
+        sha: row.get(0)?,
+        review_id: row.get(1)?,
+        decision: row.get(2)?,
+        rationale: row.get(3)?,
+    })
 }
 
 fn ensure_lease_activation_column(connection: &Connection) -> Result<()> {
@@ -760,6 +1279,53 @@ fn ensure_column(
     Ok(())
 }
 
+fn ensure_task_authorization_column(connection: &Connection) -> Result<()> {
+    if !table_has_column(connection, "tasks", "authorization")? {
+        connection.execute_batch(
+            "ALTER TABLE tasks ADD COLUMN authorization TEXT NOT NULL DEFAULT '{\"merge\":false}'",
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_activation_round_columns(connection: &Connection) -> Result<()> {
+    if !table_has_column(connection, "activations", "purpose")? {
+        connection.execute_batch(
+            "ALTER TABLE activations ADD COLUMN purpose TEXT NOT NULL DEFAULT 'implementation'",
+        )?;
+    }
+    if !table_has_column(connection, "activations", "source_sha")? {
+        connection.execute_batch("ALTER TABLE activations ADD COLUMN source_sha TEXT")?;
+    }
+    if !table_has_column(connection, "activations", "review_id")? {
+        connection.execute_batch("ALTER TABLE activations ADD COLUMN review_id INTEGER")?;
+    }
+    Ok(())
+}
+
+fn table_has_column(connection: &Connection, table: &str, name: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(columns.iter().any(|column| column == name))
+}
+
+fn fill_optional(
+    field: &str,
+    existing: Option<String>,
+    supplied: Option<String>,
+) -> Result<Option<String>> {
+    match (existing, supplied) {
+        (None, supplied) => Ok(supplied),
+        (Some(existing), None) => Ok(Some(existing)),
+        (Some(existing), Some(supplied)) if existing == supplied => Ok(Some(existing)),
+        (Some(existing), Some(supplied)) => Err(Error::Conflict(format!(
+            "repository {field} is already '{existing}' and cannot change to '{supplied}'"
+        ))),
+    }
+}
+
 fn repository_from_row(row: &Row<'_>) -> rusqlite::Result<RepositoryRecord> {
     Ok(RepositoryRecord {
         id: row.get(0)?,
@@ -783,6 +1349,9 @@ fn activation_row_from_row(row: &Row<'_>) -> rusqlite::Result<ActivationRow> {
         brief_path: row.get(7)?,
         candidate_sha: row.get(8)?,
         failure: row.get(9)?,
+        purpose: row.get(10)?,
+        source_sha: row.get(11)?,
+        review_id: row.get(12)?,
     })
 }
 

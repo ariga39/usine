@@ -20,6 +20,8 @@ pub enum Error {
     Git(String),
     #[error("terminal error: {0}")]
     Terminal(String),
+    #[error("Forge error: {0}")]
+    Forge(String),
     #[error("activation retained for recovery: {0}")]
     Retained(String),
 }

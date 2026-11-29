@@ -10,8 +10,8 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use usine::{
-    Error, LauncherConfig, RepositoryChecksInput, RepositoryRegistration, Result, Store,
-    TaskContract, activation, state_directory,
+    Error, LauncherConfig, RepositoryChecksInput, RepositoryDeliveryInput, RepositoryRegistration,
+    Result, Store, TaskContract, activation, delivery, serve, state_directory,
 };
 
 #[derive(Parser)]
@@ -40,6 +40,12 @@ enum CliCommand {
         #[command(subcommand)]
         command: TaskCommand,
     },
+    /// Serve the minimal local loopback HTTP surface.
+    Serve {
+        /// Loopback IP and port. Port 0 chooses an available port.
+        #[arg(long, default_value = "127.0.0.1:0")]
+        listen: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -59,6 +65,14 @@ enum RepositoryCommand {
     },
     /// Print a repository's current check configuration.
     Checks { repository_id: String },
+    /// Set the native review trust and selected CI delivery configuration.
+    ConfigureDelivery {
+        repository_id: String,
+        /// Path to the delivery configuration JSON file.
+        delivery: PathBuf,
+    },
+    /// Print a repository's delivery configuration.
+    Delivery { repository_id: String },
 }
 
 #[derive(Subcommand)]
@@ -79,6 +93,40 @@ enum TaskCommand {
     },
     /// Print the latest activation for a Task.
     Activation { task_id: String },
+    /// Deliver the checked candidate and observe trusted native review.
+    Deliver {
+        task_id: String,
+        /// Optional launcher JSON used for bounded repair rounds.
+        #[arg(long)]
+        launcher: Option<PathBuf>,
+        /// Keep observing until a terminal outcome or the watch budget expires.
+        #[arg(long)]
+        watch: bool,
+        /// Observation interval in milliseconds while watching.
+        #[arg(long, default_value_t = 2_000)]
+        interval_ms: u64,
+        /// Stop watching after this many seconds; 0 waits indefinitely.
+        #[arg(long, default_value_t = 3_600)]
+        watch_timeout_seconds: u64,
+    },
+    /// Print the current delivery record.
+    Delivery { task_id: String },
+    /// Record the responsible AI orchestrator's decision for a COMMENTED review.
+    Decide {
+        task_id: String,
+        /// Exact pull request head SHA the decision applies to.
+        #[arg(long)]
+        sha: String,
+        /// Native review id.
+        #[arg(long)]
+        review: i64,
+        /// Merge or repair.
+        #[arg(long)]
+        decision: String,
+        /// Why this decision follows from the bounded evidence.
+        #[arg(long)]
+        rationale: String,
+    },
     /// Cancel the Task's active activation and reclaim its terminal.
     Cancel { task_id: String },
 }
@@ -100,32 +148,49 @@ fn run(cli: Cli) -> Result<()> {
     let state = state_directory(cli.state_dir)?;
     let mut store = Store::open(&state)?;
     match cli.command {
-        CliCommand::Repository { command } => match command {
-            RepositoryCommand::Register { registration } => {
-                let input: RepositoryRegistration = read_json(&registration)?;
-                write_json(&store.register_repository(&input)?)
-            }
-            RepositoryCommand::Get { repository_id } => {
-                write_json(&store.repository(&repository_id)?)
-            }
-            RepositoryCommand::ConfigureChecks {
-                repository_id,
-                checks,
-            } => {
-                let input: RepositoryChecksInput = read_json(&checks)?;
-                write_json(&store.set_repository_checks(&repository_id, &input)?)
-            }
-            RepositoryCommand::Checks { repository_id } => {
-                let checks =
-                    store
-                        .repository_checks(&repository_id)?
-                        .ok_or_else(|| Error::NotFound {
+        CliCommand::Repository { command } => {
+            match command {
+                RepositoryCommand::Register { registration } => {
+                    let input: RepositoryRegistration = read_json(&registration)?;
+                    write_json(&store.register_repository(&input)?)
+                }
+                RepositoryCommand::Get { repository_id } => {
+                    write_json(&store.repository(&repository_id)?)
+                }
+                RepositoryCommand::ConfigureChecks {
+                    repository_id,
+                    checks,
+                } => {
+                    let input: RepositoryChecksInput = read_json(&checks)?;
+                    write_json(&store.set_repository_checks(&repository_id, &input)?)
+                }
+                RepositoryCommand::Checks { repository_id } => {
+                    let checks = store.repository_checks(&repository_id)?.ok_or_else(|| {
+                        Error::NotFound {
                             kind: "check configuration for repository",
                             id: repository_id.clone(),
-                        })?;
-                write_json(&checks)
+                        }
+                    })?;
+                    write_json(&checks)
+                }
+                RepositoryCommand::ConfigureDelivery {
+                    repository_id,
+                    delivery,
+                } => {
+                    let input: RepositoryDeliveryInput = read_json(&delivery)?;
+                    write_json(&store.set_repository_delivery(&repository_id, &input)?)
+                }
+                RepositoryCommand::Delivery { repository_id } => {
+                    let delivery = store.repository_delivery(&repository_id)?.ok_or_else(|| {
+                        Error::NotFound {
+                            kind: "delivery configuration for repository",
+                            id: repository_id.clone(),
+                        }
+                    })?;
+                    write_json(&delivery)
+                }
             }
-        },
+        }
         CliCommand::Task { command } => match command {
             TaskCommand::Submit { contract } => {
                 let input: TaskContract = read_json(&contract)?;
@@ -150,10 +215,52 @@ fn run(cli: Cli) -> Result<()> {
                         })?;
                 write_json(&activation)
             }
+            TaskCommand::Delivery { task_id } => {
+                let delivery = store.delivery(&task_id)?.ok_or_else(|| Error::NotFound {
+                    kind: "delivery",
+                    id: task_id.clone(),
+                })?;
+                write_json(&delivery)
+            }
+            TaskCommand::Deliver {
+                task_id,
+                launcher,
+                watch,
+                interval_ms,
+                watch_timeout_seconds,
+            } => {
+                let launcher = match launcher {
+                    Some(path) => read_json(&path)?,
+                    None => LauncherConfig::default(),
+                };
+                let record = if watch {
+                    delivery::deliver_watch(
+                        &mut store,
+                        &state,
+                        &task_id,
+                        &launcher,
+                        std::time::Duration::from_millis(interval_ms),
+                        std::time::Duration::from_secs(watch_timeout_seconds),
+                    )?
+                } else {
+                    delivery::deliver(&mut store, &state, &task_id, &launcher)?
+                };
+                write_json(&record)
+            }
+            TaskCommand::Decide {
+                task_id,
+                sha,
+                review,
+                decision,
+                rationale,
+            } => write_json(&delivery::record_decision(
+                &mut store, &task_id, &sha, review, &decision, &rationale,
+            )?),
             TaskCommand::Cancel { task_id } => {
                 write_json(&activation::cancel(&mut store, &task_id)?)
             }
         },
+        CliCommand::Serve { listen } => serve::serve(&state, &listen),
     }
 }
 

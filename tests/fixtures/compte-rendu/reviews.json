@@ -1,0 +1,71 @@
+{
+  "description": "Sanitized native review observations for delivery tests. Logins, ids, bodies and timestamps are synthetic.",
+  "trusted": {
+    "id": 41001,
+    "login": "review-bot"
+  },
+  "bystander": {
+    "id": 41002,
+    "login": "bystander"
+  },
+  "reviews": {
+    "approved": {
+      "id": 501,
+      "state": "APPROVED",
+      "body": "The exact head matches the requested behavior.",
+      "submitted_at": "2026-11-01T10:00:00Z"
+    },
+    "changes_requested": {
+      "id": 502,
+      "state": "CHANGES_REQUESTED",
+      "body": "The retry path drops the last error. Fix that defect without changing scope.",
+      "submitted_at": "2026-11-01T11:00:00Z"
+    },
+    "commented": {
+      "id": 503,
+      "state": "COMMENTED",
+      "body": "The retry path looks consistent. Decide whether the added deadline belongs in this Task.",
+      "submitted_at": "2026-11-01T12:00:00Z"
+    },
+    "older_head_approval": {
+      "id": 504,
+      "state": "APPROVED",
+      "body": "Approved an earlier commit.",
+      "submitted_at": "2026-10-31T09:00:00Z"
+    }
+  },
+  "review_comments": {
+    "502": [
+      {
+        "id": 901,
+        "pull_request_review_id": 502,
+        "path": "src/retry.rs",
+        "line": 42,
+        "body": "This branch drops the previous error."
+      },
+      {
+        "id": 902,
+        "pull_request_review_id": 999,
+        "path": "src/bystander.rs",
+        "line": 7,
+        "body": "BYSTANDER COMMENT MUST NOT REACH THE IMPLEMENTER."
+      }
+    ],
+    "503": [
+      {
+        "id": 903,
+        "pull_request_review_id": 503,
+        "path": "src/deadline.rs",
+        "line": 12,
+        "body": "Explain why this deadline belongs in the Task."
+      },
+      {
+        "id": 904,
+        "pull_request_review_id": 998,
+        "path": "src/bystander.rs",
+        "line": 9,
+        "body": "BYSTANDER COMMENT MUST NOT REACH THE DECISION."
+      }
+    ]
+  }
+}

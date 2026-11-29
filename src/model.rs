@@ -40,6 +40,13 @@ pub struct RepositoryRecord {
     pub base_branch: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskAuthorization {
+    #[serde(default)]
+    pub merge: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskContract {
@@ -49,6 +56,8 @@ pub struct TaskContract {
     pub instructions: String,
     #[serde(default)]
     pub acceptance: Vec<String>,
+    #[serde(default)]
+    pub authorization: TaskAuthorization,
 }
 
 impl TaskContract {
@@ -72,6 +81,7 @@ pub struct TaskRecord {
     pub base_sha: String,
     pub instructions: String,
     pub acceptance: Vec<String>,
+    pub authorization: TaskAuthorization,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -176,6 +186,7 @@ pub struct ActivationRecord {
     pub id: i64,
     pub task_id: String,
     pub repository_id: String,
+    pub purpose: String,
     pub state: String,
     pub terminal_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,6 +208,168 @@ pub struct CheckResult {
     pub stdout: String,
     pub stderr: String,
     pub tracked_changes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TrustedReviewer {
+    pub id: u64,
+    pub login: String,
+}
+
+impl TrustedReviewer {
+    fn validate(&self, field: &str) -> Result<()> {
+        if self.id == 0 {
+            return Err(Error::Validation(format!(
+                "{field}.id must be a positive GitHub actor id"
+            )));
+        }
+        validate_non_blank(&format!("{field}.login"), &self.login)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RepositoryDeliveryInput {
+    #[serde(default)]
+    pub trusted_reviewers: Vec<TrustedReviewer>,
+    #[serde(default)]
+    pub required_checks: Vec<String>,
+    #[serde(default)]
+    pub orchestrator_terminal: Option<String>,
+}
+
+impl RepositoryDeliveryInput {
+    pub fn validate(&self) -> Result<()> {
+        for (index, reviewer) in self.trusted_reviewers.iter().enumerate() {
+            reviewer.validate(&format!("trustedReviewers[{index}]"))?;
+        }
+        for (index, check) in self.required_checks.iter().enumerate() {
+            validate_non_blank(&format!("requiredChecks[{index}]"), check)?;
+        }
+        if let Some(terminal) = self.orchestrator_terminal.as_deref() {
+            validate_non_blank("orchestratorTerminal", terminal)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryDeliveryRecord {
+    pub repository_id: String,
+    pub trusted_reviewers: Vec<TrustedReviewer>,
+    pub required_checks: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orchestrator_terminal: Option<String>,
+}
+
+pub mod delivery_state {
+    pub const PUSHED: &str = "pushed";
+    pub const AWAITING_REVIEW: &str = "awaiting_review";
+    pub const AWAITING_CHECKS: &str = "awaiting_checks";
+    pub const AWAITING_DECISION: &str = "awaiting_decision";
+    pub const REVIEWED_PR: &str = "reviewed_pr";
+    pub const MERGED: &str = "merged";
+    pub const BLOCKED: &str = "blocked";
+}
+
+pub mod decision {
+    pub const MERGE: &str = "merge";
+    pub const REPAIR: &str = "repair";
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryRecord {
+    pub task_id: String,
+    pub repository_id: String,
+    pub branch: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub reviews: Vec<DeliveryReviewRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DeliveryDecisionRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_decision: Option<PendingDecisionRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryReviewRecord {
+    pub sha: String,
+    pub review_id: i64,
+    pub state: String,
+    pub author_id: u64,
+    pub author_login: String,
+    pub trusted: bool,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submitted_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryDecisionRecord {
+    pub sha: String,
+    pub review_id: i64,
+    pub decision: String,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDecisionRecord {
+    pub sha: String,
+    pub review_id: i64,
+    pub payload_path: String,
+    pub woken: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewFeedback {
+    pub sha: String,
+    pub review_id: i64,
+    pub state: String,
+    pub author_login: String,
+    pub body: String,
+    pub comments: Vec<ReviewCommentEvidence>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewCommentEvidence {
+    pub path: String,
+    pub line: Option<u64>,
+    pub body: String,
+}
+
+impl ReviewFeedback {
+    pub fn notice(&self) -> String {
+        format!(
+            "Review {} ({}) by {} on {}.",
+            self.review_id, self.state, self.author_login, self.sha
+        )
+    }
+}
+
+pub mod activation_purpose {
+    pub const IMPLEMENTATION: &str = "implementation";
+    pub const REPAIR: &str = "repair";
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivationSeed {
+    pub purpose: String,
+    pub source_sha: String,
+    pub review_id: Option<i64>,
 }
 
 pub mod activation_state {

@@ -79,11 +79,50 @@ pub fn remove_worktree(repository: &Path, worktree: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Derive a Git-safe branch component from an admitted task id.
+/// Simple ids are unchanged; ids that Git rejects as a component gain a
+/// deterministic marker and hash that admitted ids cannot contain.
+pub fn safe_component(value: &str) -> String {
+    if !value.contains("..") && !value.ends_with('.') && !value.ends_with(".lock") {
+        return value.to_owned();
+    }
+    let sanitized = value
+        .chars()
+        .map(|character| if character == '.' { '-' } else { character })
+        .collect::<String>();
+    let sanitized = sanitized.trim_end_matches('-');
+    format!("+{:016x}-{sanitized}", stable_hash(value))
+}
+
+fn stable_hash(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Pin a candidate by its immutable SHA so its commit survives worktree cleanup.
 pub fn pin_candidate(repository: &Path, sha: &str) -> Result<()> {
     let reference = format!("refs/usine/candidates/{sha}");
     run_git(repository, &["update-ref", &reference, sha])?;
     Ok(())
+}
+
+/// Confirm the exact candidate SHA is pinned under its immutable ref.
+pub fn pinned_candidate(repository: &Path, sha: &str) -> Result<bool> {
+    let reference = format!("refs/usine/candidates/{sha}");
+    let output = git_output(
+        repository,
+        &["rev-parse", "--verify", "--quiet", &reference],
+    )?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let resolved = String::from_utf8(output.stdout)
+        .map_err(|_| Error::Git("git returned non-UTF-8 output".to_owned()))?;
+    Ok(resolved.trim() == sha)
 }
 
 pub fn is_ancestor(repository: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
@@ -151,6 +190,117 @@ fn url_has_credentials(value: &str) -> bool {
         return false;
     };
     !userinfo.is_empty()
+}
+
+/// Confirm that a configured remote names the registered repository.
+/// A local path or any URL whose owner/name differ cannot carry this delivery.
+pub fn ensure_remote_identity(
+    repository: &Path,
+    remote: &str,
+    owner: &str,
+    name: &str,
+) -> Result<()> {
+    let key = format!("remote.{remote}.url");
+    let configured = git_text(repository, &["config", "--get", &key])?;
+    let identity = remote_identity(configured.trim());
+    let declared_matches = identity.is_some_and(|(remote_owner, remote_name)| {
+        remote_owner.eq_ignore_ascii_case(owner) && remote_name.eq_ignore_ascii_case(name)
+    });
+    if !declared_matches {
+        return Err(Error::Validation(format!(
+            "remote '{remote}' does not identify the registered repository '{owner}/{name}'; refusing to push delivery elsewhere"
+        )));
+    }
+    // If a rewrite resolves to a different network repository, reject it. A
+    // local transport rewrite cannot claim a network identity by itself.
+    let resolved = git_text(repository, &["remote", "get-url", remote])?;
+    if let Some((resolved_owner, resolved_name)) = remote_identity(resolved.trim()) {
+        if !resolved_owner.eq_ignore_ascii_case(owner) || !resolved_name.eq_ignore_ascii_case(name)
+        {
+            return Err(Error::Validation(format!(
+                "remote '{remote}' resolves to '{resolved_owner}/{resolved_name}', not the registered repository '{owner}/{name}'; refusing to push delivery elsewhere"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn remote_identity(url: &str) -> Option<(String, String)> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        let (_, path) = rest.split_once('/')?;
+        path
+    } else if let Some((_, path)) = trimmed.rsplit_once(':') {
+        if path.starts_with("//") {
+            return None;
+        }
+        path
+    } else {
+        return None;
+    };
+    let mut segments = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    let name = segments.pop()?.trim_end_matches(".git");
+    let owner = segments.pop()?;
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some((owner.to_owned(), name.to_owned()))
+}
+
+/// Push an exact commit to a branch without force. The remote decides whether the
+/// update is a fast-forward; rejection is reported instead of rewritten.
+pub fn push_candidate(repository: &Path, remote: &str, branch: &str, sha: &str) -> Result<String> {
+    let refspec = format!("{sha}:refs/heads/{branch}");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["push", "--porcelain", remote, &refspec])
+        .env_remove("USINE_GITHUB_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .output()
+        .map_err(|error| Error::Git(format!("could not run git push: {error}")))?;
+    if !output.status.success() {
+        let message = redact_credentials(&String::from_utf8_lossy(&output.stderr));
+        return Err(Error::Git(format!(
+            "git push of {sha} to {branch} was rejected: {}",
+            message.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Remove URL userinfo from text that may appear in Git diagnostics.
+pub fn redact_credentials(value: &str) -> String {
+    let mut redacted = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find("://") {
+        let (prefix, tail) = rest.split_at(index);
+        redacted.push_str(prefix);
+        redacted.push_str("://");
+        let authority_end = tail[3..]
+            .find(|character: char| character == '/' || character.is_whitespace())
+            .map_or(tail.len(), |offset| offset + 3);
+        let authority = &tail[3..authority_end];
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            redacted.push_str("[redacted]@");
+            redacted.push_str(host);
+        } else {
+            redacted.push_str(authority);
+        }
+        rest = &tail[authority_end..];
+    }
+    redacted.push_str(rest);
+    redacted
 }
 
 fn git_text(directory: &Path, arguments: &[&str]) -> Result<String> {

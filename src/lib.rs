@@ -3,10 +3,13 @@
 
 pub mod activation;
 pub mod checks;
+pub mod delivery;
 pub mod environment;
 pub mod error;
+pub mod forge;
 pub mod git;
 pub mod model;
+pub mod serve;
 pub mod store;
 pub mod terminal;
 
@@ -16,8 +19,10 @@ use std::path::PathBuf;
 
 pub use error::{Error, Result};
 pub use model::{
-    ActivationRecord, CheckResult, LauncherConfig, RepositoryChecksInput, RepositoryChecksRecord,
-    RepositoryRecord, RepositoryRegistration, TaskContract, TaskRecord,
+    ActivationRecord, CheckResult, DeliveryDecisionRecord, DeliveryRecord, DeliveryReviewRecord,
+    LauncherConfig, RepositoryChecksInput, RepositoryChecksRecord, RepositoryDeliveryInput,
+    RepositoryDeliveryRecord, RepositoryRecord, RepositoryRegistration, ReviewCommentEvidence,
+    ReviewFeedback, TaskAuthorization, TaskContract, TaskRecord, TrustedReviewer,
 };
 pub use store::Store;
 

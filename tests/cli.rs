@@ -223,6 +223,53 @@ fn keeps_optional_github_delivery_fields_when_supplied() {
 }
 
 #[test]
+fn fills_missing_github_coordinates_without_changing_repository_identity() {
+    let fixture = Fixture::new();
+    let repository = fixture.repository("main");
+    let local = fixture.register("repo-delivery", &repository);
+    assert!(local.get("owner").is_none());
+    assert!(local.get("name").is_none());
+    assert!(local.get("baseBranch").is_none());
+    let canonical = local["path"].clone();
+    let writer_identity = local["writerIdentity"].clone();
+
+    let filled = fixture.json_file(
+        "filled.json",
+        &json!({
+            "id": "repo-delivery",
+            "path": canonical,
+            "owner": "acme",
+            "name": "project",
+            "baseBranch": "main",
+        }),
+    );
+    let filled = success(fixture.usine(&["repository", "register", fixture.text(&filled)]));
+    assert_eq!(filled["id"].as_str(), Some("repo-delivery"));
+    assert_eq!(filled["path"], canonical);
+    assert_eq!(filled["writerIdentity"], writer_identity);
+    assert_eq!(filled["owner"].as_str(), Some("acme"));
+    assert_eq!(filled["name"].as_str(), Some("project"));
+    assert_eq!(filled["baseBranch"].as_str(), Some("main"));
+
+    let again = fixture.registration("repo-delivery", &repository);
+    let still = success(fixture.usine(&["repository", "register", fixture.text(&again)]));
+    assert_eq!(still, filled);
+
+    let conflicting = fixture.json_file(
+        "conflicting.json",
+        &json!({
+            "id": "repo-delivery",
+            "path": canonical,
+            "owner": "other",
+            "name": "project",
+            "baseBranch": "main",
+        }),
+    );
+    let error = failure(fixture.usine(&["repository", "register", fixture.text(&conflicting)]));
+    assert!(error.contains("owner is already 'acme'"), "{error}");
+}
+
+#[test]
 fn rejects_paths_that_are_not_git_worktrees() {
     let fixture = Fixture::new();
     let directory = fixture.path("plain");
