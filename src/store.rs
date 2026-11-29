@@ -1,9 +1,8 @@
 use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::error::{Error, Result};
 use crate::git;
@@ -79,6 +78,7 @@ pub struct Store {
 impl Store {
     pub fn open(state_directory: &Path) -> Result<Self> {
         fs::create_dir_all(state_directory)?;
+        let state_directory = fs::canonicalize(state_directory)?;
         let database_path = state_directory.join(DATABASE_FILE_NAME);
         let legacy_path = state_directory.join(LEGACY_DATABASE_FILE_NAME);
         if aliases_legacy_database(&database_path, &legacy_path)? {
@@ -88,7 +88,8 @@ impl Store {
                 legacy_path.display(),
             )));
         }
-        let connection = Connection::open(database_path)?;
+        let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let connection = Connection::open_with_flags(database_path, flags)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch(SCHEMA)?;
         ensure_lease_activation_column(&connection)?;
@@ -650,18 +651,10 @@ fn activation_row_from_row(row: &Row<'_>) -> rusqlite::Result<ActivationRow> {
 }
 
 fn aliases_legacy_database(database: &Path, legacy: &Path) -> Result<bool> {
-    if !path_exists(database)? || !path_exists(legacy)? {
+    if !database.try_exists()? || !legacy.try_exists()? {
         return Ok(false);
     }
     same_file(database, legacy)
-}
-
-fn path_exists(path: &Path) -> Result<bool> {
-    match fs::metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
 }
 
 #[cfg(unix)]
