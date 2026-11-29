@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Barrier};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -103,6 +103,14 @@ fn assert_failure_code(output: &Output, code: &str) {
 
 fn stdout_json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).expect("json stdout")
+}
+
+fn journal_mode(path: &Path) -> String {
+    let connection =
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).expect("read database");
+    connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal mode")
 }
 
 fn contract(repository_id: &str, task_id: &str, base_sha: &str) -> Value {
@@ -251,6 +259,7 @@ fn keeps_the_typescript_database_untouched_and_uses_a_separate_default_file() {
             .expect("legacy schema");
     }
     let legacy_before = fs::read(&legacy_database).expect("legacy bytes");
+    let legacy_mode = journal_mode(&legacy_database);
     let state_home = harness.root().join("xdg-state");
 
     let list = Command::new(env!("CARGO_BIN_EXE_usine"))
@@ -282,6 +291,67 @@ fn keeps_the_typescript_database_untouched_and_uses_a_separate_default_file() {
         fs::read(&legacy_database).expect("legacy bytes after refusal"),
         legacy_before
     );
+    assert_eq!(journal_mode(&legacy_database), legacy_mode);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_symlink_alias_to_the_legacy_database_without_modifying_it() {
+    let harness = Harness::new();
+    let legacy_directory = harness.root().join("legacy-state");
+    fs::create_dir_all(&legacy_directory).expect("legacy state");
+    let legacy_database = legacy_directory.join("usine.sqlite");
+    {
+        let connection = Connection::open(&legacy_database).expect("legacy database");
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .expect("legacy journal mode");
+        connection
+            .execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY);\
+                 INSERT INTO tasks (id) VALUES ('legacy-task');",
+            )
+            .expect("legacy schema");
+    }
+    let legacy_before = fs::read(&legacy_database).expect("legacy bytes");
+    let legacy_mode = journal_mode(&legacy_database);
+    assert_eq!(legacy_mode, "wal");
+
+    let alias = harness.root().join("alias.sqlite3");
+    std::os::unix::fs::symlink(Path::new("legacy-state/usine.sqlite"), &alias)
+        .expect("legacy symlink");
+    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
+        .arg("--db")
+        .arg(&alias)
+        .args(["repository", "list"])
+        .output()
+        .expect("run usine");
+    assert_failure_code(&output, "legacy_database_path");
+    assert_eq!(
+        fs::read(&legacy_database).expect("legacy bytes after refusal"),
+        legacy_before
+    );
+    assert_eq!(journal_mode(&legacy_database), legacy_mode);
+    assert!(
+        fs::symlink_metadata(&alias)
+            .expect("alias metadata")
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn clap_parse_errors_are_not_json() {
+    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
+        .args(["--json", "not-a-command"])
+        .output()
+        .expect("run usine");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.trim_start().starts_with('{'),
+        "clap error must not look like a JSON result: {stderr}"
+    );
 }
 
 #[test]
@@ -294,9 +364,17 @@ fn refuses_a_database_owned_by_another_schema() {
             .execute_batch("CREATE TABLE foreign_facts (id TEXT PRIMARY KEY);")
             .expect("foreign schema");
     }
+    let bytes_before = fs::read(&harness.database).expect("foreign bytes");
+    let mode_before = journal_mode(&harness.database);
+    assert_eq!(mode_before, "delete");
 
     let output = harness.run(&["repository", "list"]);
     assert_failure_code(&output, "unrecognized_database");
+    assert_eq!(
+        fs::read(&harness.database).expect("foreign bytes after refusal"),
+        bytes_before
+    );
+    assert_eq!(journal_mode(&harness.database), mode_before);
 }
 
 #[test]

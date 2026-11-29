@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
@@ -82,7 +82,7 @@ pub fn validate_rust_database_path(path: &Path) -> Result<()> {
 }
 
 pub fn open(path: &Path) -> Result<Connection> {
-    validate_rust_database_path(path)?;
+    guard_database_path(path)?;
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -94,18 +94,93 @@ pub fn open(path: &Path) -> Result<Connection> {
         })?;
     }
 
+    preflight_existing_database(path)?;
+
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    let _journal_mode: String =
-        connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     initialize(&connection, path)?;
     Ok(connection)
 }
 
-fn initialize(connection: &Connection, path: &Path) -> Result<()> {
-    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-    let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+/// Reject the TypeScript file name and symlink aliases that resolve to it
+/// before SQLite sees the path.
+fn guard_database_path(path: &Path) -> Result<()> {
+    validate_rust_database_path(path)?;
+
+    let mut candidate = path.to_path_buf();
+    for _ in 0..16 {
+        let metadata = match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(Error::Io {
+                    action: "inspect database path",
+                    path: candidate,
+                    source,
+                });
+            }
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let target = fs::read_link(&candidate).map_err(|source| Error::Io {
+            action: "resolve database symlink",
+            path: candidate.clone(),
+            source,
+        })?;
+        let parent = candidate
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        candidate = if target.is_absolute() {
+            target
+        } else {
+            parent.join(target)
+        };
+        validate_rust_database_path(&candidate)?;
+    }
+
+    if let Ok(resolved) = fs::canonicalize(&candidate) {
+        validate_rust_database_path(&resolved)?;
+    }
+    Ok(())
+}
+
+/// Inspect an existing file without write access. A foreign or newer database
+/// is rejected before the read-write connection is opened, so its bytes and
+/// journal mode remain untouched.
+fn preflight_existing_database(path: &Path) -> Result<()> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(Error::Io {
+                action: "inspect database path",
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Ok(());
+    }
+
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    inspect_schema(&connection, path)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaState {
+    Empty,
+    Current,
+}
+
+fn inspect_schema(connection: &Connection, path: &Path) -> Result<SchemaState> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(Error::DatabaseVersion {
             path: path.to_path_buf(),
@@ -114,20 +189,25 @@ fn initialize(connection: &Connection, path: &Path) -> Result<()> {
     }
 
     if version == SCHEMA_VERSION {
-        let owned_tables: i64 = transaction.query_row(
+        let owned_tables: i64 = connection.query_row(
             "SELECT count(*) FROM sqlite_master \
              WHERE type = 'table' AND name IN ('repositories', 'tasks', 'repository_leases')",
             [],
             |row| row.get(0),
         )?;
-        if owned_tables != 3 {
+        let all_tables: i64 = connection.query_row(
+            "SELECT count(*) FROM sqlite_master \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )?;
+        if owned_tables != 3 || all_tables != 3 {
             return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
         }
-        transaction.commit()?;
-        return Ok(());
+        return Ok(SchemaState::Current);
     }
 
-    let foreign_tables: i64 = transaction.query_row(
+    let foreign_tables: i64 = connection.query_row(
         "SELECT count(*) FROM sqlite_master \
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         [],
@@ -136,11 +216,23 @@ fn initialize(connection: &Connection, path: &Path) -> Result<()> {
     if foreign_tables != 0 {
         return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
     }
+    Ok(SchemaState::Empty)
+}
 
-    transaction.execute_batch(SCHEMA)?;
-    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    transaction.commit()?;
-    Ok(())
+fn initialize(connection: &Connection, path: &Path) -> Result<()> {
+    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    match inspect_schema(&transaction, path)? {
+        SchemaState::Current => {
+            transaction.commit()?;
+            Ok(())
+        }
+        SchemaState::Empty => {
+            transaction.execute_batch(SCHEMA)?;
+            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            transaction.commit()?;
+            Ok(())
+        }
+    }
 }
 
 pub fn now_ms() -> Result<i64> {

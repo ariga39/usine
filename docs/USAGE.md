@@ -25,9 +25,12 @@ The Rust database is a different file from the TypeScript `usine.sqlite`:
 | Default | `$XDG_STATE_HOME/usine-v2/usine-v2.sqlite3`, or `$HOME/.local/state/usine-v2/usine-v2.sqlite3`. |
 
 `usine.sqlite` is rejected with `legacy_database_path` before the file is
-opened. `USINE_STATE_DIR` is not read. An existing database with foreign tables
-or a newer schema version is rejected with `unrecognized_database` or
-`database_version` instead of being changed.
+opened, including a symlink whose target resolves to that file name.
+`USINE_STATE_DIR` is not read. An existing database with foreign tables or a
+newer schema version is inspected read-only and rejected with
+`unrecognized_database` or `database_version` before a writable open. A rejected
+database keeps its bytes and journal mode; the binary does not change journal
+mode.
 
 Use a separate database for experiments:
 
@@ -94,7 +97,8 @@ Admission reserves the Repository writer lease in the same SQLite transaction
 that inserts the Task. A second Task for the same Repository fails with
 `repository_busy` until a later slice provides a legal terminal transition.
 Different Repositories can hold leases concurrently. Concurrent processes
-serialize on an immediate transaction and a unique lease row.
+serialize on an immediate transaction and a unique lease row; this does not
+require changing the database journal mode.
 
 ## Machine-readable output
 
@@ -105,8 +109,12 @@ usine --json repository get usine
 usine task get task-1 --json
 ```
 
-Success writes one JSON object or array to stdout. Failure writes
-`{"error":{"code":"...","message":"..."}}` to stderr and exits non-zero.
+With `--json`, success writes one JSON object or array to stdout. After
+argument parsing, `--json` command failures write
+`{"error":{"code":"...","message":"..."}}` to stderr and exit non-zero; without
+`--json`, failures use `error[code]: ...`. Argument parsing and usage errors are
+reported by the argument parser in its standard text form with exit code 2, even
+when `--json` is present; they are not JSON command results.
 
 | Code | Meaning |
 |---|---|
