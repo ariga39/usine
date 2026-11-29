@@ -10,7 +10,9 @@ use crate::error::{Error, Result};
 pub const MSB_ENVIRONMENT: &str = "USINE_MSB";
 const BRIEF_GUEST_DIR: &str = "/usine/brief";
 const EXCHANGE_GUEST_DIR: &str = "/usine/exchange";
+const WORK_GUEST_DIR: &str = "/usine/work";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Resolve the `msb` executable, allowing an explicit local override.
 pub fn executable() -> String {
@@ -100,7 +102,9 @@ pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
         .arg("--env")
         .arg(format!("USINE_BRIEF={BRIEF_GUEST_DIR}"))
         .arg("--env")
-        .arg(format!("USINE_EXCHANGE={EXCHANGE_GUEST_DIR}"));
+        .arg(format!("USINE_EXCHANGE={EXCHANGE_GUEST_DIR}"))
+        .arg("--env")
+        .arg(format!("USINE_WORK={WORK_GUEST_DIR}"));
     for (key, value) in request.environment {
         command.arg("--env").arg(format!("{key}={value}"));
     }
@@ -152,13 +156,27 @@ pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
     }
 }
 
-/// Remove one exact VM. No wildcard or label sweep is used.
+/// Remove one exact VM. No wildcard or label sweep is used. The operation is
+/// bounded so a wedged runtime cannot hold the job open indefinitely.
 pub async fn remove(msb: &str, name: &str) -> Result<()> {
-    let output = Command::new(msb)
+    let child = Command::new(msb)
         .args(["rm", "-f", name])
-        .output()
-        .await
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|error| Error::internal(format!("cannot run microsandbox removal: {error}")))?;
+    let output = match timeout(REMOVAL_TIMEOUT, child.wait_with_output()).await {
+        Ok(result) => result.map_err(|error| {
+            Error::internal(format!("cannot run microsandbox removal: {error}"))
+        })?,
+        Err(_) => {
+            return Err(Error::internal(format!(
+                "microsandbox removal for {name} did not finish"
+            )));
+        }
+    };
     if !output.status.success() {
         return Err(Error::internal(format!(
             "cannot remove microsandbox {name}: {}",
