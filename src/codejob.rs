@@ -134,25 +134,28 @@ impl Engine {
             )));
         }
 
-        let run = match sandbox::run(
-            &self.msb,
-            &job.implementer_vm,
-            &configuration.image,
-            configuration.max_duration_seconds,
-            &implementer_brief,
-            &implementer_exchange,
-            &[("USINE_SOURCE_SHA", job.source_sha.clone())],
-            "implement.sh",
-        )
+        let run = match sandbox::run(sandbox::SandboxRequest {
+            msb: &self.msb,
+            name: &job.implementer_vm,
+            image: &configuration.image,
+            max_duration_seconds: configuration.max_duration_seconds,
+            brief_dir: &implementer_brief,
+            exchange_dir: &implementer_exchange,
+            environment: &[("USINE_SOURCE_SHA", job.source_sha.clone())],
+            script: "implement.sh",
+        })
         .await
         {
             Ok(run) => run,
             Err(error) => {
-                let cleanup = remove_directory(&run_dir).await;
-                return Ok(Completion::failed(cleanup_failure(
-                    format!("implementer VM could not start: {error}"),
-                    cleanup,
-                )));
+                let mut failure = format!("implementer VM could not start: {error}");
+                if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
+                    failure = join_failure(Some(failure), format!("{error}"));
+                }
+                if let Err(error) = remove_directory(&run_dir).await {
+                    failure = join_failure(Some(failure), format!("{error}"));
+                }
+                return Ok(Completion::failed(failure));
             }
         };
 
@@ -191,6 +194,8 @@ impl Engine {
         let verifier_dir = run_dir.join("verifier");
         let verifier_brief = verifier_dir.join("brief");
         let verifier_exchange = verifier_dir.join("exchange");
+        create_directory(&verifier_brief).await?;
+        create_directory(&verifier_exchange).await?;
         let candidate_sha = candidate_sha.ok_or_else(|| {
             Error::internal(format!("code job {} has no frozen candidate", job.id))
         })?;
@@ -212,26 +217,28 @@ impl Engine {
             .with_candidate(Some(candidate_sha)));
         }
 
-        let run = match sandbox::run(
-            &self.msb,
-            &job.verifier_vm,
-            &configuration.image,
-            configuration.max_duration_seconds,
-            &verifier_brief,
-            &verifier_exchange,
-            &[("USINE_CANDIDATE_SHA", candidate_sha.clone())],
-            "verify.sh",
-        )
+        let run = match sandbox::run(sandbox::SandboxRequest {
+            msb: &self.msb,
+            name: &job.verifier_vm,
+            image: &configuration.image,
+            max_duration_seconds: configuration.max_duration_seconds,
+            brief_dir: &verifier_brief,
+            exchange_dir: &verifier_exchange,
+            environment: &[("USINE_CANDIDATE_SHA", candidate_sha.clone())],
+            script: "verify.sh",
+        })
         .await
         {
             Ok(run) => run,
             Err(error) => {
-                let cleanup = remove_directory(&run_dir).await;
-                return Ok(Completion::failed(cleanup_failure(
-                    format!("verification VM could not start: {error}"),
-                    cleanup,
-                ))
-                .with_candidate(Some(candidate_sha)));
+                let mut failure = format!("verification VM could not start: {error}");
+                if let Err(error) = sandbox::remove(&self.msb, &job.verifier_vm).await {
+                    failure = join_failure(Some(failure), format!("{error}"));
+                }
+                if let Err(error) = remove_directory(&run_dir).await {
+                    failure = join_failure(Some(failure), format!("{error}"));
+                }
+                return Ok(Completion::failed(failure).with_candidate(Some(candidate_sha)));
             }
         };
 

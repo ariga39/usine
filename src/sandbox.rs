@@ -63,30 +63,33 @@ pub struct SandboxRun {
     pub stderr: String,
 }
 
-/// Run one fresh microVM with separate brief and exchange mounts.
+/// One fresh microVM request with separate brief and exchange mounts.
+pub struct SandboxRequest<'a> {
+    pub msb: &'a str,
+    pub name: &'a str,
+    pub image: &'a str,
+    pub max_duration_seconds: u64,
+    pub brief_dir: &'a Path,
+    pub exchange_dir: &'a Path,
+    pub environment: &'a [(&'a str, String)],
+    pub script: &'a str,
+}
+
+/// Run one fresh microVM.
 ///
 /// The host timeout matches the configured maximum duration. The exact VM name
 /// is supplied by the durable job record, and no GitHub credential is passed.
-pub async fn run(
-    msb: &str,
-    name: &str,
-    image: &str,
-    max_duration_seconds: u64,
-    brief_dir: &Path,
-    exchange_dir: &Path,
-    environment: &[(&str, String)],
-    script: &str,
-) -> Result<SandboxRun> {
-    let brief_mount = format!("{}:{BRIEF_GUEST_DIR}", path_text(brief_dir)?);
-    let exchange_mount = format!("{}:{EXCHANGE_GUEST_DIR}", path_text(exchange_dir)?);
-    let duration = format!("{max_duration_seconds}s");
-    let script_path = format!("{BRIEF_GUEST_DIR}/{script}");
+pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
+    let brief_mount = format!("{}:{BRIEF_GUEST_DIR}", path_text(request.brief_dir)?);
+    let exchange_mount = format!("{}:{EXCHANGE_GUEST_DIR}", path_text(request.exchange_dir)?);
+    let duration = format!("{}s", request.max_duration_seconds);
+    let script_path = format!("{BRIEF_GUEST_DIR}/{}", request.script);
 
-    let mut command = Command::new(msb);
+    let mut command = Command::new(request.msb);
     command
         .arg("run")
         .arg("--name")
-        .arg(name)
+        .arg(request.name)
         .arg("--max-duration")
         .arg(&duration)
         .arg("--no-tty")
@@ -99,11 +102,11 @@ pub async fn run(
         .arg(format!("USINE_BRIEF={BRIEF_GUEST_DIR}"))
         .arg("--env")
         .arg(format!("USINE_EXCHANGE={EXCHANGE_GUEST_DIR}"));
-    for (key, value) in environment {
+    for (key, value) in request.environment {
         command.arg("--env").arg(format!("{key}={value}"));
     }
     command
-        .arg(image)
+        .arg(request.image)
         .arg("--")
         .arg("/bin/bash")
         .arg(script_path)
@@ -116,13 +119,14 @@ pub async fn run(
         Ok(child) => child,
         Err(error) => {
             return Err(Error::unavailable(format!(
-                "cannot start microsandbox {name}: {error}"
+                "cannot start microsandbox {}: {error}",
+                request.name
             )));
         }
     };
 
     match timeout(
-        Duration::from_secs(max_duration_seconds),
+        Duration::from_secs(request.max_duration_seconds),
         child.wait_with_output(),
     )
     .await
@@ -135,14 +139,18 @@ pub async fn run(
             stderr: truncate(String::from_utf8_lossy(&output.stderr).trim(), 8192),
         }),
         Ok(Err(error)) => Err(Error::internal(format!(
-            "microsandbox {name} failed to run: {error}"
+            "microsandbox {} failed to run: {error}",
+            request.name
         ))),
         Err(_) => Ok(SandboxRun {
             launched: true,
             timed_out: true,
             success: false,
             exit_code: None,
-            stderr: format!("microsandbox {name} exceeded its maximum duration"),
+            stderr: format!(
+                "microsandbox {} exceeded its maximum duration",
+                request.name
+            ),
         }),
     }
 }

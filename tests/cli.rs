@@ -585,10 +585,15 @@ fn parses_every_normal_cli_invocation() {
         &["repository", "--help"][..],
         &["repository", "register", "--help"][..],
         &["repository", "get", "--help"][..],
+        &["repository", "configure", "--help"][..],
+        &["repository", "config", "--help"][..],
         &["task", "--help"][..],
         &["task", "admit", "--help"][..],
         &["task", "get", "--help"][..],
         &["task", "cancel", "--help"][..],
+        &["task", "run", "--help"][..],
+        &["job", "--help"][..],
+        &["job", "get", "--help"][..],
     ] {
         let output = usine(&state, arguments).output().expect("run usine");
         assert!(
@@ -614,6 +619,18 @@ fn parses_every_normal_cli_invocation() {
         &["task", "admit", "--repository", "1", "--base-sha", SHA][..],
         &["task", "get", "1"][..],
         &["task", "cancel", "1"][..],
+        &["task", "run", "1"][..],
+        &["repository", "config", "1"][..],
+        &[
+            "repository",
+            "configure",
+            "1",
+            "--image",
+            "usine-test:latest",
+            "--project-check",
+            "true",
+        ][..],
+        &["job", "get", "1"][..],
     ] {
         let stderr = failure(usine(&state, arguments).output().expect("run usine"));
         assert!(
