@@ -300,6 +300,57 @@ fn refuses_a_database_owned_by_another_schema() {
 }
 
 #[test]
+fn usine_v2_db_selects_the_database_and_refuses_the_legacy_environment_value() {
+    let harness = Harness::new();
+    let selected = harness.root().join("selected/usine-v2.sqlite3");
+    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
+        .env("USINE_V2_DB", &selected)
+        .env_remove("XDG_STATE_HOME")
+        .args(["--json", "repository", "list"])
+        .output()
+        .expect("run usine");
+    assert_success(&output);
+    assert!(selected.is_file());
+
+    let legacy = harness.root().join("legacy/usine.sqlite");
+    fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("legacy directory");
+    fs::write(&legacy, b"legacy-bytes").expect("legacy bytes");
+    let before = fs::read(&legacy).expect("legacy bytes");
+    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
+        .env("USINE_V2_DB", &legacy)
+        .args(["repository", "list"])
+        .output()
+        .expect("run usine");
+    assert_failure_code(&output, "legacy_database_path");
+    assert_eq!(fs::read(&legacy).expect("legacy bytes after"), before);
+}
+
+#[test]
+fn concurrent_first_opens_initialize_one_schema() {
+    const CONTENDERS: usize = 8;
+    let harness = Harness::new();
+    let path = harness.database.clone();
+    let barrier = Arc::new(Barrier::new(CONTENDERS));
+    let mut workers = Vec::new();
+    for _ in 0..CONTENDERS {
+        let path = path.clone();
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            usine::db::open(&path).map(|connection| {
+                let version: i64 = connection
+                    .query_row("PRAGMA user_version", [], |row| row.get(0))
+                    .expect("schema version");
+                version
+            })
+        }));
+    }
+    for worker in workers {
+        assert_eq!(worker.join().expect("worker").expect("open"), 1);
+    }
+}
+
+#[test]
 fn concurrent_admissions_produce_exactly_one_writer() {
     const CONTENDERS: usize = 8;
     let harness = Harness::new();
