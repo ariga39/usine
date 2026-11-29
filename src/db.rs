@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
@@ -104,7 +104,8 @@ pub fn open(path: &Path) -> Result<Connection> {
 }
 
 fn initialize(connection: &Connection, path: &Path) -> Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+    let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(Error::DatabaseVersion {
             path: path.to_path_buf(),
@@ -113,7 +114,7 @@ fn initialize(connection: &Connection, path: &Path) -> Result<()> {
     }
 
     if version == SCHEMA_VERSION {
-        let owned_tables: i64 = connection.query_row(
+        let owned_tables: i64 = transaction.query_row(
             "SELECT count(*) FROM sqlite_master \
              WHERE type = 'table' AND name IN ('repositories', 'tasks', 'repository_leases')",
             [],
@@ -122,10 +123,11 @@ fn initialize(connection: &Connection, path: &Path) -> Result<()> {
         if owned_tables != 3 {
             return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
         }
+        transaction.commit()?;
         return Ok(());
     }
 
-    let foreign_tables: i64 = connection.query_row(
+    let foreign_tables: i64 = transaction.query_row(
         "SELECT count(*) FROM sqlite_master \
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         [],
@@ -135,7 +137,6 @@ fn initialize(connection: &Connection, path: &Path) -> Result<()> {
         return Err(Error::UnrecognizedDatabase(path.to_path_buf()));
     }
 
-    let transaction = connection.unchecked_transaction()?;
     transaction.execute_batch(SCHEMA)?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
