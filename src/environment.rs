@@ -105,8 +105,35 @@ pub fn isolated_values(home: &Path) -> Vec<(OsString, OsString)> {
     values
 }
 
-pub fn apply_isolated(command: &mut Command, home: &Path) {
-    apply_values(command, isolated_values(home));
+/// Host checks need the rustup toolchain root because `cargo` and `rustc` are
+/// shims. Cargo configuration and credentials remain isolated through the check
+/// home; only the toolchain location is borrowed from the host.
+pub fn check_values(home: &Path) -> Vec<(OsString, OsString)> {
+    check_values_with(
+        home,
+        resolve_rustup_home(std::env::var_os("RUSTUP_HOME"), std::env::var_os("HOME")),
+    )
+}
+
+fn check_values_with(home: &Path, rustup_home: Option<OsString>) -> Vec<(OsString, OsString)> {
+    let mut values = isolated_values(home);
+    if let Some(rustup_home) = rustup_home {
+        values.push((OsString::from("RUSTUP_HOME"), rustup_home));
+    }
+    values
+}
+
+fn resolve_rustup_home(explicit: Option<OsString>, home: Option<OsString>) -> Option<OsString> {
+    if let Some(explicit) = explicit.filter(|value| !value.is_empty()) {
+        return Some(explicit);
+    }
+    let home = home.filter(|value| !value.is_empty())?;
+    let candidate = Path::new(&home).join(".rustup");
+    candidate.is_dir().then(|| candidate.into_os_string())
+}
+
+pub fn apply_check_environment(command: &mut Command, home: &Path) {
+    apply_values(command, check_values(home));
 }
 
 /// The `env -i KEY=VALUE ...` prefix used for a program started by `hc`.
@@ -119,4 +146,61 @@ pub fn env_command_arguments(values: &[(OsString, OsString)]) -> Vec<OsString> {
         arguments.push(assignment);
     }
     arguments
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn explicit_rustup_home_wins_over_the_host_default() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let home = directory.path().join("home");
+        fs::create_dir_all(home.join(".rustup")).expect("default rustup");
+        let explicit = directory.path().join("explicit-rustup");
+        let resolved = resolve_rustup_home(
+            Some(explicit.clone().into_os_string()),
+            Some(home.clone().into_os_string()),
+        );
+        assert_eq!(resolved, Some(explicit.into_os_string()));
+    }
+
+    #[test]
+    fn existing_host_rustup_under_home_is_mapped_to_checks_only() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let home = directory.path().join("host-home");
+        let check_home = directory.path().join("check-home");
+        fs::create_dir_all(home.join(".rustup")).expect("host rustup");
+        fs::create_dir_all(&check_home).expect("check home");
+        let rustup_home = resolve_rustup_home(None, Some(home.clone().into_os_string()));
+        assert_eq!(
+            rustup_home,
+            Some(home.join(".rustup").into_os_string()),
+            "host .rustup must be found without rustup installed"
+        );
+        let check_values = check_values_with(&check_home, rustup_home);
+        assert!(
+            check_values
+                .iter()
+                .any(|(key, value)| key == "RUSTUP_HOME"
+                    && value == home.join(".rustup").as_os_str())
+        );
+        assert!(!check_values.iter().any(|(key, _)| key == "CARGO_HOME"));
+        assert!(
+            !isolated_values(&check_home)
+                .iter()
+                .any(|(key, _)| key == "RUSTUP_HOME")
+        );
+    }
+
+    #[test]
+    fn missing_rustup_home_is_omitted() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        assert_eq!(
+            resolve_rustup_home(None, Some(directory.path().as_os_str().to_owned())),
+            None
+        );
+    }
 }

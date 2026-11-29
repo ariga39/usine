@@ -181,7 +181,10 @@ in the prompt, and starts `hc run --bg --no-parent` with:
 Host checks use a separate empty home under
 `<state-dir>/runtime/check-home/<task>/<activation>`. Neither environment
 inherits the host `HOME` or XDG configuration, so ordinary `gh` discovery through
-those default paths sees no host account credentials.
+those default paths sees no host account credentials. Checks receive only the
+host rustup toolchain location: an explicit `RUSTUP_HOME`, otherwise an existing
+`$HOME/.rustup`. Cargo configuration and credentials remain isolated in the check
+home.
 
 The brief does not overwrite a project-owned file or change shared Git
 configuration. The host-selected Implementer may read provider settings only

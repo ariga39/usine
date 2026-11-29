@@ -49,7 +49,9 @@ configuration. The worker receives an isolated home and XDG roots under the stat
 directory plus only portable values and credential-free Git settings. Host checks
 use a separate empty home under the state directory. Neither environment
 inherits the host `HOME` or XDG configuration, so default `gh` discovery cannot
-see host account credentials. A host-selected implementer may read provider
+see host account credentials. Checks receive only the host rustup toolchain
+location (explicit `RUSTUP_HOME` or existing `$HOME/.rustup`); Cargo
+configuration and credentials stay in the isolated check home. A host-selected implementer may read provider
 settings only through what its own program provisions, such as a wrapper that
 sets a provider home; Usine forwards no host provider or Forge configuration.
 The Implementer command comes from `USINE_IMPLEMENTER`; it is a JSON

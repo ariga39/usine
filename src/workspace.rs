@@ -290,7 +290,7 @@ fn run_command(checkout: &Path, check: &ProjectCheck, check_home: &Path) -> Resu
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
-    environment::apply_isolated(&mut command, check_home);
+    environment::apply_check_environment(&mut command, check_home);
     configure_check_process_group(&mut command);
     let started = Instant::now();
     let mut child = command.spawn().map_err(|source| Error::Io {
