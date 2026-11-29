@@ -159,7 +159,7 @@ The audit must actively challenge the route:
 
 It classifies the result as `continue`, `correct_before_expansion`, or `stop_and_redesign`, and separates direction blockers, current-PR defects, and later concerns. Map every direction blocker to the current PR, a new Issue, or a required user decision. One focused delta audit is enough after corrections. Self-review, tests, and ordinary code review do not replace this checkpoint.
 
-Use [review-change](../.agents/skills/review-change/SKILL.md) for exact-SHA acceptance and [pre-push-checks](../.agents/skills/pre-push-checks/SKILL.md) before publication.
+Use [review-change](../.agents/skills/review-change/SKILL.md) for exact-SHA acceptance.
 
 ## 9. Documentation lifecycle
 
