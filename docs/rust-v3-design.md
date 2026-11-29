@@ -1,0 +1,174 @@
+# Usine Rust v3 design
+
+[Development plan](./rust-v3-plan.md) · [Engineering best practices](./rust-v3-best-practices.md)
+
+## 1. Purpose and system boundaries
+
+Usine is a single-operator local coordinator for unattended software delivery. Deterministic host code owns durable state, repository exclusivity, exact-SHA evidence, verification gates, and GitHub merge authority. Code generation, VM isolation, independent code review, and high-level judgment live outside Usine's core logic:
+
+| Responsibility | Owner | Boundary |
+| --- | --- | --- |
+| Durable Task/Campaign state, per-repository exclusivity, exact-SHA binding, reconciliation, GitHub delivery & merge gates | **Usine** (`usine daemon` + `usine` CLI) | Deterministic Rust binary; no embedded LLM SDK or review model |
+| Isolated code execution & verification environments | **`microsandbox` (`msb`)** | Ephemeral microVMs per phase (`create → run → destroy`); owns OS, network, and process isolation |
+| Non-interactive code implementation & repair | **OpenCode v2** (inside implementer VM) | Runs with no GitHub credentials; exit status never proves completion |
+| Independent code review | **`compte-rendu`** (GitHub App) | Posts exact-head native GitHub reviews (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`) and checks |
+| Escalation decisions (`COMMENTED` reviews, Campaign Goal assessment) | **Responsible AI orchestrator** | Woken in its existing context via `NotifyJob`; submits bounded decisions through Usine's CLI/API without expanding authority |
+
+Usine starts clean from its own SQLite database and does not read, migrate, or maintain compatibility with the legacy TypeScript runtime or database.
+
+---
+
+## 2. Core abstractions
+
+The entire system (single-task delivery and multi-task Campaigns) is built from five non-overlapping abstractions:
+
+| Abstraction | Ownership | Lifecycle |
+| --- | --- | --- |
+| **`Repository`** | Canonical local Git repository identified by `git rev-parse --git-common-dir` (linked worktrees unify to one identity), plus optional updatable sandbox/check and GitHub delivery settings. | Durable configuration; updates affect future jobs only |
+| **`Task`** | One deliverable unit (one PR line): repository, `base_sha`, original acceptance items, `authorization.merge`, fixed task branch, PR metadata, current `head_sha`, and optional Campaign membership/dependencies. **Owns same-repository exclusivity** from start until terminal (`checked` for local-only repos; `merged`, `reviewed_pr`, `failed`, or `cancelled` for delivered repos). | Long-lived across repair rounds until terminal |
+| **`Job`** | One single-shot, strictly forward-only execution whose terminal state is immutable:<br>• `CodeJob(source_sha, brief, checks)` → dual ephemeral VMs producing verified `candidate_sha`<br>• `PublishJob(candidate_sha, branch)` → non-force `git push` + PR create/reuse<br>• `MergeJob(pr_number, expected_sha)` → GitHub Merge API<br>• `NotifyJob(dedup_key, payload)` → deduplicated wakeup of the responsible AI orchestrator | Single-shot, immutable once terminal |
+| **`Facts`** | Durable observations in SQLite written by CLI/API inputs, `Job` completions, and GitHub polling (`reviews`, `checks`, `decisions`). State tables are the sole source of truth (no event-sourcing replay). | Append/upsert facts; deduplicated by natural keys |
+| **`Reconciler`** | Pure, level-triggered decision logic over the current durable snapshot of a repository's active `Task` (and `Campaign` in R2). Computes the single next `Job` or terminal state transition. | Pure function, I/O-free, idempotent |
+
+### Why `Task` and `Job` are separate
+
+- A **`Task`** represents what the operator or a Campaign dependency cares about: one PR, one acceptance contract, one merge authorization, and one exclusive slot on its repository.
+- A **`Job`** represents one concrete attempt (initial implementation, repair round N, PR push, PR merge, or orchestrator wakeup). Separating them eliminates backward state transitions, multi-activation ambiguity, and special-case repair machinery inside the execution engine.
+
+---
+
+## 3. Architecture and control loop
+
+Usine uses **event-woken, level-triggered reconciliation** paired with **ephemeral single-shot sandbox steps**:
+
+- Incoming signals (CLI commands, `Job` completions, periodic GitHub polls) persist objective facts in SQLite and wake the repository's reconciler.
+- The reconciler reads the complete current snapshot and idempotently decides the next action. Out-of-order observations (such as CI finishing before or after review) and repeated polls converge without order-dependent branches; restart recovery and cleanup failures follow the explicit per-task contracts.
+
+```mermaid
+flowchart LR
+    subgraph Inputs["Fact Producers (persist facts + wake reconciler)"]
+        CLI["CLI / API: admit · cancel · decide · campaign"]
+        GH["GitHub Poller: PR · reviews · CI checks"]
+        Done["Job Completion: terminal outcome"]
+    end
+
+    DB[("SQLite Facts: Repositories · Tasks · Jobs · Reviews · Decisions · Campaigns")]
+    Rec["Pure Level-Triggered Reconciler (snapshot -> next action)"]
+
+    subgraph Executors["Single-Shot Forward-Only Job Executors"]
+        Code["CodeJob: dual microsandbox VMs"]
+        Pub["PublishJob: non-force push + PR"]
+        Merge["MergeJob: expected-SHA merge"]
+        Notify["NotifyJob: wake responsible orchestrator"]
+    end
+
+    CLI --> DB
+    GH --> DB
+    Done --> DB
+    DB --> Rec
+    Rec --> Code
+    Rec --> Pub
+    Rec --> Merge
+    Rec --> Notify
+    Code --> Done
+    Pub --> Done
+    Merge --> Done
+    Notify -.-> CLI
+```
+
+### Daemon runtime model
+
+- **Single instance per state directory:** `usine daemon` acquires an exclusive lock (`<state-dir>/usine.lock`), recovers any stale `<state-dir>/usine.sock`, and serves HTTP/1.1 + JSON over the Unix domain socket (`0600`) with a private SQLite database (`0600`). No TCP port, bearer token, or browser CORS surface exists.
+- **Per-repository serialization, cross-repository parallelism:** At most one active `Task` (and at most one running `Job`) advances per canonical Git repository at a time; independent repositories reconcile and execute concurrently without blocking each other.
+- **Restart reconciliation:** On startup, any jobs left active by a prior daemon instance are marked `interrupted`, only their exact persisted `vm_name` entries are removed via `msb rm -f`, and reconciliation immediately resumes remaining queued or active tasks (unless a cleanup failure halts that repository).
+
+---
+
+## 4. Dual-VM execution and trust model
+
+Execution isolation belongs entirely to the `microsandbox` microVM boundary—not host environment scrubbing, fake `HOME` directories, or host process-group forensics.
+
+```mermaid
+flowchart LR
+    Host["Host Repo (base_sha / reviewed_sha)"] -->|"export base.bundle"| Ex1["Implementer Exchange Dir"]
+    Ex1 --> VM1["Implementer microVM (OpenCode v2, no GitHub token)"]
+    VM1 -->|"export candidate.bundle if clean"| Ex1
+    Ex1 -->|"import into private ref (no FETCH_HEAD) + freeze SHA"| Host
+    VM1 -.->|"msb rm -f + delete exchange BEFORE verify"| Gone1["Destroyed"]
+    Host -->|"export frozen verify.bundle"| Ex2["Separate Verifier Exchange Dir"]
+    Ex2 --> VM2["Fresh Verifier microVM (projectCheck + acceptanceChecks)"]
+    VM2 -->|"structured check results"| Host
+    VM2 -.->|"msb rm -f + delete exchange"| Gone2["Destroyed"]
+```
+
+Key guarantees:
+
+1. **Zero GitHub credentials in guests:** The GitHub delivery token stays in host daemon memory exclusively for GitHub REST calls and host `git push`.
+2. **Two separate ephemeral VMs per `CodeJob`:** The implementer VM and its exchange directory are destroyed **before** the verification VM starts. The verification VM boots fresh from the host-verified frozen candidate bundle so the implementer cannot tamper with verification inputs.
+3. **Objective candidate verification:** Worker exit status alone never proves completion, and a non-zero worker failure never silently passes. Dirty guest working trees are rejected before exporting a candidate bundle; on the host, Usine verifies a valid bundle, a commit distinct from `source_sha`, and valid ancestry from `source_sha`, then freezes that exact SHA.
+4. **Safe host Git isolation:** Importing a bundle fetches directly into a unique state-directory-namespaced ref without writing or reading the operator's `FETCH_HEAD`, preventing collisions across concurrent repositories or multiple state directories.
+5. **No long-lived VMs:** Every VM is destroyed at the end of its phase (`--max-duration` + `msb rm -f`). Build speed across attempts comes from base images and caches/snapshots, never from keeping VMs alive while waiting on CI or reviews.
+
+---
+
+## 5. Reconciliation, delivery, repair, and decisions
+
+```mermaid
+flowchart TD
+    Start["reconcile(repo snapshot)"] --> Active{"Active Job running?"}
+    Active -->|"yes"| Wait["Wait (abort & msb rm -f if cancelled)"]
+    Active -->|"no"| HasCand{"Verified candidate SHA for current round?"}
+
+    HasCand -->|"no"| RunCode["Create CodeJob (source = base_sha)"]
+    HasCand -->|"yes"| HasDel{"Delivery configured?"}
+
+    HasDel -->|"no"| LocalDone["Terminal: checked"]
+    HasDel -->|"yes"| Published{"Current candidate pushed?"}
+
+    Published -->|"no"| RunPub["Create PublishJob (push + PR)"]
+    Published -->|"yes"| HeadMatch{"Remote PR head == candidate SHA?"}
+
+    HeadMatch -->|"no"| Diverged["Fail closed (head diverged)"]
+    HeadMatch -->|"yes"| Gate{"Evaluate trusted reviews + CI + decision on head"}
+
+    Gate -->|"review or CI pending"| WaitGH["Wait for next GitHub poll"]
+    Gate -->|"unresolved CHANGES_REQUESTED"| RunRepair["Create repair CodeJob (source = reviewed_sha + acceptance + feedback)"]
+    Gate -->|"COMMENTED-only & no decision"| NeedDec["awaiting_decision + NotifyJob (wake orchestrator)"]
+    Gate -->|"decision = repair"| RunRepair
+    Gate -->|"APPROVED or decision = merge, CI green"| Auth{"authorization.merge?"}
+
+    Auth -->|"no"| RevPr["Terminal: reviewed_pr"]
+    Auth -->|"yes"| RunMerge["Create MergeJob (expected_sha)"]
+
+    RevPr --> R2["R2 Campaign reconcile: release downstream Tasks or notify assessment"]
+```
+
+### Delivery and review invariants
+
+- **Idempotent non-force push & PR reuse:** Push directly to the registered `https://github.com/<owner>/<name>.git` target without force; fail closed on non-fast-forward rejection. Reuse an open PR matching `head=<owner>:<branch>` or create one.
+- **Fail-closed trust:** Missing GitHub coordinates or empty trusted reviewer configuration blocks both `reviewed_pr` and `merged`. Green CI alone never clears delivery.
+- **Exact-head evaluation:** Paginate GitHub responses completely (`Link` headers). Update previously `PENDING` reviews once submitted. Ignore bystanders and reviews on older SHAs. Fail closed if the remote PR head diverges from the task's latest pushed candidate SHA.
+- **Repair semantics (`CHANGES_REQUESTED`):** Deduplicated by `(sha, review_id)`. The new `CodeJob` starts from `reviewed_sha` (requiring a new descendant of `reviewed_sha`) and receives the original task acceptance items alongside bounded body and inline comments from that triggering review only. If a repair `CodeJob` fails locally, the task terminates in `failed` rather than looping silently.
+- **Decision semantics (`COMMENTED`-only):** When external review on the exact head finishes as `COMMENTED`-only, Usine preserves the original `COMMENTED` fact, transitions to `awaiting_decision`, and wakes the responsible AI orchestrator once per `(sha, review_id)` via `NotifyJob` with bounded review feedback, local check results, and current head facts (failing closed if orchestrator wakeup is unconfigured or fails). Decisions submitted through `usine task decide` apply only to their exact `(sha, review_id)`. A `merge` decision enforces merge authorization, selected CI, exact head, registered base branch, and repository rulesets without requiring a separate GitHub `APPROVED` review. Any newer unresolved trusted `CHANGES_REQUESTED` on the same head overrides an earlier `merge` decision.
+
+---
+
+## 6. R2 Campaign coordination
+
+Campaigns extend the same daemon, reconciler, and `NotifyJob`/CLI decision boundary without introducing a second orchestrator:
+
+- **Immutable Goal & dependencies:** Verify the host publication anchor, publish an immutable Goal with a DAG of `Task` proposals, and enforce repository, delivery, and merge authority without hidden quotas.
+- **Deterministic progression:** When a `Task` reaches `merged`, the reconciler releases dependent downstream `Task`s in the same or other repositories; `reviewed_pr` can release cross-repository dependents.
+- **AI orchestrator assessment & correction:** When frontier tasks settle or a checkpoint fires, the reconciler dispatches a deduplicated `NotifyJob` with exact-SHA delivery and check evidence. The Campaign reaches `accepted` only when the orchestrator's assessment and deterministic evidence checks agree; corrective `Task` proposals are validated against the original Goal's scope and authority before admission.
+- **Abandonment:** Immediately records terminal `abandoned`, blocks new work and merges, cancels active tasks, and removes their active VMs via `msb rm -f`.
+
+---
+
+## 7. Explicit non-goals
+
+- No built-in AI code reviewer, model SDK matrix, offline evaluation harness, or telemetry subsystem.
+- No `herdr-core` (`hc`) worker execution layer or PTY state parsing.
+- No long-lived VMs held open across PR review rounds.
+- No TCP HTTP server, webhooks, or web dashboard in R1.
+- No event-sourcing replay engine or legacy TypeScript database migration.
+- No arbitrary hidden task/repair/time quotas.
