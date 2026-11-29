@@ -18,12 +18,7 @@ export default defineConfig({
       correctness: "error",
       suspicious: "warn",
     },
-    // External target templates are type-aware checked in their generated projects.
-    ignorePatterns: [
-      ...repositoryState,
-      "evaluations/475/controls/**",
-      "evaluations/475/fixture/**",
-    ],
+    ignorePatterns: [...repositoryState],
     options: {
       typeAware: true,
       typeCheck: true,

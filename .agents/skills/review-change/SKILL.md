@@ -1,6 +1,6 @@
 ---
 name: review-change
-description: Use in a fresh context before accepting a change for an Usine PR.
+description: Use when an independent review of a Usine PR is requested.
 ---
 
 # Review change

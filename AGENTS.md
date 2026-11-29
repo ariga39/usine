@@ -2,22 +2,6 @@
 
 ## Project
 
-Usine is a local coordinator and CLI that moves an authorized development Task
-through isolated implementation, project checks, independent exact-SHA review,
-and credential-scoped GitHub delivery. Durable facts—not agent prose, hooks, or
-process state—decide lifecycle and completion.
-
-The active implementation is the Rust v2 R1-2 slice in [`src/`](src/): one
-`usine` binary with its own SQLite database. It registers and views
-Repositories, admits and views Tasks, validates full lowercase commit SHAs,
-holds one writer lease per Repository, and runs one isolated Implementer
-activation. An activation prepares a detached worktree and read-only
-task brief, starts a host-selected native CLI through `hc`, observes only the
-terminal state, freezes a clean descendant commit as the exact Candidate SHA,
-runs host checks in a separate exact-SHA checkout, and reclaims the terminal.
-The TypeScript tree under `apps/` and `packages/` is reference for later slices;
-the Rust binary never opens its `usine.sqlite` database.
-
 GitHub Issues define the Rust design and authorize individual outcomes.
 Repo skills under `.agents/skills/` provide working methods.
 
@@ -29,9 +13,7 @@ observable outcome before editing. Repeat after compaction, handoff,
 worktree/Issue changes, or user direction corrections. Repository and GitHub
 facts override summaries and agent claims.
 
-One outcome owns one Issue, isolated branch/worktree, and coherent PR. Place
-linked worktrees outside every existing package workspace so the parent
-workspace cannot capture tool or dependency resolution. Use
+One outcome owns one Issue, isolated branch/worktree, and coherent PR. Use
 [write-behavior-task](.agents/skills/write-behavior-task/SKILL.md) to frame work
 by observable behavior, authority, evidence, and stopping condition—not by file,
 function, or layer checklists. The outcome owner may revise every internal layer
@@ -56,11 +38,7 @@ repository work directly and does not launch another implementer or reviewer
 unless the primary explicitly delegates orchestration authority.
 
 Repository product-code implementation uses a fresh worker in an isolated
-writable workspace. Exact-SHA review uses a fresh context with a read-only
-candidate and no implementer chat. These are repository-development isolation
-rules, not Usine product runtime rules: product Coding Session remains defined by
-the relevant Rust Issue. Herdr lifecycle state and agent prose are evidence, never
-completion authority.
+writable workspace.
 
 Continue through the authorized stopping condition; a plan, local commit, green
 subset, status report, or tool-success message is not completion. Decide
@@ -68,36 +46,18 @@ reversible implementation details without asking. Stop only for missing product
 intent or authority, unavailable required input, an irreversible external
 choice, or verified acceptance.
 
-Keep one writer per repository, isolated workspaces, immutable candidate SHAs,
-independent exact-SHA evidence, and credential separation. Never put secrets,
+Keep one writer per repository and separate delivery credentials from implementation work.
+Never put secrets,
 private keys, transcripts, usernames, hostnames, local absolute paths, or other
 machine-specific/private data in committed or GitHub-facing surfaces.
 
 ## Avoiding over-engineering
 
-- Match defenses to the local coordinator's threat model. Protect Forge
-  credentials, the single-writer lease, exact-SHA evidence, independent host
-  checks, and explicit merge authorization. Keep ordinary configuration reads
-  and diagnostic archives simple. A debug log needs a recovery protocol only if
-  a documented contract depends on recovering it.
-- Reuse the system that owns each capability. For work using `herdr-core`, use
-  its terminal lifecycle and operator view. For work using `compte-rendu`,
-  consume its native GitHub review evidence. Keep task state and merge authority
-  in Usine. Duplicating a sandbox, private CLI protocol, reviewer, or dashboard
-  requires a concrete gap in the owning system.
-- Reuse the
-  schema, cancellation model, and error format at the boundary being changed.
-  Before adding a dependency, identify the code it replaces and weigh that saving
-  against the integration and upgrade cost.
-- During v0.x, honor promised compatibility and preserve durable evidence. For an
-  authorized format cutover, prefer a backed-up, verified offline conversion and
-  a new migration baseline. Retire obsolete decoders and aliases once supported
-  data has moved.
-- Build new offline evaluations, benchmarks, telemetry exports, and third-party
-  bridges as tools that consume the public CLI or HTTP interface. Give each durable fact one authoritative representation
-  so reporting can read it directly.
-- Build only the tables and states the current slice calls. Do not reserve later
-  Roles, gates, Campaign facts, or recovery machinery without a caller.
+- Match defenses to concrete risks in the active Issue.
+- Reuse existing capabilities. Before adding a dependency, identify the code it
+  replaces and weigh that saving against integration and upgrade costs.
+- Add tables, states and recovery mechanisms only when the current behavior
+  requires them.
 - Keep single-caller modules with their owner. Extract a crate when a dependency
   or credential boundary requires one. Separate pure decisions from persistence
   where that makes each easier to change.
@@ -117,14 +77,7 @@ cargo test --locked
 cargo build --release
 ```
 
-`.github/workflows/verify.yml` keeps the existing `Verify` check name and runs
-`cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and
-`cargo test --locked` on every pull request. `cargo build --release` is the local
-binary build. The TypeScript tree is reference only; its pnpm/Vite+ checks are
-not part of the default CI path.
-
 Use [codebase-design](.agents/skills/codebase-design/SKILL.md) for boundaries and
 ownership, [find-simplifications](.agents/skills/find-simplifications/SKILL.md)
-for deletion or replacement, [prose-standard](.agents/skills/prose-standard/SKILL.md)
-for visible text, and [review-change](.agents/skills/review-change/SKILL.md) in a
-fresh context before acceptance.
+for deletion or replacement, and [prose-standard](.agents/skills/prose-standard/SKILL.md)
+for visible text.
