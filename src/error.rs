@@ -25,7 +25,7 @@ pub enum Error {
     Clock(std::time::SystemTimeError),
     ClockRange,
     StateDirectoryUnavailable,
-    LegacyDatabasePath(PathBuf),
+    DatabaseLeafSymlink(PathBuf),
     UnrecognizedDatabase(PathBuf),
     DatabaseVersion {
         path: PathBuf,
@@ -60,7 +60,7 @@ impl Error {
             Self::CorruptState(_) => "corrupt_state",
             Self::Clock(_) | Self::ClockRange => "clock_error",
             Self::StateDirectoryUnavailable => "state_directory_unavailable",
-            Self::LegacyDatabasePath(_) => "legacy_database_path",
+            Self::DatabaseLeafSymlink(_) => "database_leaf_symlink",
             Self::UnrecognizedDatabase(_) => "unrecognized_database",
             Self::DatabaseVersion { .. } => "database_version",
             Self::InvalidRegistration(_) => "invalid_registration",
@@ -99,16 +99,16 @@ impl fmt::Display for Error {
             ),
             Self::StateDirectoryUnavailable => write!(
                 formatter,
-                "set HOME or XDG_STATE_HOME, or pass --db, to select the Rust state database"
+                "set HOME or XDG_STATE_HOME, or pass --state-dir, to select the Rust state directory"
             ),
-            Self::LegacyDatabasePath(path) => write!(
+            Self::DatabaseLeafSymlink(path) => write!(
                 formatter,
-                "{} is the TypeScript database name; choose a separate Rust database path",
+                "{} is a symlink; the fixed Rust v2 database leaf must not be a symlink",
                 path.display()
             ),
             Self::UnrecognizedDatabase(path) => write!(
                 formatter,
-                "{} is not an owned Rust v2 database; choose a new database path",
+                "{} is not a compatible Rust v2 database; choose another state directory",
                 path.display()
             ),
             Self::DatabaseVersion { path, found } => write!(

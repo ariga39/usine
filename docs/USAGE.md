@@ -14,37 +14,31 @@ cargo build --release
 The Rust package is a single binary crate. The TypeScript tree remains as
 reference only and is not opened or migrated by this binary.
 
-## Database isolation
+## State directory and database
 
-The Rust database is a different file from the TypeScript `usine.sqlite`:
+Rust uses the fixed file `<state-dir>/usine-v2.sqlite3`:
 
-| Selection | Path |
+| Selection | State directory |
 |---|---|
-| `--db <path>` | The explicit path. |
-| `USINE_V2_DB` | The environment value. |
-| Default | `$XDG_STATE_HOME/usine-v2/usine-v2.sqlite3`, or `$HOME/.local/state/usine-v2/usine-v2.sqlite3`. |
+| `--state-dir <path>` | The explicit directory. |
+| `USINE_STATE_DIR` | The environment directory. |
+| Default | `$XDG_STATE_HOME/usine`, or `$HOME/.local/state/usine`. |
 
-`usine.sqlite` is rejected with `legacy_database_path` before the file is
-opened, including a symlink whose target resolves to that file name. A symlink
-with a missing target is rejected with `io_error` rather than followed. A new
-database path may be absent; only a symlink with a missing target is refused.
-`USINE_STATE_DIR` is not read.
+The TypeScript `usine.sqlite` beside the fixed file is never opened. There is no
+option to select an arbitrary database file. The fixed leaf is rejected with
+`database_leaf_symlink` if it is a symlink, including a dangling symlink.
 
-A Rust v2 database carries the SQLite `application_id` `0x55534E45`. The binary
-checks the SQLite magic and that header marker before opening SQLite, so a
-foreign or unmarked WIP file is rejected with `unrecognized_database` without
-SQLite recovery or writes. Recreate a database created before this marker; no
-WIP migration is provided. An owned v2 file is opened read-write so SQLite can
-resolve its own hot journal; its schema version and tables are then verified.
-`database_version` rejects a newer owned schema. A rejected foreign, legacy, or
-unmarked file keeps its bytes and journal mode; the binary does not change
-journal mode. An owned v2 file, including one with a newer schema, is opened
-read-write first so SQLite can recover its own hot journal.
+One SQLite connection and an immediate transaction own initialization. A foreign
+or WIP schema at the fixed leaf is rejected with `unrecognized_database`; a newer
+schema is rejected with `database_version`. An owned v2 file is opened normally,
+so SQLite resolves its own hot journal before the schema is verified. The
+TypeScript file beside it is not opened, so its bytes and journal mode remain
+untouched. The binary does not change journal mode.
 
-Use a separate database for experiments:
+Use a separate state directory for experiments:
 
 ```sh
-export USINE_V2_DB="$PWD/.tmp/usine-v2.sqlite3"
+export USINE_STATE_DIR="$PWD/.tmp/usine-v2-state"
 ```
 
 ## Register a Repository
@@ -136,9 +130,10 @@ when `--json` is present; they are not JSON command results.
 | `repository_busy` | Another Task holds the Repository writer lease. |
 | `task_not_found` | The Task identifier is unknown. |
 | `task_conflict` | The Task identifier exists with a different contract. |
-| `legacy_database_path` | The selected path is the TypeScript database file name. |
-| `unrecognized_database` | The file is not an owned Rust v2 database. |
+| `database_leaf_symlink` | The fixed `usine-v2.sqlite3` leaf is a symlink. |
+| `unrecognized_database` | The fixed leaf has a foreign or WIP schema. |
 | `database_version` | The schema version is newer than this binary supports. |
+| `state_directory_unavailable` | No state directory is available from `--state-dir`, `USINE_STATE_DIR`, `XDG_STATE_HOME`, or `HOME`. |
 | `io_error` | A file or directory operation failed. |
 | `database_error` | SQLite reported a failure. |
 | `corrupt_state` | Persisted rows do not match the stored contract. |
@@ -147,11 +142,12 @@ when `--json` is present; they are not JSON command results.
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
 The test suite covers registration and views, Task admission and views, exact
 SHA rejection, same-Repository lease rejection, idempotent resubmission,
-concurrent admission by multiple threads, and separation from an existing
-TypeScript database. CI runs the same commands on every pull request.
+concurrent admission by multiple connections in one process, adjacent legacy
+database isolation, schema rejection, and v2 hot-journal recovery. CI runs the
+same commands on every pull request.

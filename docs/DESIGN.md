@@ -33,16 +33,13 @@ with `task admit` as an alias. `--json` emits the durable object or an error
 object; human output is the default. The full command, schema examples, and
 error codes are in [USAGE](USAGE.md).
 
-The Rust database is a separate file selected by `--db`, `USINE_V2_DB`, or the
-`usine-v2` XDG state directory. The binary refuses the TypeScript
-`usine.sqlite` name, including a symlink whose target is missing or resolves to
-that name, before opening the file. It ignores `USINE_STATE_DIR`. A Rust v2
-database carries a SQLite `application_id`; the binary checks it from the file
-header before opening SQLite, so a foreign or unmarked file is rejected without
-recovery or writes. An owned v2 file is opened read-write so SQLite resolves its
-own hot journal, then its schema version and table set are verified. A rejected
-foreign, legacy, or unmarked file keeps its bytes and journal mode; the binary
-does not change journal mode. The full lowercase 40-character SHA is validated
+The Rust state directory is selected by `--state-dir`, `USINE_STATE_DIR`, or the
+Usine XDG state root. Its fixed leaf is `<state-dir>/usine-v2.sqlite3`; there is
+no arbitrary database path. The TypeScript `usine.sqlite` beside it is never
+opened. A symlink at the fixed leaf is rejected with `database_leaf_symlink`.
+One SQLite connection and an immediate transaction perform initialization,
+reject a foreign or WIP schema and a newer version, and let SQLite recover an
+owned v2 hot journal natively. The full lowercase 40-character SHA is validated
 in Rust before persistence. Lease uniqueness is enforced by an immediate SQLite
 transaction and a unique lease row; neither depends on CLI prose.
 

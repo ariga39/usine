@@ -26,7 +26,7 @@ cargo build --release
 ./target/release/usine --help
 ```
 
-Follow [`docs/USAGE.md`](docs/USAGE.md) for database selection, Repository
+Follow [`docs/USAGE.md`](docs/USAGE.md) for state-directory selection, Repository
 registration, Task admission, JSON output, and error codes.
 
 Verification:

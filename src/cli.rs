@@ -21,9 +21,9 @@ use crate::store;
     about = "Usine local delivery coordinator (Rust v2, R1-1 slice)"
 )]
 pub struct Cli {
-    /// Rust state database path. Never the TypeScript usine.sqlite file.
+    /// State directory containing the fixed usine-v2.sqlite3 file.
     #[arg(long, global = true, value_name = "PATH")]
-    pub db: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
 
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
@@ -111,8 +111,8 @@ pub fn run(cli: Cli) -> ExitCode {
 }
 
 fn execute(cli: &Cli) -> Result<String> {
-    let database_path = db::resolve_database_path(cli.db.clone(), |name| std::env::var_os(name))?;
-    let mut connection = db::open(&database_path)?;
+    let state_dir = db::resolve_state_dir(cli.state_dir.clone(), |name| std::env::var_os(name))?;
+    let mut connection = db::open(&state_dir)?;
 
     match &cli.command {
         Command::Repository { command } => match command {

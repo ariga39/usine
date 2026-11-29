@@ -12,6 +12,7 @@ const OTHER_SHA: &str = "89abcdef0123456789abcdef0123456789abcdef";
 
 struct Harness {
     temporary: TempDir,
+    state_dir: PathBuf,
     database: PathBuf,
     repositories: PathBuf,
 }
@@ -19,11 +20,14 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let temporary = TempDir::new().expect("temp dir");
-        let database = temporary.path().join("state/usine-v2/usine-v2.sqlite3");
+        let state_dir = temporary.path().join("state");
+        let database = usine::db::database_path(&state_dir);
         let repositories = temporary.path().join("repos");
+        fs::create_dir_all(&state_dir).expect("state directory");
         fs::create_dir_all(&repositories).expect("repository root");
         Self {
             temporary,
+            state_dir,
             database,
             repositories,
         }
@@ -47,7 +51,7 @@ impl Harness {
 
     fn cli(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_usine"));
-        command.arg("--db").arg(&self.database);
+        command.arg("--state-dir").arg(&self.state_dir);
         command
     }
 
@@ -111,6 +115,24 @@ fn journal_mode(path: &Path) -> String {
     connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .expect("journal mode")
+}
+
+fn create_legacy_database(path: &Path, wal: bool) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("legacy parent");
+    }
+    let connection = Connection::open(path).expect("legacy database");
+    if wal {
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .expect("legacy journal mode");
+    }
+    connection
+        .execute_batch(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY);\
+             INSERT INTO tasks (id) VALUES ('legacy-task');",
+        )
+        .expect("legacy schema");
 }
 
 fn contract(repository_id: &str, task_id: &str, base_sha: &str) -> Value {
@@ -244,97 +266,86 @@ fn rejects_unknown_repositories_and_invalid_registrations() {
 }
 
 #[test]
-fn keeps_the_typescript_database_untouched_and_uses_a_separate_default_file() {
+fn keeps_a_legacy_database_beside_the_fixed_explicit_state_file_untouched() {
     let harness = Harness::new();
-    let legacy_directory = harness.root().join("legacy-state");
-    fs::create_dir_all(&legacy_directory).expect("legacy state");
-    let legacy_database = legacy_directory.join("usine.sqlite");
-    {
-        let connection = Connection::open(&legacy_database).expect("legacy database");
-        connection
-            .execute_batch(
-                "CREATE TABLE tasks (id TEXT PRIMARY KEY);\
-                 INSERT INTO tasks (id) VALUES ('legacy-task');",
-            )
-            .expect("legacy schema");
-    }
-    let legacy_before = fs::read(&legacy_database).expect("legacy bytes");
-    let legacy_mode = journal_mode(&legacy_database);
-    let state_home = harness.root().join("xdg-state");
+    let legacy = harness.state_dir.join("usine.sqlite");
+    create_legacy_database(&legacy, true);
+    let legacy_before = fs::read(&legacy).expect("legacy bytes");
+    let legacy_mode = journal_mode(&legacy);
 
-    let list = Command::new(env!("CARGO_BIN_EXE_usine"))
-        .env("XDG_STATE_HOME", &state_home)
-        .env("USINE_STATE_DIR", &legacy_directory)
-        .env_remove("USINE_V2_DB")
-        .args(["--json", "repository", "list"])
-        .output()
-        .expect("run usine");
+    let list = harness.run(&["--json", "repository", "list"]);
     assert_success(&list);
     assert_eq!(stdout_json(&list), json!([]));
 
-    let rust_database = state_home.join("usine-v2/usine-v2.sqlite3");
-    assert!(rust_database.is_file());
-    assert_ne!(rust_database, legacy_database);
+    assert!(harness.database.is_file());
+    assert_ne!(harness.database, legacy);
     assert_eq!(
-        fs::read(&legacy_database).expect("legacy bytes after"),
+        fs::read(&legacy).expect("legacy bytes after"),
         legacy_before
     );
+    assert_eq!(journal_mode(&legacy), legacy_mode);
+}
 
-    let explicit_legacy = Command::new(env!("CARGO_BIN_EXE_usine"))
-        .arg("--db")
-        .arg(&legacy_database)
-        .args(["repository", "list"])
+#[test]
+fn keeps_a_legacy_database_beside_the_fixed_default_state_file_untouched() {
+    let temporary = TempDir::new().expect("temp dir");
+    let xdg_state_home = temporary.path().join("xdg-state");
+    let state_dir = xdg_state_home.join("usine");
+    let legacy = state_dir.join("usine.sqlite");
+    create_legacy_database(&legacy, true);
+    let legacy_before = fs::read(&legacy).expect("legacy bytes");
+    let legacy_mode = journal_mode(&legacy);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
+        .env("XDG_STATE_HOME", &xdg_state_home)
+        .env_remove("USINE_STATE_DIR")
+        .args(["--json", "repository", "list"])
         .output()
         .expect("run usine");
-    assert_failure_code(&explicit_legacy, "legacy_database_path");
+    assert_success(&output);
+    assert_eq!(stdout_json(&output), json!([]));
+
+    let fixed = state_dir.join(usine::db::DATABASE_FILE);
+    assert!(fixed.is_file());
     assert_eq!(
-        fs::read(&legacy_database).expect("legacy bytes after refusal"),
+        fs::read(&legacy).expect("legacy bytes after"),
         legacy_before
     );
-    assert_eq!(journal_mode(&legacy_database), legacy_mode);
+    assert_eq!(journal_mode(&legacy), legacy_mode);
+}
+
+#[test]
+fn state_directory_environment_selects_the_fixed_file() {
+    let temporary = TempDir::new().expect("temp dir");
+    let state_dir = temporary.path().join("environment-state");
+    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
+        .env("USINE_STATE_DIR", &state_dir)
+        .env_remove("XDG_STATE_HOME")
+        .args(["--json", "repository", "list"])
+        .output()
+        .expect("run usine");
+    assert_success(&output);
+    assert!(state_dir.join(usine::db::DATABASE_FILE).is_file());
 }
 
 #[cfg(unix)]
 #[test]
-fn refuses_a_symlink_alias_to_the_legacy_database_without_modifying_it() {
+fn refuses_a_symlink_at_the_fixed_database_leaf() {
     let harness = Harness::new();
-    let legacy_directory = harness.root().join("legacy-state");
-    fs::create_dir_all(&legacy_directory).expect("legacy state");
-    let legacy_database = legacy_directory.join("usine.sqlite");
-    {
-        let connection = Connection::open(&legacy_database).expect("legacy database");
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
-            .expect("legacy journal mode");
-        connection
-            .execute_batch(
-                "CREATE TABLE tasks (id TEXT PRIMARY KEY);\
-                 INSERT INTO tasks (id) VALUES ('legacy-task');",
-            )
-            .expect("legacy schema");
-    }
-    let legacy_before = fs::read(&legacy_database).expect("legacy bytes");
-    let legacy_mode = journal_mode(&legacy_database);
-    assert_eq!(legacy_mode, "wal");
+    let target = harness.root().join("other.sqlite3");
+    fs::write(&target, b"other-bytes").expect("target bytes");
+    let target_before = fs::read(&target).expect("target bytes");
+    std::os::unix::fs::symlink(&target, &harness.database).expect("database symlink");
 
-    let alias = harness.root().join("alias.sqlite3");
-    std::os::unix::fs::symlink(Path::new("legacy-state/usine.sqlite"), &alias)
-        .expect("legacy symlink");
-    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
-        .arg("--db")
-        .arg(&alias)
-        .args(["repository", "list"])
-        .output()
-        .expect("run usine");
-    assert_failure_code(&output, "legacy_database_path");
+    let output = harness.run(&["repository", "list"]);
+    assert_failure_code(&output, "database_leaf_symlink");
     assert_eq!(
-        fs::read(&legacy_database).expect("legacy bytes after refusal"),
-        legacy_before
+        fs::read(&target).expect("target bytes after"),
+        target_before
     );
-    assert_eq!(journal_mode(&legacy_database), legacy_mode);
     assert!(
-        fs::symlink_metadata(&alias)
-            .expect("alias metadata")
+        fs::symlink_metadata(&harness.database)
+            .expect("leaf metadata")
             .file_type()
             .is_symlink()
     );
@@ -342,28 +353,16 @@ fn refuses_a_symlink_alias_to_the_legacy_database_without_modifying_it() {
 
 #[cfg(unix)]
 #[test]
-fn refuses_a_dangling_database_symlink_without_creating_its_target() {
+fn refuses_a_dangling_symlink_at_the_fixed_database_leaf() {
     let harness = Harness::new();
-    let target = harness.root().join("missing/usine-v2.sqlite3");
-    let alias = harness.root().join("dangling.sqlite3");
-    std::os::unix::fs::symlink(Path::new("missing/usine-v2.sqlite3"), &alias)
-        .expect("dangling symlink");
+    let target = harness.state_dir.join("missing/usine-v2.sqlite3");
+    std::os::unix::fs::symlink(Path::new("missing/usine-v2.sqlite3"), &harness.database)
+        .expect("dangling database symlink");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
-        .arg("--db")
-        .arg(&alias)
-        .args(["repository", "list"])
-        .output()
-        .expect("run usine");
-    assert_failure_code(&output, "io_error");
+    let output = harness.run(&["repository", "list"]);
+    assert_failure_code(&output, "database_leaf_symlink");
     assert!(!target.exists());
     assert!(!target.parent().expect("target parent").exists());
-    assert!(
-        fs::symlink_metadata(&alias)
-            .expect("alias metadata")
-            .file_type()
-            .is_symlink()
-    );
 }
 
 #[test]
@@ -383,7 +382,6 @@ fn clap_parse_errors_are_not_json() {
 #[test]
 fn refuses_a_database_owned_by_another_schema() {
     let harness = Harness::new();
-    fs::create_dir_all(harness.database.parent().unwrap()).expect("database parent");
     {
         let connection = Connection::open(&harness.database).expect("foreign database");
         connection
@@ -404,14 +402,16 @@ fn refuses_a_database_owned_by_another_schema() {
 }
 
 #[test]
-fn refuses_an_unmarked_wip_database() {
+fn refuses_a_versioned_wip_schema() {
     let harness = Harness::new();
-    assert_success(&harness.run(&["repository", "list"]));
     {
         let connection = Connection::open(&harness.database).expect("wip database");
         connection
-            .pragma_update(None, "application_id", 0)
-            .expect("clear application id");
+            .execute_batch(
+                "PRAGMA user_version = 1;\
+                 CREATE TABLE repositories (id TEXT);",
+            )
+            .expect("wip schema");
     }
     let bytes_before = fs::read(&harness.database).expect("wip bytes");
     let mode_before = journal_mode(&harness.database);
@@ -420,6 +420,27 @@ fn refuses_an_unmarked_wip_database() {
     assert_failure_code(&output, "unrecognized_database");
     assert_eq!(
         fs::read(&harness.database).expect("wip bytes after refusal"),
+        bytes_before
+    );
+    assert_eq!(journal_mode(&harness.database), mode_before);
+}
+
+#[test]
+fn refuses_a_newer_schema_version() {
+    let harness = Harness::new();
+    {
+        let connection = Connection::open(&harness.database).expect("newer database");
+        connection
+            .pragma_update(None, "user_version", 2)
+            .expect("newer schema version");
+    }
+    let bytes_before = fs::read(&harness.database).expect("newer bytes");
+    let mode_before = journal_mode(&harness.database);
+
+    let output = harness.run(&["repository", "list"]);
+    assert_failure_code(&output, "database_version");
+    assert_eq!(
+        fs::read(&harness.database).expect("newer bytes after refusal"),
         bytes_before
     );
     assert_eq!(journal_mode(&harness.database), mode_before);
@@ -492,44 +513,18 @@ fn recovers_an_owned_database_after_an_interrupted_write() {
 }
 
 #[test]
-fn usine_v2_db_selects_the_database_and_refuses_the_legacy_environment_value() {
-    let harness = Harness::new();
-    let selected = harness.root().join("selected/usine-v2.sqlite3");
-    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
-        .env("USINE_V2_DB", &selected)
-        .env_remove("XDG_STATE_HOME")
-        .args(["--json", "repository", "list"])
-        .output()
-        .expect("run usine");
-    assert_success(&output);
-    assert!(selected.is_file());
-
-    let legacy = harness.root().join("legacy/usine.sqlite");
-    fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("legacy directory");
-    fs::write(&legacy, b"legacy-bytes").expect("legacy bytes");
-    let before = fs::read(&legacy).expect("legacy bytes");
-    let output = Command::new(env!("CARGO_BIN_EXE_usine"))
-        .env("USINE_V2_DB", &legacy)
-        .args(["repository", "list"])
-        .output()
-        .expect("run usine");
-    assert_failure_code(&output, "legacy_database_path");
-    assert_eq!(fs::read(&legacy).expect("legacy bytes after"), before);
-}
-
-#[test]
 fn concurrent_first_opens_initialize_one_schema() {
     const CONTENDERS: usize = 8;
     let harness = Harness::new();
-    let path = harness.database.clone();
+    let state_dir = harness.state_dir.clone();
     let barrier = Arc::new(Barrier::new(CONTENDERS));
     let mut workers = Vec::new();
     for _ in 0..CONTENDERS {
-        let path = path.clone();
+        let state_dir = state_dir.clone();
         let barrier = Arc::clone(&barrier);
         workers.push(std::thread::spawn(move || {
             barrier.wait();
-            usine::db::open(&path).map(|connection| {
+            usine::db::open(&state_dir).map(|connection| {
                 let version: i64 = connection
                     .query_row("PRAGMA user_version", [], |row| row.get(0))
                     .expect("schema version");
@@ -546,10 +541,10 @@ fn concurrent_first_opens_initialize_one_schema() {
 fn concurrent_admissions_produce_exactly_one_writer() {
     const CONTENDERS: usize = 8;
     let harness = Harness::new();
-    let path = harness.database.clone();
+    let state_dir = harness.state_dir.clone();
     let repository = harness.repository_path("alpha");
     {
-        let mut connection = usine::db::open(&path).expect("database");
+        let mut connection = usine::db::open(&state_dir).expect("database");
         let registration = usine::model::RegistrationInput {
             id: "alpha".to_owned(),
             path: repository.to_str().expect("utf-8").to_owned(),
@@ -563,7 +558,7 @@ fn concurrent_admissions_produce_exactly_one_writer() {
     let barrier = Arc::new(Barrier::new(CONTENDERS));
     let mut workers = Vec::new();
     for index in 0..CONTENDERS {
-        let path = path.clone();
+        let state_dir = state_dir.clone();
         let barrier = Arc::clone(&barrier);
         workers.push(std::thread::spawn(move || {
             let contract = usine::model::TaskContract {
@@ -574,7 +569,7 @@ fn concurrent_admissions_produce_exactly_one_writer() {
                 acceptance: vec!["The build passes".to_owned()],
                 non_goals: Vec::new(),
             };
-            let mut connection = usine::db::open(&path).expect("database");
+            let mut connection = usine::db::open(&state_dir).expect("database");
             barrier.wait();
             usine::store::admit_task(&mut connection, &contract).map(|outcome| outcome.task.task.id)
         }));
@@ -594,7 +589,7 @@ fn concurrent_admissions_produce_exactly_one_writer() {
     assert_eq!(winners.len(), 1, "exactly one writer must win");
     assert_eq!(busy, CONTENDERS - 1);
 
-    let connection = usine::db::open(&path).expect("database");
+    let connection = usine::db::open(&state_dir).expect("database");
     let tasks = usine::store::list_tasks(&connection).expect("tasks");
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].task.id, winners[0]);
