@@ -79,9 +79,9 @@ pub fn remove_worktree(repository: &Path, worktree: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Pin a candidate under a task-specific ref so its commit survives worktree cleanup.
-pub fn pin_candidate(repository: &Path, task_id: &str, sha: &str) -> Result<()> {
-    let reference = format!("refs/usine/candidates/{task_id}");
+/// Pin a candidate by its immutable SHA so its commit survives worktree cleanup.
+pub fn pin_candidate(repository: &Path, sha: &str) -> Result<()> {
+    let reference = format!("refs/usine/candidates/{sha}");
     run_git(repository, &["update-ref", &reference, sha])?;
     Ok(())
 }

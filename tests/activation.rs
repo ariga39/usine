@@ -91,14 +91,20 @@ if command == "run":
         "cwd": cwd,
     }
     save(record)
+    if os.environ.get("FAKE_HC_RUN_AMBIGUOUS"):
+        sys.stderr.write(json.dumps({"error": {"kind": "transport", "message": "uncertain"}}))
+        sys.exit(1)
     print(json.dumps(record))
     sys.exit(0)
 
 if command == "get":
     name = args[1]
     if not os.path.exists(path(name)):
-        sys.stderr.write("no terminal\n")
-        sys.exit(1)
+        sys.stderr.write(json.dumps({"error": {"kind": "not_found", "message": "missing"}}))
+        sys.exit(3)
+    if os.environ.get("FAKE_HC_GET_TRANSPORT"):
+        sys.stderr.write(json.dumps({"error": {"kind": "transport", "message": "unavailable"}}))
+        sys.exit(3)
     if os.environ.get("FAKE_HC_GET_INVALID"):
         print("not-json")
         sys.exit(0)
@@ -390,10 +396,10 @@ impl Fixture {
             .collect()
     }
 
-    fn candidate(&self, repository: &Path, task_id: &str) -> String {
+    fn candidate(&self, repository: &Path, sha: &str) -> String {
         git_text(
             repository,
-            &["rev-parse", &format!("refs/usine/candidates/{task_id}")],
+            &["rev-parse", &format!("refs/usine/candidates/{sha}")],
         )
     }
 
@@ -504,7 +510,7 @@ git commit -q -m 'worker commit'
     assert_eq!(activation["state"].as_str(), Some("accepted"));
     let candidate = activation["candidateSha"].as_str().expect("candidate");
     assert_ne!(candidate, base);
-    assert_eq!(fixture.candidate(&repository, "task-valid"), candidate);
+    assert_eq!(fixture.candidate(&repository, candidate), candidate);
 
     let checks = activation["checks"].as_array().expect("checks");
     assert_eq!(checks.len(), 2);
@@ -811,7 +817,10 @@ fn allows_the_final_check_to_leave_tracked_changes() {
         .expect("tracked changes");
     assert!(changes.contains("README.md"), "{activation}");
     assert_eq!(
-        fixture.candidate(&repository, "task-final-change"),
+        fixture.candidate(
+            &repository,
+            activation["candidateSha"].as_str().expect("candidate")
+        ),
         activation["candidateSha"].as_str().expect("candidate")
     );
     assert_eq!(
@@ -1224,7 +1233,11 @@ fn resolves_a_relative_state_directory_before_using_git_and_hc() {
 
 #[test]
 fn hc_get_failures_never_remove_a_terminal() {
-    for mode in ["FAKE_HC_GET_INVALID", "FAKE_HC_GET_FOREIGN"] {
+    for mode in [
+        "FAKE_HC_GET_INVALID",
+        "FAKE_HC_GET_FOREIGN",
+        "FAKE_HC_GET_TRANSPORT",
+    ] {
         let fixture = Fixture::new();
         fixture.codex("cd \"$cd_path\"\nprintf ok > worker.txt\ngit add worker.txt\ngit commit -q -m worker\n");
         let (repository, base) = fixture.repository();
@@ -1489,4 +1502,123 @@ fn cancellation_kills_a_long_running_host_check_process_group() {
         "submit",
         &fixture.task("task-after-check-cancel", &base, json!([])),
     ]));
+}
+
+#[test]
+fn pins_candidates_for_task_ids_that_are_not_git_ref_components() {
+    let fixture = Fixture::new();
+    fixture.codex(
+        "cd \"$cd_path\"\nprintf ok > worker.txt\ngit add worker.txt\ngit commit -q -m worker\n",
+    );
+    let (repository, base) = fixture.repository();
+    fixture.register(&repository);
+    fixture.configure("printf project", &[]);
+
+    for task_id in ["task.lock", "task..1"] {
+        fixture.usine(&["task", "submit", &fixture.task(task_id, &base, json!([]))]);
+        let activation = success(fixture.activate(task_id, None));
+        assert_eq!(activation["state"].as_str(), Some("accepted"), "{task_id}");
+        let candidate = activation["candidateSha"].as_str().expect("candidate");
+        assert_eq!(
+            fixture.candidate(&repository, candidate),
+            candidate,
+            "{task_id}"
+        );
+    }
+}
+
+#[test]
+fn settles_an_ambiguous_terminal_start_before_releasing_the_writer() {
+    let fixture = Fixture::new();
+    fixture.codex(
+        "cd \"$cd_path\"\nprintf ok > worker.txt\ngit add worker.txt\ngit commit -q -m worker\n",
+    );
+    let (repository, base) = fixture.repository();
+    fixture.register(&repository);
+    fixture.configure("printf project", &[]);
+    fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-ambiguous-start", &base, json!([])),
+    ]);
+
+    let activation = success(fixture.usine_with_env(
+        &["task", "activate", "task-ambiguous-start"],
+        &[("FAKE_HC_RUN_AMBIGUOUS", "1")],
+    ));
+    assert_eq!(activation["state"].as_str(), Some("failed"));
+    assert_eq!(fixture.hc_records(), Vec::<PathBuf>::new());
+    assert_eq!(
+        fixture.worktrees(&repository),
+        vec![fixture.canonical_text(&repository)]
+    );
+    success(fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-after-ambiguous-start", &base, json!([])),
+    ]));
+}
+
+#[test]
+fn cancel_fails_closed_when_the_owner_dies_during_a_check() {
+    let fixture = Fixture::new();
+    fixture.codex(
+        "cd \"$cd_path\"\nprintf ok > worker.txt\ngit add worker.txt\ngit commit -q -m worker\n",
+    );
+    let (repository, base) = fixture.repository();
+    fixture.register(&repository);
+    let pid_file = fixture.path("check-orphan.pid");
+    fixture.configure(
+        &format!("echo $$ > '{}'; sleep 30", pid_file.display()),
+        &[],
+    );
+    fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-check-orphan", &base, json!([])),
+    ]);
+
+    let mut child = fixture
+        .command()
+        .arg("--state-dir")
+        .arg(&fixture.state)
+        .args(["task", "activate", "task-check-orphan"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn activation");
+    for _ in 0..100 {
+        if pid_file.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let pid = fs::read_to_string(&pid_file).expect("check pid");
+    let pid = pid.trim();
+    child.kill().expect("kill activation owner");
+    child.wait().expect("reap activation owner");
+
+    let error = failure(fixture.usine(&["task", "cancel", "task-check-orphan"]));
+    assert!(error.contains("entered host checks"), "{error}");
+    let activation = task_activation(&fixture, "task-check-orphan");
+    assert_eq!(activation["state"].as_str(), Some("cancelling"));
+    assert_eq!(fixture.hc_records(), Vec::<PathBuf>::new());
+    assert_eq!(fixture.worktrees(&repository).len(), 2);
+    let blocked = failure(fixture.usine(&[
+        "task",
+        "submit",
+        &fixture.task("task-after-check-orphan", &base, json!([])),
+    ]));
+    assert!(
+        blocked.contains("already has active writer task"),
+        "{blocked}"
+    );
+
+    // Test cleanup uses the PID marker it created, not a process group recovered
+    // from SQLite.
+    let _ = Command::new("/bin/kill")
+        .arg("-KILL")
+        .arg("--")
+        .arg(format!("-{pid}"))
+        .output();
 }

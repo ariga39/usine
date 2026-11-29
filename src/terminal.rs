@@ -192,12 +192,10 @@ impl Terminal {
             })?;
         }
         if let Err(error) = self.run_hc(&["rm", &identity.name]) {
-            if !terminal_absent(&error) {
-                warnings.push(format!(
-                    "could not remove terminal '{}': {error}",
-                    identity.name
-                ));
-            }
+            warnings.push(format!(
+                "could not remove terminal '{}': {error}",
+                identity.name
+            ));
         }
         Ok(warnings)
     }
@@ -209,7 +207,17 @@ impl Terminal {
             .output()
             .map_err(|error| Error::Terminal(format!("could not run hc: {error}")))?;
         if !output.status.success() {
-            return Ok(None);
+            return match hc_error_kind(&output) {
+                Some(kind) if kind == "not_found" => Ok(None),
+                Some(kind) => Err(Error::Terminal(format!(
+                    "hc get failed with error kind '{kind}' for terminal '{}'",
+                    identity.name
+                ))),
+                None => Err(Error::Terminal(format!(
+                    "hc get failed for terminal '{}' without a recognized error payload",
+                    identity.name
+                ))),
+            };
         }
         let value: Value = serde_json::from_slice(&output.stdout)
             .map_err(|error| Error::Terminal(format!("invalid hc JSON: {error}")))?;
@@ -277,9 +285,20 @@ fn owns(value: &Value, identity: &TerminalIdentity) -> bool {
         && identity.activation_id > 0
 }
 
-fn terminal_absent(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("not found") || message.contains("no terminal") || message.contains("unknown")
+fn hc_error_kind(output: &std::process::Output) -> Option<String> {
+    for bytes in [&output.stderr, &output.stdout] {
+        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+            continue;
+        };
+        if let Some(kind) = value
+            .get("error")
+            .and_then(|error| error.get("kind"))
+            .and_then(Value::as_str)
+        {
+            return Some(kind.to_owned());
+        }
+    }
+    None
 }
 
 fn stable_hash(path: &Path) -> String {

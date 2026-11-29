@@ -516,6 +516,37 @@ impl Store {
         Ok(())
     }
 
+    pub fn finish_activation_and_release(
+        &mut self,
+        activation_id: i64,
+        task_id: &str,
+        state: &str,
+        failure: Option<&str>,
+    ) -> Result<bool> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = transaction.execute(
+            "UPDATE activations SET state = ?1, failure = ?2
+             WHERE id = ?3 AND state IN (?4, ?5)",
+            params![
+                state,
+                failure,
+                activation_id,
+                activation_state::RUNNING,
+                activation_state::CHECKING
+            ],
+        )?;
+        if changed == 1 {
+            transaction.execute(
+                "DELETE FROM writer_leases WHERE task_id = ?1 AND activation_id = ?2",
+                params![task_id, activation_id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(changed == 1)
+    }
+
     pub fn activation_is_cancelled(&self, activation_id: i64) -> Result<bool> {
         let state = self
             .connection
@@ -705,12 +736,26 @@ struct StoredTask {
 }
 
 fn ensure_lease_activation_column(connection: &Connection) -> Result<()> {
-    let mut statement = connection.prepare("PRAGMA table_info(writer_leases)")?;
+    ensure_column(
+        connection,
+        "writer_leases",
+        "activation_id",
+        "ALTER TABLE writer_leases ADD COLUMN activation_id INTEGER",
+    )
+}
+
+fn ensure_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    migration: &str,
+) -> Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !columns.iter().any(|column| column == "activation_id") {
-        connection.execute_batch("ALTER TABLE writer_leases ADD COLUMN activation_id INTEGER")?;
+    if !columns.iter().any(|existing| existing == column) {
+        connection.execute_batch(migration)?;
     }
     Ok(())
 }

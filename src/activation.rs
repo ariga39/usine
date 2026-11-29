@@ -126,6 +126,7 @@ fn run_activation(
     let terminal = Terminal::default();
     let program = worker_program(&worktree, &brief, launcher, &isolation);
     if let Err(error) = terminal.start(identity, &worktree, &program) {
+        settle_terminal(identity)?;
         let _ = git::remove_worktree(repository_path, &worktree);
         return fail(store, task, activation, error.to_string());
     }
@@ -206,7 +207,7 @@ fn run_activation(
     }
 
     let pinned = store.with_checking_activation(activation.id, || {
-        git::pin_candidate(repository_path, &task.id, &candidate)
+        git::pin_candidate(repository_path, &candidate)
     });
     match pinned {
         Ok(Some(())) => {}
@@ -246,15 +247,12 @@ fn run_activation(
     if cancellation_requested(store, activation)? {
         return finish_cancelled(store, task, activation);
     }
-    match check_failure {
-        None => {
-            store.finish_activation(activation.id, activation_state::ACCEPTED, None)?;
-        }
-        Some(failure) => {
-            store.finish_activation(activation.id, activation_state::FAILED, Some(&failure))?;
-        }
-    }
-    complete_cancellation_or_release(store, task, activation)?;
+    let (state, failure) = match check_failure {
+        None => (activation_state::ACCEPTED, None),
+        Some(failure) => (activation_state::FAILED, Some(failure)),
+    };
+    store.finish_activation_and_release(activation.id, &task.id, state, failure.as_deref())?;
+    store.complete_cancellation(activation.id)?;
     latest(store, task)
 }
 
@@ -512,6 +510,12 @@ fn settle_cancellation(
 }
 
 fn settle_orphan(store: &mut Store, activation: &ActivationRow) -> Result<()> {
+    if activation.candidate_sha.is_some() {
+        return Err(Error::Retained(format!(
+            "activation {} entered host checks before its owner disappeared; refusing to remove its worktree or release its lease without check-process ownership evidence",
+            activation.id
+        )));
+    }
     let repository = store.repository(&activation.repository_id)?;
     let identity = TerminalIdentity::stored(
         activation.terminal_name.clone(),
@@ -578,8 +582,8 @@ fn finish_and_read(
     state: &str,
     failure: Option<&str>,
 ) -> Result<ActivationRecord> {
-    store.finish_activation(activation.id, state, failure)?;
-    complete_cancellation_or_release(store, task, activation)?;
+    store.finish_activation_and_release(activation.id, &task.id, state, failure)?;
+    store.complete_cancellation(activation.id)?;
     latest(store, task)
 }
 
