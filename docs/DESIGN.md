@@ -77,8 +77,11 @@ between commands so later checks cannot consume earlier tracked changes. It then
 removes the checkout. A timed-out check's process group is
 stopped before checkout removal. Failed
 checks leave the Task at `candidate`; passed checks move it to `checked`.
-Activation startup and cancel/cleanup share a real per-task lock; it is not held
-while waiting for the Implementer. Host checks hold the lock and mark the
+A settle that loses the activation-state recheck does not touch the terminal or
+worktree. Failed `hc` cleanup leaves the activation and worktree recoverable;
+only the transition owner removes the worktree after `hc` confirms the terminal
+stopped. Activation startup and cancel/cleanup share a real per-task lock; it is
+not held while waiting for the Implementer. Host checks hold the lock and mark the
 activation `checking`, which prevents a replacement activation while checks run.
 A cancel during checking waits for that check's existing timeout before cleanup;
 there is no in-process cancellation mechanism. Activation transitions are also

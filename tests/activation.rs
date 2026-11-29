@@ -427,6 +427,32 @@ fn workers_and_checks_do_not_discover_host_gh_credentials() {
 }
 
 #[test]
+fn relative_implementer_program_resolves_from_a_relative_path_entry() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "Create the implementation output and commit it.");
+
+    let host_path = std::env::var("PATH").unwrap_or_default();
+    let implementer = serde_json::to_string(&json!({
+        "program": "fake-agent",
+        "args": ["--sandbox", "workspace-write", "--cd", "{worktree}", "{prompt}"]
+    }))
+    .expect("implementer config");
+    let output = harness
+        .command()
+        .current_dir(harness.temporary.path())
+        .env("PATH", format!("bin:{host_path}"))
+        .env("USINE_IMPLEMENTER", implementer)
+        .args(["--json", "task", "activate", "task-1"])
+        .output()
+        .expect("activate");
+    assert_success(&output);
+
+    let settled = harness.run_json(&["--json", "task", "settle", "task-1"]);
+    assert_eq!(settled["status"], "checked");
+}
+
+#[test]
 fn rejects_an_activation_that_makes_no_commit() {
     let harness = Harness::new();
     harness.register("test -f agent-output.txt");
@@ -605,6 +631,50 @@ fn later_checks_do_not_see_tracked_changes_from_an_earlier_check() {
     assert_eq!(task["activation"]["status"], "failed");
     assert_eq!(task["activation"]["error"], "check_modified_candidate");
     harness.run_json(&["--json", "task", "cancel", "task-1"]);
+}
+
+#[test]
+fn stale_settle_and_failed_terminal_cleanup_preserve_the_worktree() {
+    let harness = Harness::new();
+    harness.register("test -f agent-output.txt");
+    harness.submit("task-1", "LEAVE_DIRTY");
+    let activated = harness.run_json(&["--json", "task", "activate", "task-1"]);
+    let worktree = PathBuf::from(
+        activated["activation"]["worktree"]
+            .as_str()
+            .expect("worktree"),
+    );
+    assert!(worktree.join("agent-output.txt").exists());
+    fs::write(harness.hc_state.join("wait-gate"), "wait").expect("wait gate");
+
+    let settle = harness
+        .command()
+        .args(["--json", "task", "settle", "task-1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn settle");
+    wait_until(Duration::from_secs(5), || {
+        harness
+            .activation_state(&harness.terminal("task-1", 1))
+            .join("waiting")
+            .is_file()
+    });
+
+    fs::write(harness.hc_state.join("fail-kill"), "fail").expect("failure marker");
+    let cancel = harness.run(&["--json", "task", "cancel", "task-1"]);
+    assert_failure_code(&cancel, "hc_error");
+    assert!(worktree.join("agent-output.txt").exists());
+
+    fs::write(harness.hc_state.join("wait-release"), "run").expect("release wait");
+    let settled = settle.wait_with_output().expect("settle output");
+    assert_failure_code(&settled, "activation_state_changed");
+    let task = harness.run_json(&["--json", "task", "get", "task-1"]);
+    assert_eq!(task["activation"]["status"], "cancelled");
+    assert!(
+        worktree.join("agent-output.txt").exists(),
+        "stale settle must not remove a dirty worktree"
+    );
 }
 
 #[test]
@@ -956,6 +1026,10 @@ wait)
     echo '{"error":{"kind":"not_found"}}'
     exit 3
   fi
+  : > "$dir/waiting"
+  if [ -f "$state/wait-gate" ]; then
+    while [ ! -f "$state/wait-release" ]; do sleep 0.05; done
+  fi
   if [ ! -f "$dir/finished" ]; then
     echo '{"terminal":"'"$name"'","ended":false,"reason":"timeout","turn":0,"children":[]}'
     exit 0
@@ -969,6 +1043,10 @@ kill)
   if [ ! -d "$dir" ]; then
     echo '{"error":{"kind":"not_found"}}'
     exit 3
+  fi
+  if [ -f "$state/fail-kill" ]; then
+    echo '{"error":{"kind":"unavailable","message":"kill failed"}}'
+    exit 1
   fi
   : > "$dir/finished"
   printf '{"name":"%s","state":"finished"}\n' "$name"

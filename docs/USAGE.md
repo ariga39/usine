@@ -140,10 +140,11 @@ model, provider profile, or fallback. Supply a JSON document in
 
 ```sh
 export USINE_IMPLEMENTER='{
-  "program": "codex",
+  "program": "/path/to/host-provisioned/launcher",
   "args": [
     "exec",
     "-p", "<host-profile>",
+    "-m", "<host-model>",
     "--sandbox", "workspace-write",
     "--cd", "{worktree}",
     "{prompt}"
@@ -151,12 +152,18 @@ export USINE_IMPLEMENTER='{
 }'
 ```
 
-`program` is resolved from `PATH` unless it contains a path separator. Both
-`{worktree}` and `{prompt}` must appear in `args`. The arguments must declare
-`--sandbox workspace-write` (or `-s workspace-write`); a command that selects
-`danger-full-access` or disables the sandbox is refused with
-`implementer_unavailable` before a terminal starts. The profile and model remain
-host configuration and are not recorded by Usine.
+The launcher is host-provisioned. It sets its own filtered `CODEX_HOME` with
+provider and approval settings, and may add the Git common directory with
+`--add-dir "$(git -C "$worktree" rev-parse --git-common-dir)"` so the native
+runtime can commit. Keep `--sandbox workspace-write`.
+
+`program` is resolved from `PATH` unless it contains a path separator; it is
+canonicalized to an absolute path at selection time, so a relative host launcher
+continues to work after `hc` changes working directory. Both `{worktree}` and
+`{prompt}` must appear in `args`. A command that selects `danger-full-access` or
+disables the sandbox is refused with `implementer_unavailable` before a terminal
+starts. The profile and model remain host configuration and are not recorded by
+Usine.
 
 ```sh
 usine task activate task-1
@@ -219,9 +226,12 @@ removed. A passing project check and all acceptance checks move the Task to
 `checked`. Any failing or timed-out check
 leaves it at `candidate` and `task settle` exits with `checks_failed`.
 
-Activation startup and cancel/cleanup share a real per-task lock. The lock is
-held through worktree preparation, `hc` startup, and terminal cleanup, but not
-while waiting for the Implementer. A running host check holds the same lock and
+A settle that loses the activation-state recheck returns without touching the
+terminal or worktree. `hc` cleanup failure leaves the activation and worktree
+recoverable; only the activation transition owner removes the worktree after
+`hc` confirms the terminal stopped. Activation startup and cancel/cleanup share
+a real per-task lock. The lock is held through worktree preparation, `hc`
+startup, and terminal cleanup, but not while waiting for the Implementer. A running host check holds the same lock and
 moves the activation to `checking`; `task activate` is refused while it runs. A `task cancel` started during host
 checking waits for that check's existing timeout before cleanup; Usine adds no
 separate in-process cancellation mechanism.

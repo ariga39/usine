@@ -79,6 +79,15 @@ fn terminal_identity<'a>(
     }
 }
 
+fn stop_then_remove(
+    identity: &herdr::TerminalIdentity<'_>,
+    repository_path: &Path,
+    worktree: &Path,
+) -> Result<()> {
+    herdr::cleanup(identity)?;
+    workspace::cleanup_worktree(repository_path, worktree)
+}
+
 fn implementer_prompt(brief: &Path) -> String {
     format!(
         "Brief: {}\nRead the read-only Task brief and implement it. \
@@ -109,20 +118,21 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
         "{}/{}",
         repository_view.repository.owner, repository_view.repository.name
     );
+    let repository_path = Path::new(&repository_view.repository.path);
     if let Some(prior) = store::latest_activation(connection, task_id)? {
         if activation_is_active(prior.status) {
             return Err(Error::ActivationRunning(task_id.to_owned()));
         }
-        herdr::cleanup(&terminal_identity(
-            &prior.terminal,
-            &state_token,
-            &view.task.repository_id,
-            &repository_identity,
-            task_id,
-            prior.number,
-        ))?;
-        workspace::cleanup_worktree(
-            Path::new(&repository_view.repository.path),
+        stop_then_remove(
+            &terminal_identity(
+                &prior.terminal,
+                &state_token,
+                &view.task.repository_id,
+                &repository_identity,
+                task_id,
+                prior.number,
+            ),
+            repository_path,
             Path::new(&prior.worktree),
         )?;
     }
@@ -170,7 +180,7 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
         &worktree,
         &brief,
     ) {
-        let _ = store::finish_activation(
+        store::finish_activation(
             connection,
             task_id,
             activation.number,
@@ -178,15 +188,23 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
             ActivationStatus::Failed,
             Some(error.code()),
             None,
-        );
+        )?;
+        workspace::cleanup_worktree(repository_path, &worktree)?;
         return Err(error);
     }
     let implementer = match implementer_command(&worktree, &implementer_prompt(&brief)) {
         Ok(implementer) => implementer,
         Err(error) => {
-            let _ =
-                workspace::cleanup_worktree(Path::new(&repository_view.repository.path), &worktree);
-            let _ = store::finish_activation(
+            let identity = terminal_identity(
+                &activation.terminal,
+                &state_token,
+                &view.task.repository_id,
+                &repository_identity,
+                task_id,
+                activation.number,
+            );
+            herdr::cleanup(&identity)?;
+            store::finish_activation(
                 connection,
                 task_id,
                 activation.number,
@@ -194,7 +212,8 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
                 ActivationStatus::Failed,
                 Some(error.code()),
                 None,
-            );
+            )?;
+            workspace::cleanup_worktree(repository_path, &worktree)?;
             return Err(error);
         }
     };
@@ -209,16 +228,16 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
         activation: activation.number,
     };
     if let Err(error) = herdr::run_implementer(&run, &implementer.program, &implementer.arguments) {
-        let _ = herdr::cleanup(&terminal_identity(
+        let identity = terminal_identity(
             &activation.terminal,
             &state_token,
             &view.task.repository_id,
             &repository_identity,
             task_id,
             activation.number,
-        ));
-        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), &worktree);
-        let _ = store::finish_activation(
+        );
+        herdr::cleanup(&identity)?;
+        store::finish_activation(
             connection,
             task_id,
             activation.number,
@@ -226,19 +245,33 @@ pub fn activate(connection: &mut Connection, state_dir: &Path, task_id: &str) ->
             ActivationStatus::Failed,
             Some(error.code()),
             None,
-        );
+        )?;
+        workspace::cleanup_worktree(repository_path, &worktree)?;
         return Err(error);
     }
     if let Err(error) = store::mark_activation_running(connection, task_id, activation.number) {
-        let _ = herdr::cleanup(&terminal_identity(
+        let identity = terminal_identity(
             &activation.terminal,
             &state_token,
             &view.task.repository_id,
             &repository_identity,
             task_id,
             activation.number,
-        ));
-        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), &worktree);
+        );
+        herdr::cleanup(&identity)?;
+        let current = store::activation_by_number(connection, task_id, activation.number)?;
+        if current.is_some_and(|current| current.status == ActivationStatus::Preparing) {
+            store::finish_activation(
+                connection,
+                task_id,
+                activation.number,
+                ActivationStatus::Preparing,
+                ActivationStatus::Failed,
+                Some(error.code()),
+                None,
+            )?;
+            workspace::cleanup_worktree(repository_path, &worktree)?;
+        }
         return Err(error);
     }
     store::get_task(connection, task_id)?.ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))
@@ -267,6 +300,7 @@ pub fn settle(
         "{}/{}",
         repository_view.repository.owner, repository_view.repository.name
     );
+    let repository_path = Path::new(&repository_view.repository.path);
     let deadline = timeout_seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
     loop {
         let wait_seconds = match deadline {
@@ -278,25 +312,18 @@ pub fn settle(
                         store::activation_by_number(connection, task_id, activation.number)?
                             .ok_or_else(|| Error::ActivationNotFound(task_id.to_owned()))?;
                     if current.status != ActivationStatus::Running {
-                        let _ = workspace::cleanup_worktree(
-                            Path::new(&repository_view.repository.path),
-                            Path::new(&activation.worktree),
-                        );
                         return Err(Error::ActivationStateChanged(task_id.to_owned()));
                     }
-                    let _ = herdr::cleanup(&terminal_identity(
+                    let identity = terminal_identity(
                         &activation.terminal,
                         &state_token,
                         &view.task.repository_id,
                         &repository_identity,
                         task_id,
                         activation.number,
-                    ));
-                    let _ = workspace::cleanup_worktree(
-                        Path::new(&repository_view.repository.path),
-                        Path::new(&activation.worktree),
                     );
-                    return match store::finish_activation(
+                    herdr::cleanup(&identity)?;
+                    store::finish_activation(
                         connection,
                         task_id,
                         activation.number,
@@ -304,13 +331,12 @@ pub fn settle(
                         ActivationStatus::TimedOut,
                         Some("activation_timeout"),
                         None,
-                    ) {
-                        Ok(()) => Err(Error::ActivationTimeout {
-                            task_id: task_id.to_owned(),
-                            seconds: timeout_seconds.unwrap_or(0),
-                        }),
-                        Err(error) => Err(error),
-                    };
+                    )?;
+                    workspace::cleanup_worktree(repository_path, Path::new(&activation.worktree))?;
+                    return Err(Error::ActivationTimeout {
+                        task_id: task_id.to_owned(),
+                        seconds: timeout_seconds.unwrap_or(0),
+                    });
                 }
                 (deadline - now).as_secs().clamp(1, 30)
             }
@@ -323,29 +349,30 @@ pub fn settle(
     }
 
     let _lock = acquire_task_lock(state_dir, task_id)?;
-    herdr::cleanup(&terminal_identity(
+    let current = store::activation_by_number(connection, task_id, activation.number)?
+        .ok_or_else(|| Error::ActivationNotFound(task_id.to_owned()))?;
+    if current.status != ActivationStatus::Running {
+        return Err(Error::ActivationStateChanged(task_id.to_owned()));
+    }
+    let identity = terminal_identity(
         &activation.terminal,
         &state_token,
         &view.task.repository_id,
         &repository_identity,
         task_id,
         activation.number,
-    ))?;
-    let current = store::activation_by_number(connection, task_id, activation.number)?
-        .ok_or_else(|| Error::ActivationNotFound(task_id.to_owned()))?;
-    if current.status != ActivationStatus::Running {
-        let _ = workspace::cleanup_worktree(
-            Path::new(&repository_view.repository.path),
-            Path::new(&activation.worktree),
-        );
-        return Err(Error::ActivationStateChanged(task_id.to_owned()));
-    }
+    );
+    herdr::cleanup(&identity)?;
 
     let worktree = Path::new(&activation.worktree);
     let candidate = match workspace::freeze(task_id, worktree, &activation.base_sha) {
         Ok(candidate) => candidate,
         Err(error) => {
-            let transition = store::finish_activation(
+            let remove_worktree = !matches!(
+                error,
+                Error::DirtyWorktree(_) | Error::CandidateRetainFailed { .. }
+            );
+            store::finish_activation(
                 connection,
                 task_id,
                 activation.number,
@@ -353,31 +380,15 @@ pub fn settle(
                 ActivationStatus::Failed,
                 Some(error.code()),
                 None,
-            );
-            if !matches!(
-                error,
-                Error::DirtyWorktree(_) | Error::CandidateRetainFailed { .. }
-            ) {
-                let _ = workspace::cleanup_worktree(
-                    Path::new(&repository_view.repository.path),
-                    worktree,
-                );
+            )?;
+            if remove_worktree {
+                workspace::cleanup_worktree(repository_path, worktree)?;
             }
-            return match transition {
-                Ok(()) => Err(error),
-                Err(change) => Err(change),
-            };
+            return Err(error);
         }
     };
-    if let Err(error) = store::record_candidate(connection, task_id, activation.number, &candidate)
-    {
-        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree);
-        return Err(error);
-    }
-    if let Err(error) = store::mark_activation_checking(connection, task_id, activation.number) {
-        let _ = workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree);
-        return Err(error);
-    }
+    store::record_candidate(connection, task_id, activation.number, &candidate)?;
+    store::mark_activation_checking(connection, task_id, activation.number)?;
 
     let checks = match workspace::run_checks(
         &repository_view.repository,
@@ -388,7 +399,7 @@ pub fn settle(
     ) {
         Ok(checks) => checks,
         Err(error) => {
-            let transition = store::finish_activation(
+            store::finish_activation(
                 connection,
                 task_id,
                 activation.number,
@@ -396,11 +407,9 @@ pub fn settle(
                 ActivationStatus::Failed,
                 Some(error.code()),
                 Some(TaskStatus::Candidate),
-            );
-            return match transition {
-                Ok(()) => Err(error),
-                Err(change) => Err(change),
-            };
+            )?;
+            workspace::cleanup_worktree(repository_path, worktree)?;
+            return Err(error);
         }
     };
     for check in &checks {
@@ -410,7 +419,7 @@ pub fn settle(
         .iter()
         .all(|check| check.status == CheckStatus::Passed);
     if passed {
-        if let Err(error) = store::finish_activation(
+        store::finish_activation(
             connection,
             task_id,
             activation.number,
@@ -418,12 +427,8 @@ pub fn settle(
             ActivationStatus::Checked,
             None,
             Some(TaskStatus::Checked),
-        ) {
-            let _ =
-                workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree);
-            return Err(error);
-        }
-        workspace::cleanup_worktree(Path::new(&repository_view.repository.path), worktree)?;
+        )?;
+        workspace::cleanup_worktree(repository_path, worktree)?;
         store::get_task(connection, task_id)?.ok_or_else(|| Error::TaskNotFound(task_id.to_owned()))
     } else {
         store::finish_activation(
@@ -435,6 +440,7 @@ pub fn settle(
             Some("checks_failed"),
             Some(TaskStatus::Candidate),
         )?;
+        workspace::cleanup_worktree(repository_path, worktree)?;
         Err(Error::ChecksFailed(task_id.to_owned()))
     }
 }
@@ -452,15 +458,15 @@ pub fn cancel(connection: &mut Connection, state_dir: &Path, task_id: &str) -> R
         "{}/{}",
         repository_view.repository.owner, repository_view.repository.name
     );
-    herdr::cleanup(&terminal_identity(
-        &activation.terminal,
-        &state_token,
-        &repository_view.repository.id,
-        &repository_identity,
-        task_id,
-        activation.number,
-    ))?;
-    workspace::cleanup_worktree(
+    stop_then_remove(
+        &terminal_identity(
+            &activation.terminal,
+            &state_token,
+            &repository_view.repository.id,
+            &repository_identity,
+            task_id,
+            activation.number,
+        ),
         Path::new(&repository_view.repository.path),
         Path::new(&activation.worktree),
     )?;
@@ -563,13 +569,7 @@ fn validate_native_sandbox(arguments: &[String]) -> Result<()> {
 fn resolve_program(name: &str) -> Result<PathBuf> {
     let candidate = PathBuf::from(name);
     if candidate.components().count() > 1 {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        return Err(Error::ImplementerUnavailable(format!(
-            "implementer program {} is not a file",
-            candidate.display()
-        )));
+        return absolute_program(&candidate, name);
     }
     let path = std::env::var_os("PATH").ok_or_else(|| {
         Error::ImplementerUnavailable("PATH is unavailable for implementer lookup".to_owned())
@@ -577,10 +577,37 @@ fn resolve_program(name: &str) -> Result<PathBuf> {
     for directory in std::env::split_paths(&path) {
         let candidate = directory.join(name);
         if candidate.is_file() {
-            return Ok(candidate);
+            return absolute_program(&candidate, name);
         }
     }
     Err(Error::ImplementerUnavailable(format!(
         "implementer program {name} was not found on PATH"
     )))
+}
+
+fn absolute_program(candidate: &Path, name: &str) -> Result<PathBuf> {
+    let absolute = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|source| Error::Io {
+                action: "resolve implementer working directory",
+                path: name.into(),
+                source,
+            })?
+            .join(candidate)
+    };
+    let canonical = std::fs::canonicalize(&absolute).map_err(|source| Error::Io {
+        action: "resolve implementer program",
+        path: absolute,
+        source,
+    })?;
+    if canonical.is_file() {
+        Ok(canonical)
+    } else {
+        Err(Error::ImplementerUnavailable(format!(
+            "implementer program {} is not a file",
+            canonical.display()
+        )))
+    }
 }
