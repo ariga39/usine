@@ -150,10 +150,11 @@ fn url_has_credentials(value: &str) -> bool {
     let Some((_, rest)) = value.split_once("://") else {
         return false;
     };
-    let Some((authority, _)) = rest.split_once('@') else {
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let Some((userinfo, _)) = authority.rsplit_once('@') else {
         return false;
     };
-    authority.contains(':')
+    userinfo.contains(':')
 }
 
 fn git_text(directory: &Path, arguments: &[&str]) -> Result<String> {

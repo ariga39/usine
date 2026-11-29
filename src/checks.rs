@@ -103,9 +103,7 @@ impl CheckRunner {
 
 impl Drop for CheckRunner {
     fn drop(&mut self) {
-        for group in self.groups.drain(..) {
-            signal_group(group, "TERM");
-        }
+        self.cleanup();
     }
 }
 
