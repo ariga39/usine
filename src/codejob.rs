@@ -356,10 +356,18 @@ impl Engine {
             failure = Some(worker_failure("implementer", &run));
         } else {
             match self
-                .freeze_candidate(job, repository, &implementer_exchange)
+                .freeze_candidate(job, repository, &implementer_exchange, control)
                 .await
             {
-                Ok(sha) => candidate_sha = Some(sha),
+                Ok(FreezeOutcome::Candidate(sha)) => candidate_sha = Some(sha),
+                Ok(FreezeOutcome::Interrupted(status, candidate)) => {
+                    let cleanup = remove_directory(&run_dir).await;
+                    return Ok(Completion::interrupted(
+                        status,
+                        cleanup.err().map(|error| format!("{error}")),
+                    )
+                    .with_candidate(candidate));
+                }
                 Err(error) => failure = Some(format!("{error}")),
             }
         }
@@ -581,7 +589,8 @@ impl Engine {
         job: &CodeJob,
         repository: &Repository,
         exchange_dir: &Path,
-    ) -> Result<String> {
+        control: &RunControl,
+    ) -> Result<FreezeOutcome> {
         validate_exchange_directory(exchange_dir).await?;
         let bundle = exchange_dir.join("candidate.bundle");
         let metadata = match tokio::fs::symlink_metadata(&bundle).await {
@@ -608,39 +617,118 @@ impl Engine {
                 "implementer produced an empty candidate bundle",
             ));
         }
-        git::verify_bundle(&repository.common_dir, &bundle).await?;
-        let candidate_sha = git::bundle_head(&bundle).await?;
+        if let Some(status) = interrupted_status(control) {
+            return Ok(FreezeOutcome::Interrupted(status, None));
+        }
+        let Some(()) = git::verify_bundle(
+            &repository.common_dir,
+            &bundle,
+            &control.cancel,
+            &control.shutdown,
+        )
+        .await?
+        else {
+            return Ok(FreezeOutcome::Interrupted(stopped_status(control)?, None));
+        };
+        if let Some(status) = interrupted_status(control) {
+            return Ok(FreezeOutcome::Interrupted(status, None));
+        }
+        let Some(candidate_sha) = git::bundle_head(
+            &repository.common_dir,
+            &bundle,
+            &control.cancel,
+            &control.shutdown,
+        )
+        .await?
+        else {
+            return Ok(FreezeOutcome::Interrupted(stopped_status(control)?, None));
+        };
         if candidate_sha == job.source_sha {
             return Err(Error::invalid(
                 "implementer produced no commit beyond the source SHA",
             ));
         }
         let destination = git::candidate_ref(&self.namespace, job.id);
-        git::import_bundle(
+        match git::import_bundle(
             &repository.common_dir,
             &bundle,
             &candidate_sha,
             &destination,
+            &control.cancel,
+            &control.shutdown,
         )
-        .await?;
-        if !git::is_commit(&repository.common_dir, &candidate_sha).await? {
+        .await
+        {
+            Ok(Some(())) => {}
+            Ok(None) => {
+                let _ = git::delete_ref(&repository.common_dir, &destination).await;
+                return Ok(FreezeOutcome::Interrupted(stopped_status(control)?, None));
+            }
+            Err(error) => {
+                let _ = git::delete_ref(&repository.common_dir, &destination).await;
+                return Err(error);
+            }
+        }
+        let is_commit = match git::is_commit_controlled(
+            &repository.common_dir,
+            &candidate_sha,
+            &control.cancel,
+            &control.shutdown,
+        )
+        .await
+        {
+            Ok(Some(is_commit)) => is_commit,
+            Ok(None) => {
+                let _ = git::delete_ref(&repository.common_dir, &destination).await;
+                return Ok(FreezeOutcome::Interrupted(stopped_status(control)?, None));
+            }
+            Err(error) => {
+                let _ = git::delete_ref(&repository.common_dir, &destination).await;
+                return Err(error);
+            }
+        };
+        if !is_commit {
             git::delete_ref(&repository.common_dir, &destination).await?;
             return Err(Error::invalid(format!(
                 "candidate {candidate_sha} is not a commit"
             )));
         }
-        if !git::is_strict_ancestor(&repository.common_dir, &job.source_sha, &candidate_sha).await?
+        let is_descendant = match git::is_strict_ancestor(
+            &repository.common_dir,
+            &job.source_sha,
+            &candidate_sha,
+            &control.cancel,
+            &control.shutdown,
+        )
+        .await
         {
+            Ok(Some(is_descendant)) => is_descendant,
+            Ok(None) => {
+                let _ = git::delete_ref(&repository.common_dir, &destination).await;
+                return Ok(FreezeOutcome::Interrupted(stopped_status(control)?, None));
+            }
+            Err(error) => {
+                let _ = git::delete_ref(&repository.common_dir, &destination).await;
+                return Err(error);
+            }
+        };
+        if !is_descendant {
             git::delete_ref(&repository.common_dir, &destination).await?;
             return Err(Error::invalid(format!(
                 "candidate {candidate_sha} is not a descendant of source {}",
                 job.source_sha
             )));
         }
-        self.with(|connection| {
-            store::record_code_job_candidate(connection, job.id, &candidate_sha)
-        })?;
-        Ok(candidate_sha)
+        if let Some(status) = interrupted_status(control) {
+            return Ok(FreezeOutcome::Interrupted(status, Some(candidate_sha)));
+        }
+        if let Err(error) = self
+            .with(|connection| store::record_code_job_candidate(connection, job.id, &candidate_sha))
+        {
+            let _ = git::delete_ref(&repository.common_dir, &destination).await;
+            return Err(error);
+        }
+        Ok(FreezeOutcome::Candidate(candidate_sha))
     }
 
     async fn prepare_verifier(
@@ -1014,6 +1102,11 @@ fn truncate(value: String, limit: usize) -> String {
     format!("{}…", &value[..end])
 }
 
+enum FreezeOutcome {
+    Candidate(String),
+    Interrupted(CodeJobStatus, Option<String>),
+}
+
 struct Completion {
     status: CodeJobStatus,
     candidate_sha: Option<String>,
@@ -1052,6 +1145,11 @@ impl Completion {
         self.cleanup_pending = cleanup_pending;
         self
     }
+}
+
+fn stopped_status(control: &RunControl) -> Result<CodeJobStatus> {
+    interrupted_status(control)
+        .ok_or_else(|| Error::internal("candidate Git step stopped without cancellation"))
 }
 
 fn interrupted_status(control: &RunControl) -> Option<CodeJobStatus> {

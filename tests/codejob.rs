@@ -402,6 +402,13 @@ case " $* " in
   *" -C "*) daemon_git=1 ;;
 esac
 if [ "$daemon_git" -eq 1 ]; then
+  case "$scenario" in
+    delayed_candidate_verify)
+      case " $* " in
+        *" bundle verify "*) delay=1 ;;
+      esac
+      ;;
+  esac
   case " $* " in
     *" bundle create "*)
       case "$scenario" in
@@ -2660,5 +2667,121 @@ fn graceful_shutdown_stops_a_slow_implementer_export() {
         "interrupted"
     );
     assert_eq!(job_get(&state, &json!({ "id": 2 }))["status"], "succeeded");
+    daemon.stop();
+}
+
+#[test]
+fn interrupts_during_slow_candidate_verification() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("delayed_candidate_verify");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["freeze interrupted"],
+    );
+    wait_for_file(
+        &fake.data.join("git-bundle-delay-started"),
+        Duration::from_secs(10),
+    );
+    let running = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(running["status"], "running", "{running}");
+    assert!(running["candidate_sha"].is_null(), "{running}");
+
+    assert!(daemon.shutdown().success());
+    wait_for_git_subprocess_exit(&fake, Duration::from_secs(5));
+    let implementer = running["implementer_vm"].as_str().expect("implementer VM");
+    assert_eq!(
+        fake.calls(),
+        vec![format!("run {implementer}"), format!("rm {implementer}"),],
+        "cancellation must finish before candidate import or verification VM launch"
+    );
+    assert_eq!(
+        git_stdout(
+            &repository_path,
+            &["for-each-ref", "--format=%(refname)", "refs/usine/"]
+        ),
+        "",
+        "partial candidate refs must be removed"
+    );
+    assert!(!state.join("runs").join("1").exists());
+
+    fake.scenario("commit");
+    let daemon = Daemon::start(&state, &fake);
+    let checked = wait_for_task_status(&state, &task, "checked", Duration::from_secs(10));
+    assert_eq!(checked["status"], "checked");
+    let interrupted = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(interrupted["status"], "interrupted");
+    assert!(interrupted["candidate_sha"].is_null(), "{interrupted}");
+    assert_eq!(job_get(&state, &json!({ "id": 2 }))["status"], "succeeded");
+    daemon.stop();
+}
+
+#[test]
+fn preflight_failure_after_interrupted_candidate_does_not_return_the_old_job() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold_verify");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["stale result"],
+    );
+    wait_for_file(
+        &fake.data.join("verify-hold-started"),
+        Duration::from_secs(10),
+    );
+    let running = job_get(&state, &json!({ "id": 1 }));
+    assert!(running["candidate_sha"].is_string(), "{running}");
+
+    assert!(daemon.shutdown().success());
+    fake.scenario("runtime_unavailable");
+    let daemon = Daemon::start(&state, &fake);
+    let failed = wait_for_task_status(&state, &task, "failed", Duration::from_secs(10));
+    assert!(failed["candidate_sha"].is_null(), "{failed}");
+    assert!(
+        failed["failure"]
+            .as_str()
+            .expect("failure")
+            .contains("microsandbox runtime"),
+        "{failed}"
+    );
+    let interrupted = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(interrupted["status"], "interrupted");
+    assert!(interrupted["candidate_sha"].is_string(), "{interrupted}");
+
+    let id = task["id"].as_i64().expect("task id").to_string();
+    let stderr = failure(&state, &["task", "run", &id]);
+    assert!(
+        stderr.contains("is failed"),
+        "an earlier interrupted job must not be returned: {stderr}"
+    );
+
+    fake.scenario("commit");
+    let next = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["next"],
+    );
+    wait_for_task_status(&state, &next, "checked", Duration::from_secs(10));
     daemon.stop();
 }
