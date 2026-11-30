@@ -33,6 +33,7 @@ struct CoordinatorState {
     runs: HashMap<i64, ActiveRun>,
     manual: std::collections::HashSet<i64>,
     campaign_releases: std::collections::HashSet<i64>,
+    campaign_notifications: std::collections::HashSet<i64>,
 }
 
 /// Owns automatic per-repository execution and its cancellation lifecycle.
@@ -58,6 +59,7 @@ impl Coordinator {
                 runs: HashMap::new(),
                 manual: std::collections::HashSet::new(),
                 campaign_releases: std::collections::HashSet::new(),
+                campaign_notifications: std::collections::HashSet::new(),
             }),
             wake: Arc::new(Notify::new()),
             shutdown: CancellationToken::new(),
@@ -69,6 +71,8 @@ impl Coordinator {
     pub async fn recover(&self) -> Result<()> {
         self.engine.recover_interrupted_jobs().await?;
         self.delivery.recover_interrupted_jobs().await?;
+        self.engine
+            .with(|connection| store::mark_running_campaign_notify_jobs_interrupted(connection))?;
         self.engine.recover_delivery_ownership().await?;
         self.wake();
         Ok(())
@@ -276,6 +280,13 @@ impl Coordinator {
             for campaign_task_id in ready {
                 self.start_campaign_release(campaign_task_id);
             }
+            if let reconcile::CampaignDecision::StartAssessment {
+                campaign_id,
+                trigger,
+            } = reconcile::decide_campaign(&campaign)
+            {
+                self.start_campaign_notify(campaign_id, trigger);
+            }
         }
         let snapshots = self
             .engine
@@ -401,6 +412,44 @@ impl Coordinator {
             }
             coordinator.finish_run(task_id, true);
         });
+    }
+
+    fn start_campaign_notify(self: &Arc<Self>, campaign_id: i64, trigger: String) {
+        if !self.claim_campaign_notification(campaign_id) {
+            return;
+        }
+        let coordinator = Arc::clone(self);
+        self.tracker.spawn(async move {
+            let control = RunControl {
+                cancel: CancellationToken::new(),
+                shutdown: coordinator.shutdown.clone(),
+            };
+            if let Err(error) = coordinator
+                .delivery
+                .notify_campaign(campaign_id, &trigger, &control)
+                .await
+            {
+                eprintln!("usine: campaign {campaign_id} assessment wakeup failed: {error}");
+            }
+            coordinator.finish_campaign_notification(campaign_id);
+        });
+    }
+
+    fn claim_campaign_notification(&self, campaign_id: i64) -> bool {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return false,
+        };
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        state.campaign_notifications.insert(campaign_id)
+    }
+
+    fn finish_campaign_notification(&self, campaign_id: i64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.campaign_notifications.remove(&campaign_id);
+        }
     }
 
     fn start_campaign_release(self: &Arc<Self>, campaign_task_id: i64) {

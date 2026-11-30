@@ -6,7 +6,8 @@ use crate::delivery::{github_remote_url, github_token};
 use crate::error::{Error, Result};
 use crate::git;
 use crate::store::{
-    self, Campaign, CampaignRelease, NewCampaign, NewCampaignTask, Task, TaskAuthorization,
+    self, Campaign, CampaignRelease, CampaignVerdict, NewCampaign, NewCampaignTask, Task,
+    TaskAuthorization,
 };
 
 /// One immutable Campaign publication received from the local API.
@@ -35,6 +36,19 @@ pub struct ProposalRequest {
     pub depends_on: Vec<String>,
 }
 
+impl ProposalRequest {
+    fn into_new_task(self) -> NewCampaignTask {
+        NewCampaignTask {
+            key: self.key,
+            repository_id: self.repository_id,
+            base_sha: self.base_sha,
+            acceptance: self.acceptance,
+            authorization: TaskAuthorization { merge: self.merge },
+            dependencies: self.depends_on,
+        }
+    }
+}
+
 impl PublicationRequest {
     fn into_campaign(self) -> NewCampaign {
         NewCampaign {
@@ -44,16 +58,7 @@ impl PublicationRequest {
             proposals: self
                 .proposals
                 .into_iter()
-                .map(|proposal| NewCampaignTask {
-                    key: proposal.key,
-                    repository_id: proposal.repository_id,
-                    base_sha: proposal.base_sha,
-                    acceptance: proposal.acceptance,
-                    authorization: TaskAuthorization {
-                        merge: proposal.merge,
-                    },
-                    dependencies: proposal.depends_on,
-                })
+                .map(ProposalRequest::into_new_task)
                 .collect(),
         }
     }
@@ -88,6 +93,56 @@ pub async fn publish(engine: &Engine, request: PublicationRequest) -> Result<Cam
     }
 
     engine.with(|connection| store::publish_campaign(connection, &campaign))
+}
+
+/// Append corrective Task proposals after verifying their exact host commits.
+///
+/// Scope and authority are checked inside the same SQLite transaction that
+/// appends the proposals, so an unverified base or an out-of-scope repository
+/// leaves the immutable Goal unchanged.
+pub async fn propose(
+    engine: &Engine,
+    campaign_id: i64,
+    proposals: Vec<ProposalRequest>,
+) -> Result<Campaign> {
+    let proposals = proposals
+        .into_iter()
+        .map(ProposalRequest::into_new_task)
+        .collect::<Vec<_>>();
+    if proposals.is_empty() {
+        return Err(Error::invalid(
+            "corrective proposals must contain at least one proposal",
+        ));
+    }
+    for proposal in &proposals {
+        let repository =
+            engine.with(|connection| store::get_repository(connection, proposal.repository_id))?;
+        if !git::is_commit(&repository.common_dir, &proposal.base_sha).await? {
+            return Err(Error::invalid(format!(
+                "proposal {} base_sha {} does not name a commit in repository {}",
+                proposal.key, proposal.base_sha, proposal.repository_id
+            )));
+        }
+    }
+    engine.with(|connection| store::propose_campaign_tasks(connection, campaign_id, &proposals))
+}
+
+/// Record one explicit assessment checkpoint at the current frontier.
+pub fn checkpoint(engine: &Engine, campaign_id: i64) -> Result<Campaign> {
+    engine.with(|connection| store::checkpoint_campaign(connection, campaign_id))
+}
+
+/// Record the responsible orchestrator's verdict for one confirmed wakeup.
+pub fn assess(
+    engine: &Engine,
+    campaign_id: i64,
+    trigger: Option<&str>,
+    verdict: CampaignVerdict,
+    summary: &str,
+) -> Result<Campaign> {
+    engine.with(|connection| {
+        store::record_campaign_assessment(connection, campaign_id, trigger, verdict, summary)
+    })
 }
 
 /// Release one ready Campaign proposal.
