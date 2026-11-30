@@ -17,6 +17,7 @@ const CHECKED: &str = "checked";
 const FAILED: &str = "failed";
 const RUNNING: &str = "running";
 const SUCCEEDED: &str = "succeeded";
+const INTERRUPTED: &str = "interrupted";
 const BASE_SHA_LENGTH: usize = 40;
 
 const SCHEMA: &str = r#"
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     base_sha      TEXT NOT NULL,
     acceptance    TEXT NOT NULL,
     status        TEXT NOT NULL,
-    candidate_sha TEXT
+    candidate_sha TEXT,
+    failure       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS repository_configurations (
@@ -53,6 +55,7 @@ CREATE TABLE IF NOT EXISTS code_jobs (
     verifier_vm    TEXT NOT NULL,
     checks         TEXT NOT NULL,
     failure        TEXT,
+    cleanup_pending INTEGER NOT NULL DEFAULT 0,
     created_at_ms  INTEGER NOT NULL,
     finished_at_ms INTEGER
 );
@@ -107,6 +110,7 @@ pub struct Task {
     pub acceptance: Vec<String>,
     pub status: TaskStatus,
     pub candidate_sha: Option<String>,
+    pub failure: Option<String>,
 }
 
 /// One repository-owned command that must pass before acceptance checks run.
@@ -180,6 +184,8 @@ pub enum CodeJobStatus {
     Running,
     Succeeded,
     Failed,
+    Cancelled,
+    Interrupted,
 }
 
 impl CodeJobStatus {
@@ -188,6 +194,8 @@ impl CodeJobStatus {
             Self::Running => RUNNING,
             Self::Succeeded => SUCCEEDED,
             Self::Failed => FAILED,
+            Self::Cancelled => CANCELLED,
+            Self::Interrupted => INTERRUPTED,
         }
     }
 
@@ -196,6 +204,8 @@ impl CodeJobStatus {
             RUNNING => Ok(Self::Running),
             SUCCEEDED => Ok(Self::Succeeded),
             FAILED => Ok(Self::Failed),
+            CANCELLED => Ok(Self::Cancelled),
+            INTERRUPTED => Ok(Self::Interrupted),
             other => Err(Error::internal(format!(
                 "unsupported code job status {other} in the database"
             ))),
@@ -241,8 +251,26 @@ pub struct CodeJob {
     pub verifier_vm: String,
     pub checks: Vec<CheckEvidence>,
     pub failure: Option<String>,
+    pub cleanup_pending: bool,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
+}
+
+/// One admitted Task waiting for its repository's reconciler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedTask {
+    pub id: i64,
+    pub base_sha: String,
+}
+
+/// Durable facts that decide the next action for one repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositorySnapshot {
+    pub repository_id: i64,
+    pub configured: bool,
+    pub active_job: bool,
+    pub cleanup_pending: bool,
+    pub queued: Vec<QueuedTask>,
 }
 
 /// Open the Rust-only database with user-private permissions.
@@ -283,6 +311,13 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
         Error::internal(format!("cannot initialize {}: {error}", path.display()))
     })?;
     ensure_column(&connection, "tasks", "candidate_sha", "TEXT")?;
+    ensure_column(&connection, "tasks", "failure", "TEXT")?;
+    ensure_column(
+        &connection,
+        "code_jobs",
+        "cleanup_pending",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     Ok(connection)
 }
 
@@ -416,7 +451,58 @@ pub fn set_repository_configuration(
     Ok(configuration.clone())
 }
 
-/// Validate and persist one admitted Task.
+/// Load the facts that decide the next action for every registered repository.
+///
+/// The returned snapshots are owned domain data; reconciliation itself stays a
+/// pure decision over them.
+pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<RepositorySnapshot>> {
+    let mut statement = connection.prepare("SELECT id FROM repositories ORDER BY id")?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+
+    let mut snapshots = Vec::with_capacity(ids.len());
+    for repository_id in ids {
+        let configured: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repository_configurations WHERE repository_id = ?1)",
+            [repository_id],
+            |row| row.get(0),
+        )?;
+        let active_job: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM code_jobs WHERE repository_id = ?1 AND status = ?2)",
+            params![repository_id, RUNNING],
+            |row| row.get(0),
+        )?;
+        let cleanup_pending: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM code_jobs \
+             WHERE repository_id = ?1 AND cleanup_pending = 1)",
+            [repository_id],
+            |row| row.get(0),
+        )?;
+        let mut statement = connection.prepare(
+            "SELECT id, base_sha FROM tasks \
+             WHERE repository_id = ?1 AND status = ?2 ORDER BY id",
+        )?;
+        let queued = statement
+            .query_map(params![repository_id, ADMITTED], |row| {
+                Ok(QueuedTask {
+                    id: row.get(0)?,
+                    base_sha: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        snapshots.push(RepositorySnapshot {
+            repository_id,
+            configured: configured != 0,
+            active_job: active_job != 0,
+            cleanup_pending: cleanup_pending != 0,
+            queued,
+        });
+    }
+    Ok(snapshots)
+}
+
 pub fn admit_task(
     connection: &mut Connection,
     repository_id: i64,
@@ -468,7 +554,7 @@ fn normalize_acceptance(acceptance: Vec<String>) -> Result<Vec<String>> {
 pub fn get_task(connection: &Connection, id: i64) -> Result<Task> {
     let stored = connection
         .query_row(
-            "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha \
+            "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure \
              FROM tasks WHERE id = ?1",
             [id],
             stored_task_row,
@@ -478,7 +564,7 @@ pub fn get_task(connection: &Connection, id: i64) -> Result<Task> {
     stored.into_task()
 }
 
-/// Cancel a queued (admitted) Task and return its new durable state.
+/// Cancel one Task, whether it is queued or has an active `CodeJob`.
 pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get_task(&transaction, id)?;
@@ -491,20 +577,32 @@ pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
             task.status.as_str()
         )));
     }
-    let active: i64 = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM code_jobs WHERE task_id = ?1 AND status = ?2)",
-        params![id, RUNNING],
-        |row| row.get(0),
-    )?;
-    if active != 0 {
-        return Err(Error::conflict(format!(
-            "task {id} has an active CodeJob and cannot be cancelled as queued"
-        )));
-    }
 
     transaction.execute(
         "UPDATE tasks SET status = ?1 WHERE id = ?2",
         params![TaskStatus::Cancelled.as_str(), id],
+    )?;
+    let task = get_task(&transaction, id)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+/// Mark a queued Task terminally failed after a pre-flight rejection.
+pub fn fail_task(connection: &mut Connection, id: i64, failure: &str) -> Result<Task> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, id)?;
+    if task.status != TaskStatus::Admitted {
+        transaction.commit()?;
+        return Ok(task);
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, failure = ?2 WHERE id = ?3 AND status = ?4",
+        params![
+            TaskStatus::Failed.as_str(),
+            failure,
+            id,
+            TaskStatus::Admitted.as_str()
+        ],
     )?;
     let task = get_task(&transaction, id)?;
     transaction.commit()?;
@@ -604,6 +702,10 @@ pub fn record_code_job_candidate(
 }
 
 /// Finish one `CodeJob` and its Task in a single transaction.
+///
+/// Cancellation recorded on the Task wins over a success or failure that was
+/// already being finalized, and `interrupted` leaves the Task admitted so the
+/// reconciler can retry it after a daemon restart.
 pub fn finish_code_job(
     connection: &mut Connection,
     job_id: i64,
@@ -611,17 +713,13 @@ pub fn finish_code_job(
     candidate_sha: Option<&str>,
     checks: &[CheckEvidence],
     failure: Option<&str>,
+    cleanup_pending: bool,
 ) -> Result<CodeJob> {
     if status == CodeJobStatus::Running {
         return Err(Error::internal("cannot finish a job as running"));
     }
     let checks = serde_json::to_string(checks)?;
     let finished_at_ms = now_ms()?;
-    let task_status = if status == CodeJobStatus::Succeeded {
-        TaskStatus::Checked
-    } else {
-        TaskStatus::Failed
-    };
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let job = get_code_job(&transaction, job_id)?;
@@ -630,32 +728,114 @@ pub fn finish_code_job(
             "code job {job_id} is already terminal"
         )));
     }
+    let task = get_task(&transaction, job.task_id)?;
+    let cancelled = task.status == TaskStatus::Cancelled;
+    let status = if cancelled && status != CodeJobStatus::Interrupted {
+        CodeJobStatus::Cancelled
+    } else {
+        status
+    };
     transaction.execute(
         "UPDATE code_jobs SET status = ?1, candidate_sha = COALESCE(?2, candidate_sha), \
-             checks = ?3, failure = ?4, finished_at_ms = ?5 WHERE id = ?6",
+             checks = ?3, failure = ?4, cleanup_pending = ?5, finished_at_ms = ?6 \
+         WHERE id = ?7",
         params![
             status.as_str(),
             candidate_sha,
             checks,
             failure,
+            cleanup_pending,
             finished_at_ms,
             job_id
         ],
     )?;
-    transaction.execute(
-        "UPDATE tasks SET status = ?1, candidate_sha = COALESCE(?2, candidate_sha) WHERE id = ?3",
-        params![task_status.as_str(), candidate_sha, job.task_id],
-    )?;
+
+    if status != CodeJobStatus::Interrupted && task.status == TaskStatus::Admitted {
+        let task_status = match status {
+            CodeJobStatus::Succeeded => TaskStatus::Checked,
+            CodeJobStatus::Failed => TaskStatus::Failed,
+            CodeJobStatus::Cancelled => TaskStatus::Cancelled,
+            CodeJobStatus::Running | CodeJobStatus::Interrupted => TaskStatus::Admitted,
+        };
+        let task_failure = if status == CodeJobStatus::Failed {
+            failure
+        } else {
+            None
+        };
+        transaction.execute(
+            "UPDATE tasks SET status = ?1, candidate_sha = COALESCE(?2, candidate_sha), \
+                 failure = COALESCE(?3, failure) WHERE id = ?4 AND status = ?5",
+            params![
+                task_status.as_str(),
+                candidate_sha,
+                task_failure,
+                job.task_id,
+                TaskStatus::Admitted.as_str()
+            ],
+        )?;
+    }
     let job = get_code_job(&transaction, job_id)?;
     transaction.commit()?;
     Ok(job)
+}
+
+/// Mark every running job as interrupted and return jobs whose VMs still need
+/// exact-name removal. Only this state directory's jobs are visible here.
+pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<CodeJob>> {
+    let finished_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE code_jobs SET status = ?1, cleanup_pending = 1, finished_at_ms = ?2 \
+         WHERE status = ?3",
+        params![INTERRUPTED, finished_at_ms, CodeJobStatus::Running.as_str()],
+    )?;
+    let mut statement = transaction.prepare(
+        "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
+                implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                created_at_ms, finished_at_ms \
+         FROM code_jobs WHERE status = ?1 AND cleanup_pending = 1 ORDER BY id",
+    )?;
+    let jobs = statement
+        .query_map([INTERRUPTED], stored_code_job_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let jobs = jobs
+        .into_iter()
+        .map(StoredCodeJob::into_job)
+        .collect::<Result<Vec<_>>>()?;
+    transaction.commit()?;
+    Ok(jobs)
+}
+
+pub fn clear_cleanup_pending(connection: &mut Connection, job_id: i64) -> Result<()> {
+    connection.execute(
+        "UPDATE code_jobs SET cleanup_pending = 0 WHERE id = ?1",
+        [job_id],
+    )?;
+    Ok(())
+}
+
+pub fn latest_code_job_for_task(connection: &Connection, task_id: i64) -> Result<Option<CodeJob>> {
+    connection
+        .query_row(
+            "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
+                    implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                    created_at_ms, finished_at_ms \
+             FROM code_jobs WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+            [task_id],
+            stored_code_job_row,
+        )
+        .optional()?
+        .map(StoredCodeJob::into_job)
+        .transpose()
 }
 
 pub fn get_code_job(connection: &Connection, id: i64) -> Result<CodeJob> {
     let stored = connection
         .query_row(
             "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
-                    implementer_vm, verifier_vm, checks, failure, created_at_ms, finished_at_ms \
+                    implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                    created_at_ms, finished_at_ms \
              FROM code_jobs WHERE id = ?1",
             [id],
             stored_code_job_row,
@@ -671,7 +851,8 @@ pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<V
         Some(task_id) => {
             let mut statement = connection.prepare(
                 "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
-                        implementer_vm, verifier_vm, checks, failure, created_at_ms, finished_at_ms \
+                        implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                        created_at_ms, finished_at_ms \
                  FROM code_jobs WHERE task_id = ?1 ORDER BY id",
             )?;
             let rows = statement.query_map([task_id], stored_code_job_row)?;
@@ -682,7 +863,8 @@ pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<V
         None => {
             let mut statement = connection.prepare(
                 "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
-                        implementer_vm, verifier_vm, checks, failure, created_at_ms, finished_at_ms \
+                        implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                        created_at_ms, finished_at_ms \
                  FROM code_jobs ORDER BY id",
             )?;
             let rows = statement.query_map([], stored_code_job_row)?;
@@ -709,6 +891,7 @@ struct StoredTask {
     acceptance: String,
     status: String,
     candidate_sha: Option<String>,
+    failure: Option<String>,
 }
 
 impl StoredTask {
@@ -720,6 +903,7 @@ impl StoredTask {
             acceptance: serde_json::from_str(&self.acceptance)?,
             status: TaskStatus::parse(&self.status)?,
             candidate_sha: self.candidate_sha,
+            failure: self.failure,
         })
     }
 }
@@ -732,6 +916,7 @@ fn stored_task_row(row: &Row<'_>) -> rusqlite::Result<StoredTask> {
         acceptance: row.get(3)?,
         status: row.get(4)?,
         candidate_sha: row.get(5)?,
+        failure: row.get(6)?,
     })
 }
 
@@ -746,6 +931,7 @@ struct StoredCodeJob {
     verifier_vm: String,
     checks: String,
     failure: Option<String>,
+    cleanup_pending: bool,
     created_at_ms: i64,
     finished_at_ms: Option<i64>,
 }
@@ -763,6 +949,7 @@ impl StoredCodeJob {
             verifier_vm: self.verifier_vm,
             checks: serde_json::from_str(&self.checks)?,
             failure: self.failure,
+            cleanup_pending: self.cleanup_pending,
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at_ms,
         })
@@ -781,7 +968,8 @@ fn stored_code_job_row(row: &Row<'_>) -> rusqlite::Result<StoredCodeJob> {
         verifier_vm: row.get(7)?,
         checks: row.get(8)?,
         failure: row.get(9)?,
-        created_at_ms: row.get(10)?,
-        finished_at_ms: row.get(11)?,
+        cleanup_pending: row.get(10)?,
+        created_at_ms: row.get(11)?,
+        finished_at_ms: row.get(12)?,
     })
 }

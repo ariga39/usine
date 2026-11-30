@@ -56,7 +56,7 @@ case "${1:-}" in
             ;;
         esac
         ;;
-      implementer_remove_fails)
+      implementer_remove_fails|hold_cleanup_fails)
         case "$name" in
           *-implementer)
             echo "implementer removal failed" >&2
@@ -157,6 +157,24 @@ case "${1:-}" in
       esac
     done
     IFS="$old_ifs"
+    export FAKE_MSB_PID=$$
+    scenario="commit"
+    if [ -f "$dir/scenario" ]; then
+      scenario="$(cat "$dir/scenario")"
+    fi
+    if [ "$scenario" = "hold_verify" ]; then
+      case "$name" in
+        *-verifier)
+          : > "$dir/verify-hold-started"
+          attempts=0
+          while [ ! -f "$dir/release" ]; do
+            attempts=$((attempts + 1))
+            [ "$attempts" -ge 600 ] && exit 8
+            sleep 0.05
+          done
+          ;;
+      esac
+    fi
     "$bash_path" "$script_path"
     status=$?
     scenario="commit"
@@ -318,14 +336,34 @@ case "$scenario" in
     git add unrelated.txt
     git -c user.name='Usine Test' -c user.email='usine@example.invalid' commit -qm 'unrelated'
     ;;
-  hold)
+  hold|hold_cleanup_fails)
     : > "$dir/hold-started"
     attempts=0
     while [ ! -f "$dir/release" ]; do
       attempts=$((attempts + 1))
       [ "$attempts" -ge 600 ] && exit 8
+      if [ -n "${FAKE_MSB_PID:-}" ] && ! kill -0 "$FAKE_MSB_PID" 2>/dev/null; then
+        exit 143
+      fi
       sleep 0.05
     done
+    commit_changes
+    ;;
+  overlap)
+    marker="$dir/active-$$"
+    for active in "$dir"/active-*; do
+      if [ -e "$active" ] && [ "$active" != "$marker" ]; then
+        echo "overlapping implementer runs" >&2
+        exit 40
+      fi
+    done
+    : > "$marker"
+    attempts=0
+    while [ "$attempts" -lt 10 ]; do
+      attempts=$((attempts + 1))
+      sleep 0.05
+    done
+    rm -f "$marker"
     commit_changes
     ;;
   concurrent)
@@ -690,6 +728,21 @@ fn wait_for_job_terminal(state: &Path, job_id: i64, timeout: Duration) -> Value 
     }
 }
 
+fn wait_for_task_status(state: &Path, task: &Value, status: &str, timeout: Duration) -> Value {
+    let deadline = Instant::now() + timeout;
+    let id = task["id"].as_i64().expect("task id").to_string();
+    loop {
+        let task = run_json(state, &["task", "get", &id]);
+        if task["status"] == status {
+            return task;
+        }
+        if Instant::now() >= deadline {
+            panic!("task {id} did not become {status}: {task}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn wait_for_file(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
@@ -808,10 +861,10 @@ fn rejects_overlapping_runs_across_linked_worktrees() {
     );
     let repository_id = repository["id"].as_i64().expect("repository id");
     configure(&state, repository_id, "true", &[], 60);
+    fake.scenario("hold");
     let first = admit(&state, repository_id, &base_sha, &["first"]);
     let second = admit(&state, repository_id, &base_sha, &["second"]);
 
-    fake.scenario("hold");
     let first_run = spawn_task_run(&state, &first);
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
     let stderr = failure(
@@ -826,6 +879,12 @@ fn rejects_overlapping_runs_across_linked_worktrees() {
     assert!(
         failure(&state, &["job", "get", "2"]).contains("does not exist"),
         "a rejected overlapping run must not record a CodeJob"
+    );
+
+    let second_id = second["id"].as_i64().expect("task id").to_string();
+    assert_eq!(
+        run_json(&state, &["task", "cancel", &second_id])["status"],
+        "cancelled"
     );
 
     fs::write(fake.data.join("release"), b"").expect("release first run");
@@ -1299,22 +1358,22 @@ fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
     );
 
     let first_daemon = Daemon::start(&first_state, &fake);
-    let second_daemon = Daemon::start(&second_state, &fake);
     let first_repository = register(&first_state, &repository_path);
+    let first_repository_id = first_repository["id"].as_i64().expect("repository id");
+    configure(&first_state, first_repository_id, "true", &[], 60);
+    let first = admit(&first_state, first_repository_id, &base_sha, &["first"]);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+
+    let second_daemon = Daemon::start(&second_state, &fake);
     let second_repository = register(&second_state, &linked);
     assert_eq!(
         first_repository["common_dir"],
         second_repository["common_dir"]
     );
-    let first_repository_id = first_repository["id"].as_i64().expect("repository id");
     let second_repository_id = second_repository["id"].as_i64().expect("repository id");
-    configure(&first_state, first_repository_id, "true", &[], 60);
     configure(&second_state, second_repository_id, "true", &[], 60);
-    let first = admit(&first_state, first_repository_id, &base_sha, &["first"]);
     let second = admit(&second_state, second_repository_id, &base_sha, &["second"]);
 
-    let first_run = spawn_task_run(&first_state, &first);
-    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
     let stderr = failure(
         &second_state,
         &[
@@ -1331,7 +1390,7 @@ fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
     );
 
     fs::write(fake.data.join("release"), b"").expect("release first run");
-    assert_eq!(child_json(first_run)["task"]["status"], "checked");
+    wait_for_task_status(&first_state, &first, "checked", Duration::from_secs(10));
     let second_result = run_task(&second_state, &second);
     assert_eq!(second_result["task"]["status"], "checked");
     assert_eq!(second_result["job"]["status"], "succeeded");
@@ -1478,6 +1537,11 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
     );
     assert_eq!(task_get(&state, &unconfigured)["status"], "admitted");
     assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
+    let unconfigured_id = unconfigured["id"].as_i64().expect("task id").to_string();
+    assert_eq!(
+        run_json(&state, &["task", "cancel", &unconfigured_id])["status"],
+        "cancelled"
+    );
 
     configure(&state, repository_id, "true", &[], 60);
     let missing_source = admit(
@@ -1486,16 +1550,15 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
         "0123456789abcdef0123456789abcdef01234567",
         &["implement"],
     );
-    let stderr = failure(
-        &state,
-        &[
-            "task",
-            "run",
-            &missing_source["id"].as_i64().expect("task id").to_string(),
-        ],
+    let missing_source =
+        wait_for_task_status(&state, &missing_source, "failed", Duration::from_secs(10));
+    assert!(
+        missing_source["failure"]
+            .as_str()
+            .expect("failure")
+            .contains("is not a commit in repository"),
+        "{missing_source}"
     );
-    assert!(stderr.contains("is not a commit in repository"), "{stderr}");
-    assert_eq!(task_get(&state, &missing_source)["status"], "admitted");
     assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
 
     git(
@@ -1518,16 +1581,15 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
         "tag"
     );
     let tagged_source = admit(&state, repository_id, &tagged_sha, &["implement"]);
-    let stderr = failure(
-        &state,
-        &[
-            "task",
-            "run",
-            &tagged_source["id"].as_i64().expect("task id").to_string(),
-        ],
+    let tagged_source =
+        wait_for_task_status(&state, &tagged_source, "failed", Duration::from_secs(10));
+    assert!(
+        tagged_source["failure"]
+            .as_str()
+            .expect("failure")
+            .contains("is not a commit in repository"),
+        "{tagged_source}"
     );
-    assert!(stderr.contains("is not a commit in repository"), "{stderr}");
-    assert_eq!(task_get(&state, &tagged_source)["status"], "admitted");
     assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
     assert!(
         fake.calls().is_empty(),
@@ -1536,16 +1598,14 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
 
     fake.scenario("runtime_unavailable");
     let runtime_task = admit(&state, repository_id, &base_sha, &["implement"]);
-    let stderr = failure(
-        &state,
-        &[
-            "task",
-            "run",
-            &runtime_task["id"].as_i64().expect("task id").to_string(),
-        ],
+    let runtime_task =
+        wait_for_task_status(&state, &runtime_task, "failed", Duration::from_secs(10));
+    let runtime_failure = runtime_task["failure"].as_str().expect("failure");
+    assert!(
+        runtime_failure.contains("microsandbox runtime"),
+        "{runtime_task}"
     );
-    assert!(stderr.contains("microsandbox runtime"), "{stderr}");
-    assert!(stderr.contains("not ready"), "{stderr}");
+    assert!(runtime_failure.contains("not ready"), "{runtime_task}");
     assert!(
         fake.log_text().contains("invoke --version"),
         "the version probe itself must succeed"
@@ -1554,7 +1614,6 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
         !fake.log_text().contains("invoke run"),
         "no VM may be created"
     );
-    assert_eq!(task_get(&state, &runtime_task)["status"], "admitted");
     assert!(failure(&state, &["job", "get", "1"]).contains("does not exist"));
 
     fake.scenario("commit");
