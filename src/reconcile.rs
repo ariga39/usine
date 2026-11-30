@@ -165,13 +165,30 @@ pub fn campaign_evidence_satisfied(campaign: &Campaign) -> bool {
         .proposals
         .iter()
         .filter(|proposal| proposal.corrective && proposal.resolves.is_some())
-        .all(|attempt| {
-            proposal_satisfied(attempt)
-                || matches!(
-                    attempt.task_status,
-                    Some(TaskStatus::Failed | TaskStatus::Cancelled)
-                )
-        })
+        .all(|attempt| proposal_satisfied(attempt) || campaign_proposal_settled(attempt))
+}
+
+/// Whether a Campaign proposal has finished executing for evidence purposes.
+///
+/// A delivery-configured `checked` Task still has publication or merge work to
+/// do, so it is not settled. Admitted, unreleased, and awaiting-decision work
+/// are likewise still active.
+pub(crate) fn campaign_proposal_settled(proposal: &crate::store::CampaignTask) -> bool {
+    match proposal.task_status {
+        Some(
+            TaskStatus::Merged
+            | TaskStatus::ReviewedPr
+            | TaskStatus::Failed
+            | TaskStatus::Cancelled,
+        ) => true,
+        Some(TaskStatus::Checked) => !proposal.delivery_configured,
+        Some(TaskStatus::Admitted | TaskStatus::AwaitingDecision) | None => false,
+    }
+}
+
+/// Whether this settled required proposal's bound evidence can be replaced.
+pub(crate) fn campaign_proposal_replaceable(proposal: &crate::store::CampaignTask) -> bool {
+    campaign_proposal_settled(proposal) && !proposal_satisfied(proposal)
 }
 
 fn resolved_by_satisfied_corrective(

@@ -223,6 +223,7 @@ CREATE TABLE IF NOT EXISTS campaign_assessments (
     verdict       TEXT NOT NULL,
     summary       TEXT NOT NULL,
     accepted      INTEGER NOT NULL DEFAULT 0,
+    confirmed     INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     PRIMARY KEY (campaign_id, trigger)
 );
@@ -1060,6 +1061,12 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
     )?;
     ensure_column(&connection, "campaign_tasks", "resolves", "TEXT")?;
     ensure_column(&connection, "campaign_tasks", "assessment_trigger", "TEXT")?;
+    ensure_column(
+        &connection,
+        "campaign_assessments",
+        "confirmed",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     connection
         .execute(
             "INSERT OR IGNORE INTO database_identity (id, namespace) \
@@ -3618,7 +3625,7 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
     let assessment = connection
         .query_row(
             "SELECT trigger, evidence_hash, verdict, summary, accepted, created_at_ms \
-             FROM campaign_assessments WHERE campaign_id = ?1 \
+             FROM campaign_assessments WHERE campaign_id = ?1 AND confirmed = 1 \
              ORDER BY created_at_ms DESC, trigger DESC LIMIT 1",
             [id],
             |row| {
@@ -3930,12 +3937,10 @@ pub fn propose_campaign_tasks(
                     proposal.key
                 )));
             }
-            if !matches!(
-                target.task_status,
-                Some(TaskStatus::Failed | TaskStatus::Cancelled)
-            ) {
+            if !crate::reconcile::campaign_proposal_replaceable(target) {
                 return Err(Error::conflict(format!(
-                    "proposal {} can only replace failed or cancelled work; {target_key} is {}",
+                    "proposal {} can only replace settled required work whose evidence is \
+                     unsatisfied; {target_key} is {}",
                     proposal.key,
                     target
                         .task_status
@@ -4221,9 +4226,51 @@ pub fn finish_campaign_notify_job(
          WHERE id = ?4",
         params![status.as_str(), failure, finished_at_ms, job_id],
     )?;
+    if status == CodeJobStatus::Succeeded {
+        confirm_pending_campaign_assessment(&transaction, &job)?;
+    }
     let job = get_campaign_notify_job(&transaction, job_id)?;
     transaction.commit()?;
     Ok(job)
+}
+
+/// Confirm an assessment submitted synchronously by a successful wake command.
+///
+/// Acceptance and corrective authority remain unavailable while the wakeup is
+/// running. They only become durable when the wake succeeds and the exact
+/// evidence still matches the delivered frontier.
+fn confirm_pending_campaign_assessment(
+    connection: &Connection,
+    job: &CampaignNotifyJob,
+) -> Result<()> {
+    let campaign = load_campaign(connection, job.campaign_id)?;
+    if crate::reconcile::campaign_evidence_hash(&campaign) != job.evidence_hash {
+        return Ok(());
+    }
+    let verdict = connection
+        .query_row(
+            "SELECT verdict FROM campaign_assessments \
+             WHERE campaign_id = ?1 AND trigger = ?2 AND evidence_hash = ?3 AND confirmed = 0",
+            params![job.campaign_id, job.trigger, job.evidence_hash],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(verdict) = verdict else {
+        return Ok(());
+    };
+    let accepted = verdict == SATISFIED && crate::reconcile::campaign_evidence_satisfied(&campaign);
+    connection.execute(
+        "UPDATE campaign_assessments SET confirmed = 1, accepted = ?1 \
+         WHERE campaign_id = ?2 AND trigger = ?3",
+        params![i64::from(accepted), job.campaign_id, job.trigger],
+    )?;
+    if accepted {
+        connection.execute(
+            "UPDATE campaigns SET status = ?1 WHERE id = ?2 AND status = ?3",
+            params![ACCEPTED, job.campaign_id, PUBLISHED],
+        )?;
+    }
+    Ok(())
 }
 
 /// Mark Campaign wakeups interrupted by a prior daemon instance.
@@ -4258,60 +4305,58 @@ pub fn record_campaign_assessment(
         )));
     }
     let evidence_hash = crate::reconcile::campaign_evidence_hash(&campaign);
-    let notification = match trigger {
+    let (trigger, notification_evidence, notification_status) = match trigger {
         Some(trigger) => transaction
             .query_row(
-                "SELECT evidence_hash FROM campaign_notify_jobs \
-                 WHERE campaign_id = ?1 AND trigger = ?2 AND status = ?3",
-                params![campaign_id, trigger, CodeJobStatus::Succeeded.as_str()],
-                |row| row.get::<_, String>(0),
+                "SELECT trigger, evidence_hash, status FROM campaign_notify_jobs \
+                 WHERE campaign_id = ?1 AND trigger = ?2 AND status IN (?3, ?4)",
+                params![
+                    campaign_id,
+                    trigger,
+                    CodeJobStatus::Running.as_str(),
+                    CodeJobStatus::Succeeded.as_str()
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
             )
             .optional()?,
         None => transaction
             .query_row(
-                "SELECT evidence_hash FROM campaign_notify_jobs \
-                 WHERE campaign_id = ?1 AND status = ?2 AND evidence_hash = ?3 \
+                "SELECT trigger, evidence_hash, status FROM campaign_notify_jobs \
+                 WHERE campaign_id = ?1 AND status IN (?2, ?3) AND evidence_hash = ?4 \
                  ORDER BY id DESC LIMIT 1",
                 params![
                     campaign_id,
+                    CodeJobStatus::Running.as_str(),
                     CodeJobStatus::Succeeded.as_str(),
                     evidence_hash
                 ],
-                |row| row.get::<_, String>(0),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
             )
             .optional()?,
     }
     .ok_or_else(|| {
         Error::conflict(format!(
-            "campaign {campaign_id} has no confirmed wakeup for the requested evidence"
+            "campaign {campaign_id} has no running or confirmed wakeup for the requested evidence"
         ))
     })?;
-    if notification != evidence_hash {
+    if notification_evidence != evidence_hash {
         return Err(Error::conflict(format!(
             "assessment for campaign {campaign_id} is stale; the evidence frontier changed"
         )));
     }
-    let trigger = match trigger {
-        Some(trigger) => trigger.to_owned(),
-        None => transaction
-            .query_row(
-                "SELECT trigger FROM campaign_notify_jobs \
-                 WHERE campaign_id = ?1 AND status = ?2 AND evidence_hash = ?3 \
-                 ORDER BY id DESC LIMIT 1",
-                params![
-                    campaign_id,
-                    CodeJobStatus::Succeeded.as_str(),
-                    evidence_hash
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                Error::conflict(format!(
-                    "campaign {campaign_id} has no confirmed wakeup trigger"
-                ))
-            })?,
-    };
+    let confirmed = notification_status == CodeJobStatus::Succeeded.as_str();
     let trigger_matches = trigger == format!("frontier:{evidence_hash}")
         || trigger
             .strip_prefix("checkpoint:")
@@ -4321,13 +4366,15 @@ pub fn record_campaign_assessment(
             "assessment trigger {trigger} does not match the current campaign evidence"
         )));
     }
-    let accepted = verdict == CampaignVerdict::Satisfied
+    let accepted = confirmed
+        && verdict == CampaignVerdict::Satisfied
         && crate::reconcile::campaign_evidence_satisfied(&campaign);
     let summary = truncate_text(summary.to_owned(), MAX_CAMPAIGN_ASSESSMENT_SUMMARY);
     if let Err(error) = transaction.execute(
         "INSERT INTO campaign_assessments \
-             (campaign_id, trigger, evidence_hash, verdict, summary, accepted, created_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (campaign_id, trigger, evidence_hash, verdict, summary, accepted, confirmed, \
+              created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             campaign_id,
             trigger,
@@ -4335,6 +4382,7 @@ pub fn record_campaign_assessment(
             verdict.as_str(),
             summary,
             i64::from(accepted),
+            i64::from(confirmed),
             created_at_ms
         ],
     ) {
@@ -6097,26 +6145,19 @@ mod tests {
                 .is_none(),
             "one wakeup per exact evidence frontier"
         );
-        assert!(matches!(
-            record_campaign_assessment(
-                &mut connection,
-                campaign.id,
-                Some(&trigger),
-                CampaignVerdict::Satisfied,
-                "satisfied",
-            ),
-            Err(crate::error::Error::Conflict(_))
-        ));
-        finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
-            .expect("wakeup succeeded");
-        let campaign = record_campaign_assessment(
+        let pending = record_campaign_assessment(
             &mut connection,
             campaign.id,
             Some(&trigger),
             CampaignVerdict::Satisfied,
             "every proposal is delivered",
         )
-        .expect("assessment");
+        .expect("synchronous assessment");
+        assert_eq!(pending.status, CampaignStatus::Published);
+        assert!(pending.assessment.is_none());
+        finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup succeeded");
+        let campaign = get_campaign(&connection, campaign.id).expect("confirmed campaign");
         assert_eq!(campaign.status, CampaignStatus::Accepted);
         assert!(
             campaign
@@ -6134,6 +6175,85 @@ mod tests {
             "acceptance belongs to the Campaign, not the delivered Task"
         );
         assert_eq!(repository.id, campaign.repository_id);
+    }
+
+    #[test]
+    fn a_failed_wake_never_confirms_an_assessment_or_correction() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (repository, campaign, _task) =
+            settled_local_campaign(&mut connection, "/tmp/usine-campaign-failed-sync");
+        let crate::reconcile::CampaignDecision::StartAssessment { trigger, .. } =
+            crate::reconcile::decide_campaign(&campaign)
+        else {
+            panic!("assessment required");
+        };
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
+            .expect("notify")
+            .expect("wakeup");
+        let pending = record_campaign_assessment(
+            &mut connection,
+            campaign.id,
+            Some(&trigger),
+            CampaignVerdict::Gaps,
+            "remaining work is still required",
+        )
+        .expect("synchronous assessment");
+        assert_eq!(pending.status, CampaignStatus::Published);
+        assert!(pending.assessment.is_none());
+        finish_campaign_notify_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Failed,
+            Some("wake command failed"),
+        )
+        .expect("failed wakeup");
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert_eq!(campaign.status, CampaignStatus::Published);
+        assert!(campaign.assessment.is_none());
+        assert!(matches!(
+            propose_campaign_tasks(
+                &mut connection,
+                campaign.id,
+                &[proposal("remaining", repository.id, Vec::new())]
+            ),
+            Err(crate::error::Error::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn a_synchronous_assessment_cannot_accept_changed_evidence() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (_repository, campaign, task) =
+            settled_local_campaign(&mut connection, "/tmp/usine-campaign-sync-stale");
+        let crate::reconcile::CampaignDecision::StartAssessment { trigger, .. } =
+            crate::reconcile::decide_campaign(&campaign)
+        else {
+            panic!("assessment required");
+        };
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
+            .expect("notify")
+            .expect("wakeup");
+        record_campaign_assessment(
+            &mut connection,
+            campaign.id,
+            Some(&trigger),
+            CampaignVerdict::Satisfied,
+            "satisfied before the wake returned",
+        )
+        .expect("synchronous assessment");
+        connection
+            .execute(
+                "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+                params![SHA, task.id],
+            )
+            .expect("move evidence");
+        finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup succeeded");
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert_eq!(campaign.status, CampaignStatus::Published);
+        assert!(campaign.assessment.is_none());
     }
 
     #[test]
