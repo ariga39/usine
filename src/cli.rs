@@ -77,6 +77,31 @@ pub enum RepositoryCommand {
         #[arg(long, default_value_t = 3600)]
         max_duration_seconds: u64,
     },
+    /// Show a repository's GitHub delivery settings.
+    Delivery {
+        /// Durable repository identifier.
+        repository_id: i64,
+    },
+    /// Replace a repository's GitHub delivery settings.
+    ConfigureDelivery {
+        /// Durable repository identifier.
+        repository_id: i64,
+        /// GitHub repository owner or organization.
+        #[arg(long)]
+        owner: String,
+        /// GitHub repository name.
+        #[arg(long)]
+        name: String,
+        /// Registered pull request base branch.
+        #[arg(long)]
+        base_branch: String,
+        /// Trusted reviewer login; repeat for several reviewers.
+        #[arg(long = "trusted-reviewer", value_name = "LOGIN")]
+        trusted_reviewer: Vec<String>,
+        /// Selected CI check name; repeat for several checks.
+        #[arg(long = "check", value_name = "NAME")]
+        check: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -92,6 +117,9 @@ pub enum TaskCommand {
         /// Optional acceptance item; repeat for several items.
         #[arg(long = "acceptance", value_name = "ITEM")]
         acceptance: Vec<String>,
+        /// Authorize an expected-SHA merge once delivery clears.
+        #[arg(long)]
+        merge: bool,
     },
     /// Show one Task.
     Get {
@@ -200,12 +228,36 @@ async fn execute(cli: &Cli) -> Result<()> {
                     })),
                 )
             }
+            RepositoryCommand::Delivery { repository_id } => (
+                Method::GET,
+                format!("/repositories/{repository_id}/delivery"),
+                None,
+            ),
+            RepositoryCommand::ConfigureDelivery {
+                repository_id,
+                owner,
+                name,
+                base_branch,
+                trusted_reviewer,
+                check,
+            } => (
+                Method::POST,
+                format!("/repositories/{repository_id}/delivery"),
+                Some(json!({
+                    "owner": owner,
+                    "name": name,
+                    "base_branch": base_branch,
+                    "trusted_reviewers": trusted_reviewer,
+                    "checks": check,
+                })),
+            ),
         },
         Command::Task { command } => match command {
             TaskCommand::Admit {
                 repository,
                 base_sha,
                 acceptance,
+                merge,
             } => (
                 Method::POST,
                 "/tasks".to_owned(),
@@ -213,6 +265,7 @@ async fn execute(cli: &Cli) -> Result<()> {
                     "repository_id": repository,
                     "base_sha": base_sha,
                     "acceptance": acceptance,
+                    "authorization": { "merge": merge },
                 })),
             ),
             TaskCommand::Get { task_id } => (Method::GET, format!("/tasks/{task_id}"), None),

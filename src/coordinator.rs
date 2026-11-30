@@ -7,11 +7,13 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::codejob::{Engine, PreparedRun, RunControl, RunOutcome};
+use crate::delivery::DeliveryRuntime;
 use crate::error::{Error, Result};
 use crate::reconcile::{self, Decision};
 use crate::store::{self, CodeJobStatus, Task, TaskStatus};
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const DEFAULT_POLL_SECONDS: u64 = 10;
 
 #[derive(Clone)]
 struct ActiveRun {
@@ -34,6 +36,7 @@ struct CoordinatorState {
 /// Owns automatic per-repository execution and its cancellation lifecycle.
 pub struct Coordinator {
     engine: Arc<Engine>,
+    delivery: Arc<DeliveryRuntime>,
     state: Mutex<CoordinatorState>,
     wake: Arc<Notify>,
     shutdown: CancellationToken,
@@ -42,8 +45,13 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn new(engine: Arc<Engine>) -> Self {
+        let delivery = Arc::new(
+            DeliveryRuntime::new(Arc::clone(&engine))
+                .unwrap_or_else(|_| DeliveryRuntime::with_disabled(Arc::clone(&engine))),
+        );
         Self {
             engine,
+            delivery,
             state: Mutex::new(CoordinatorState {
                 runs: HashMap::new(),
                 manual: std::collections::HashSet::new(),
@@ -57,11 +65,13 @@ impl Coordinator {
     /// Mark jobs from a prior daemon instance interrupted and clean their VMs.
     pub async fn recover(&self) -> Result<()> {
         self.engine.recover_interrupted_jobs().await?;
+        self.engine
+            .with(store::mark_running_delivery_jobs_interrupted)?;
         self.wake();
         Ok(())
     }
 
-    /// Start the event-woken reconciler loop.
+    /// Start the event-woken reconciler and GitHub observation loops.
     pub fn start(self: &Arc<Self>) {
         let coordinator = Arc::clone(self);
         tokio::spawn(async move {
@@ -73,6 +83,24 @@ impl Coordinator {
                         if let Err(error) = coordinator.reconcile().await {
                             eprintln!("usine: reconciliation failed: {error}");
                         }
+                    }
+                }
+            }
+        });
+
+        let poller = Arc::clone(self);
+        tokio::spawn(async move {
+            let interval = poll_seconds();
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = poller.shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if let Err(error) = poller.delivery.observe_all().await {
+                            eprintln!("usine: GitHub observation failed: {error}");
+                        }
+                        poller.wake();
                     }
                 }
             }
@@ -166,6 +194,12 @@ impl Coordinator {
                         _ => Err(Error::conflict(detail)),
                     };
                 }
+                TaskStatus::ReviewedPr | TaskStatus::Merged => {
+                    return Err(Error::conflict(format!(
+                        "task {task_id} is {} and has no runnable CodeJob",
+                        task.status.as_str()
+                    )));
+                }
             }
         }
     }
@@ -196,11 +230,105 @@ impl Coordinator {
             if self.shutdown.is_cancelled() {
                 break;
             }
-            if let Decision::StartCodeJob { task_id } = reconcile::decide(&snapshot) {
-                self.start_automatic(snapshot.repository_id, task_id);
+            match reconcile::decide(&snapshot) {
+                Decision::Idle => {}
+                Decision::StartCodeJob { task_id } => {
+                    self.start_automatic(snapshot.repository_id, task_id);
+                }
+                Decision::StartPublishJob {
+                    task_id,
+                    expected_sha,
+                } => {
+                    self.start_delivery(
+                        snapshot.repository_id,
+                        task_id,
+                        DeliveryAction::Publish { expected_sha },
+                    );
+                }
+                Decision::FinishReviewedPr {
+                    task_id,
+                    expected_sha,
+                } => {
+                    self.start_delivery(
+                        snapshot.repository_id,
+                        task_id,
+                        DeliveryAction::FinishReviewed { expected_sha },
+                    );
+                }
+                Decision::StartMergeJob {
+                    task_id,
+                    expected_sha,
+                    pr_number,
+                } => {
+                    self.start_delivery(
+                        snapshot.repository_id,
+                        task_id,
+                        DeliveryAction::Merge {
+                            expected_sha,
+                            pr_number,
+                        },
+                    );
+                }
+                Decision::FailTask { task_id, failure } => {
+                    self.engine.with(|connection| {
+                        store::fail_delivery_task(connection, task_id, &failure)
+                    })?;
+                    self.wake();
+                }
             }
         }
         Ok(())
+    }
+
+    fn start_delivery(self: &Arc<Self>, repository_id: i64, task_id: i64, action: DeliveryAction) {
+        let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
+            return;
+        };
+        let coordinator = Arc::clone(self);
+        self.tracker.spawn(async move {
+            let control = RunControl {
+                cancel: run.cancel.clone(),
+                shutdown: coordinator.shutdown.clone(),
+            };
+            let result = match action {
+                DeliveryAction::Publish { expected_sha } => {
+                    coordinator
+                        .delivery
+                        .publish(task_id, &expected_sha, &control)
+                        .await
+                }
+                DeliveryAction::FinishReviewed { expected_sha } => {
+                    coordinator
+                        .delivery
+                        .finish_reviewed(task_id, &expected_sha, &control)
+                        .await
+                }
+                DeliveryAction::Merge {
+                    expected_sha,
+                    pr_number,
+                } => {
+                    coordinator
+                        .delivery
+                        .merge(task_id, &expected_sha, pr_number, &control)
+                        .await
+                }
+            };
+            if let Err(error) = result {
+                if !run.cancel.is_cancelled() && !coordinator.shutdown.is_cancelled() {
+                    let failure = error.to_string();
+                    if let Err(error) = coordinator
+                        .engine
+                        .with(|connection| store::fail_delivery_task(connection, task_id, &failure))
+                    {
+                        eprintln!(
+                            "usine: cannot record delivery failure for task {task_id}: {error}"
+                        );
+                    }
+                    eprintln!("usine: delivery for task {task_id} failed: {error}");
+                }
+            }
+            coordinator.finish_run(task_id, true);
+        });
     }
 
     fn start_automatic(self: &Arc<Self>, repository_id: i64, task_id: i64) {
@@ -318,6 +446,27 @@ impl Coordinator {
             self.wake();
         }
     }
+}
+
+enum DeliveryAction {
+    Publish {
+        expected_sha: String,
+    },
+    FinishReviewed {
+        expected_sha: String,
+    },
+    Merge {
+        expected_sha: String,
+        pr_number: i64,
+    },
+}
+
+fn poll_seconds() -> u64 {
+    std::env::var("USINE_GITHUB_POLL_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_POLL_SECONDS)
 }
 
 struct ManualRequest<'a> {
