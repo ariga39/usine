@@ -2331,3 +2331,77 @@ fn cleanup_pending_blocks_other_state_directories_until_owner_recovers() {
     owner_daemon.stop();
     other_daemon.stop();
 }
+
+#[test]
+fn abrupt_exit_during_a_vm_keeps_other_states_blocked_until_owner_recovers() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let owner_state = state_path(&temporary, "state-owner");
+    let other_state = state_path(&temporary, "state-other");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let owner_daemon = Daemon::start(&owner_state, &fake);
+    let repository = register(&owner_state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&owner_state, repository_id, "true", &[], 60);
+    let owner_task = admit(&owner_state, repository_id, &base_sha, &["owner"]);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    let owner_job = job_get(&owner_state, &json!({ "id": 1 }));
+    assert_eq!(owner_job["status"], "running", "{owner_job}");
+
+    owner_daemon.stop();
+
+    let other_daemon = Daemon::start(&other_state, &fake);
+    let other_repository = register(&other_state, &repository_path);
+    let other_repository_id = other_repository["id"].as_i64().expect("repository id");
+    configure(&other_state, other_repository_id, "true", &[], 60);
+    let other_task = admit(
+        &other_state,
+        other_repository_id,
+        &base_sha,
+        &["other state"],
+    );
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        task_get(&other_state, &other_task)["status"],
+        "admitted",
+        "the active VM owner marker must block another state"
+    );
+    assert!(failure(&other_state, &["job", "get", "1"]).contains("does not exist"));
+    assert_cleanup_blocks_task_run(&other_state, &other_task);
+
+    fs::write(fake.data.join("release"), b"").expect("release interrupted run");
+    fake.scenario("commit");
+    let owner_daemon = Daemon::start(&owner_state, &fake);
+    let owner_task = wait_for_task_status(
+        &owner_state,
+        &owner_task,
+        "checked",
+        Duration::from_secs(20),
+    );
+    assert_eq!(owner_task["status"], "checked");
+    let interrupted_job = job_get(&owner_state, &json!({ "id": 1 }));
+    assert_eq!(interrupted_job["status"], "interrupted");
+    assert_eq!(
+        interrupted_job["cleanup_pending"], false,
+        "{interrupted_job}"
+    );
+
+    let other_task = wait_for_task_status(
+        &other_state,
+        &other_task,
+        "checked",
+        Duration::from_secs(20),
+    );
+    assert_eq!(other_task["status"], "checked");
+    assert_eq!(
+        job_get(&other_state, &json!({ "id": 1 }))["status"],
+        "succeeded"
+    );
+
+    owner_daemon.stop();
+    other_daemon.stop();
+}

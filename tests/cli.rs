@@ -681,3 +681,27 @@ fn cli_fails_fast_without_a_running_daemon() {
     assert!(stderr.contains("usine daemon is not running"), "{stderr}");
     assert!(!state.exists(), "the client must not create state");
 }
+
+#[test]
+fn restart_ignores_lockfiles_for_idle_registered_repositories() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    assert!(daemon.shutdown().success());
+
+    fs::remove_dir_all(&repository_path).expect("remove idle repository");
+    let daemon = Daemon::start(&state);
+    assert_eq!(run_json(&state, &["repository", "get", "1"]), repository);
+    assert!(daemon.shutdown().success());
+}
