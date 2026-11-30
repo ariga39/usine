@@ -1,11 +1,12 @@
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use fs2::FileExt;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
@@ -2784,4 +2785,84 @@ fn preflight_failure_after_interrupted_candidate_does_not_return_the_old_job() {
     );
     wait_for_task_status(&state, &next, "checked", Duration::from_secs(10));
     daemon.stop();
+}
+
+#[test]
+fn recovery_continues_when_an_unavailable_repository_still_has_pending_cleanup() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold_cleanup_fails");
+    let state = state_path(&temporary, "state");
+    let owner_path = temporary.path().join("owner");
+    let healthy_path = temporary.path().join("healthy");
+    init_repository(&owner_path);
+    init_repository(&healthy_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let owner_repository = register(&state, &owner_path);
+    let owner_repository_id = owner_repository["id"].as_i64().expect("repository id");
+    let healthy_repository = register(&state, &healthy_path);
+    let healthy_repository_id = healthy_repository["id"].as_i64().expect("repository id");
+    configure(&state, owner_repository_id, "true", &[], 60);
+    configure(&state, healthy_repository_id, "true", &[], 60);
+
+    let owner_task = admit(
+        &state,
+        owner_repository_id,
+        &head_sha(&owner_path),
+        &["owner"],
+    );
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    let owner_task_id = owner_task["id"].as_i64().expect("task id").to_string();
+    assert_eq!(
+        run_json(&state, &["task", "cancel", &owner_task_id])["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        job_get(&state, &json!({ "id": 1 }))["cleanup_pending"],
+        true
+    );
+
+    let healthy_lock_path = healthy_path.join(".git").join("usine-codejob.lock");
+    let healthy_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&healthy_lock_path)
+        .expect("healthy repository lock");
+    FileExt::try_lock_exclusive(&healthy_lock).expect("hold healthy repository lock");
+    fake.scenario("commit");
+    let healthy_task = admit(
+        &state,
+        healthy_repository_id,
+        &head_sha(&healthy_path),
+        &["healthy"],
+    );
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(task_get(&state, &healthy_task)["status"], "admitted");
+    assert!(failure(&state, &["job", "get", "2"]).contains("does not exist"));
+
+    daemon.stop();
+    drop(healthy_lock);
+    let moved_owner = temporary.path().join("owner-moved");
+    fs::rename(&owner_path, &moved_owner).expect("move unavailable repository");
+
+    let daemon = Daemon::start(&state, &fake);
+    let healthy_task =
+        wait_for_task_status(&state, &healthy_task, "checked", Duration::from_secs(10));
+    assert_eq!(healthy_task["status"], "checked");
+    assert_eq!(job_get(&state, &json!({ "id": 2 }))["status"], "succeeded");
+    let owner_job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(owner_job["status"], "cancelled");
+    assert_eq!(owner_job["cleanup_pending"], true, "{owner_job}");
+    let marker = fs::read_to_string(moved_owner.join(".git").join("usine-codejob.lock"))
+        .expect("preserved owner marker");
+    assert!(!marker.trim().is_empty(), "the owner marker must remain");
+    assert!(
+        daemon.log_text().contains("cannot recover repository"),
+        "the repo-local recovery error must be reported:\n{}",
+        daemon.log_text()
+    );
+    daemon.shutdown();
 }
