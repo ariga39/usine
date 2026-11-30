@@ -18,6 +18,7 @@ pub struct ReviewObservation {
     pub state: String,
     pub author: String,
     pub body: String,
+    pub submitted_at: Option<String>,
 }
 
 /// One observed GitHub check run.
@@ -187,6 +188,7 @@ impl GitHubClient {
                 state: review.state,
                 author: review.user.login,
                 body: review.body.unwrap_or_default(),
+                submitted_at: review.submitted_at,
             })
             .collect())
     }
@@ -380,6 +382,7 @@ struct ReviewJson {
     commit_id: String,
     state: String,
     body: Option<String>,
+    submitted_at: Option<String>,
     user: UserJson,
 }
 
@@ -430,6 +433,7 @@ mod tests {
                 "commit_id": "2222222222222222222222222222222222222222",
                 "state": "PENDING",
                 "body": null,
+                "submitted_at": null,
                 "user": { "login": "compte-rendu[bot]", "type": "Bot" }
             }])
         } else {
@@ -438,6 +442,7 @@ mod tests {
                 "commit_id": "2222222222222222222222222222222222222222",
                 "state": "APPROVED",
                 "body": "cleared",
+                "submitted_at": "2026-01-02T03:04:05Z",
                 "user": { "login": "compte-rendu[bot]", "type": "Bot" }
             }])
         };
@@ -547,6 +552,10 @@ mod tests {
         assert_eq!(reviews.len(), 2);
         assert_eq!(reviews[1].state, "APPROVED");
         assert_eq!(reviews[1].author, "compte-rendu[bot]");
+        assert_eq!(
+            reviews[1].submitted_at.as_deref(),
+            Some("2026-01-02T03:04:05Z")
+        );
         let checks = client
             .list_check_runs("o", "r", "2222222222222222222222222222222222222222")
             .await
