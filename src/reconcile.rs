@@ -9,6 +9,12 @@ pub enum Decision {
     Idle,
     /// Start one `CodeJob` for the oldest admitted Task.
     StartCodeJob { task_id: i64 },
+    /// Start one repair `CodeJob` seeded at the reviewed commit.
+    StartRepairCodeJob {
+        task_id: i64,
+        reviewed_sha: String,
+        review_id: i64,
+    },
     /// Push the verified candidate and create or reuse its pull request.
     StartPublishJob { task_id: i64, expected_sha: String },
     /// Finish without merging once the exact PR head is still cleared.
@@ -139,14 +145,31 @@ pub(crate) fn decide_delivery(
             expected_sha: candidate_sha,
         };
     }
+    let reviews = snapshot.reviews_for(&candidate_sha).collect::<Vec<_>>();
+    let verdict = review_verdict(reviews.iter().copied(), &settings.trusted_reviewers);
+    if verdict.changes_requested {
+        let Some(trigger) = latest_unresolved_changes_requested(
+            reviews.iter().copied(),
+            &settings.trusted_reviewers,
+        ) else {
+            return Decision::Idle;
+        };
+        if snapshot
+            .repair_attempt(&trigger.sha, trigger.review_id)
+            .is_some()
+        {
+            return Decision::Idle;
+        }
+        return Decision::StartRepairCodeJob {
+            task_id,
+            reviewed_sha: trigger.sha.clone(),
+            review_id: trigger.review_id,
+        };
+    }
     if !selected_checks_pass(settings, snapshot, &candidate_sha) {
         return Decision::Idle;
     }
-    let verdict = review_verdict(
-        snapshot.reviews_for(&candidate_sha),
-        &settings.trusted_reviewers,
-    );
-    if verdict.changes_requested || !verdict.approved {
+    if !verdict.approved {
         return Decision::Idle;
     }
     if task.authorization.merge {
@@ -249,6 +272,49 @@ pub fn review_verdict<'a>(
         approved,
         changes_requested,
     }
+}
+
+/// Select the latest effective trusted `CHANGES_REQUESTED` review.
+///
+/// The selected review is the one repair feedback is collected from. When two
+/// reviewers both request changes, the newer review wins deterministically and
+/// the older one cannot widen the repair brief.
+pub fn latest_unresolved_changes_requested<'a>(
+    reviews: impl Iterator<Item = &'a ReviewFact>,
+    trusted_reviewers: &[String],
+) -> Option<&'a ReviewFact> {
+    let mut by_reviewer: std::collections::HashMap<String, &'a ReviewFact> =
+        std::collections::HashMap::new();
+    let mut ordered = reviews.collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        left.submitted_at
+            .cmp(&right.submitted_at)
+            .then_with(|| left.review_id.cmp(&right.review_id))
+    });
+    for review in ordered {
+        if !trusted_reviewers
+            .iter()
+            .any(|trusted| trusted.eq_ignore_ascii_case(&review.author))
+        {
+            continue;
+        }
+        match review.state.as_str() {
+            "APPROVED" | "CHANGES_REQUESTED" => {
+                by_reviewer.insert(review.author.to_ascii_lowercase(), review);
+            }
+            // A specific dismissed record is no longer effective, and a later
+            // COMMENTED review cannot shadow an earlier decision.
+            _ => {}
+        }
+    }
+    by_reviewer
+        .into_values()
+        .filter(|review| review.state == "CHANGES_REQUESTED")
+        .max_by(|left, right| {
+            left.submitted_at
+                .cmp(&right.submitted_at)
+                .then_with(|| left.review_id.cmp(&right.review_id))
+        })
 }
 
 #[cfg(test)]
@@ -367,7 +433,9 @@ mod tests {
             task: task(false),
             pr: Some(pr(CANDIDATE, "main")),
             reviews: vec![review(1, CANDIDATE, "APPROVED", "compte-rendu")],
+            review_comments: Vec::new(),
             checks: vec![check(CANDIDATE, "completed", Some("success"))],
+            repairs: Vec::new(),
         });
         snapshot
     }
@@ -416,7 +484,9 @@ mod tests {
             task,
             pr: None,
             reviews: Vec::new(),
+            review_comments: Vec::new(),
             checks: Vec::new(),
+            repairs: Vec::new(),
         });
         assert_eq!(
             decide(&snapshot),
@@ -606,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn dismissed_later_approval_still_blocks_delivery_decision() {
+    fn dismissed_later_approval_still_requests_repair() {
         let mut snapshot = approved_snapshot();
         let delivery = snapshot.delivery_task.as_mut().expect("task");
         delivery
@@ -620,7 +690,14 @@ mod tests {
             review(2, CANDIDATE, "DISMISSED", "reviewer-a"),
             review(3, CANDIDATE, "APPROVED", "reviewer-b"),
         ];
-        assert_eq!(decide(&snapshot), Decision::Idle);
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                review_id: 1,
+            }
+        );
     }
 
     #[test]
@@ -793,5 +870,152 @@ mod tests {
             snapshot.delivery_task.as_mut().expect("task").checks = checks;
             assert_eq!(decide(&snapshot), Decision::Idle);
         }
+    }
+
+    fn changes_requested_snapshot(reviews: Vec<ReviewFact>) -> RepositorySnapshot {
+        let mut snapshot = approved_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery.reviews = reviews;
+        delivery.checks.clear();
+        snapshot
+    }
+
+    #[test]
+    fn starts_one_repair_for_the_triggering_changes_requested_review() {
+        let snapshot = changes_requested_snapshot(vec![review(
+            5,
+            CANDIDATE,
+            "CHANGES_REQUESTED",
+            "compte-rendu",
+        )]);
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                review_id: 5,
+            }
+        );
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                review_id: 5,
+            },
+            "unchanged facts must converge on the same repair"
+        );
+    }
+
+    #[test]
+    fn deduplicates_a_repair_for_the_same_sha_and_review() {
+        let mut snapshot = changes_requested_snapshot(vec![review(
+            5,
+            CANDIDATE,
+            "CHANGES_REQUESTED",
+            "compte-rendu",
+        )]);
+        snapshot.delivery_task.as_mut().expect("task").repairs =
+            vec![crate::store::RepairAttempt {
+                source_sha: CANDIDATE.to_owned(),
+                review_id: 5,
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn a_different_review_on_the_same_head_starts_its_own_repair() {
+        let mut snapshot = changes_requested_snapshot(vec![review(
+            6,
+            CANDIDATE,
+            "CHANGES_REQUESTED",
+            "compte-rendu",
+        )]);
+        snapshot.delivery_task.as_mut().expect("task").repairs =
+            vec![crate::store::RepairAttempt {
+                source_sha: CANDIDATE.to_owned(),
+                review_id: 5,
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                review_id: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn repair_uses_the_newest_unresolved_changes_requested_review() {
+        let snapshot = changes_requested_snapshot(vec![
+            review_at(
+                5,
+                CANDIDATE,
+                "CHANGES_REQUESTED",
+                "reviewer-a",
+                Some("2026-01-01T00:00:05Z"),
+            ),
+            review_at(
+                6,
+                CANDIDATE,
+                "CHANGES_REQUESTED",
+                "reviewer-b",
+                Some("2026-01-01T00:00:06Z"),
+            ),
+        ]);
+        let mut snapshot = snapshot;
+        snapshot
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .task
+            .delivery
+            .as_mut()
+            .expect("settings")
+            .trusted_reviewers = vec!["reviewer-a".to_owned(), "reviewer-b".to_owned()];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                review_id: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn untrusted_changes_requested_does_not_start_a_repair() {
+        let snapshot = changes_requested_snapshot(vec![review(
+            5,
+            CANDIDATE,
+            "CHANGES_REQUESTED",
+            "bystander",
+        )]);
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn changes_requested_on_an_older_sha_does_not_start_a_repair() {
+        let snapshot =
+            changes_requested_snapshot(vec![review(5, STALE, "CHANGES_REQUESTED", "compte-rendu")]);
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn refuses_to_repair_a_diverged_remote_head() {
+        let mut snapshot = changes_requested_snapshot(vec![review(
+            5,
+            CANDIDATE,
+            "CHANGES_REQUESTED",
+            "compte-rendu",
+        )]);
+        snapshot.delivery_task.as_mut().expect("task").pr = Some(pr(STALE, "main"));
+        assert!(matches!(
+            decide(&snapshot),
+            Decision::FailTask { task_id: 7, .. }
+        ));
     }
 }

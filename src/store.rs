@@ -24,6 +24,9 @@ const PUBLISH: &str = "publish";
 const MERGE: &str = "merge";
 const BASE_SHA_LENGTH: usize = 40;
 const TASK_BRANCH_PREFIX: &str = "usine";
+const MAX_REPAIR_COMMENTS: usize = 50;
+const MAX_REPAIR_COMMENT_LENGTH: usize = 4096;
+const MAX_REPAIR_FEEDBACK_LENGTH: usize = 32 * 1024;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -113,6 +116,18 @@ CREATE TABLE IF NOT EXISTS github_reviews (
     body         TEXT NOT NULL,
     submitted_at TEXT,
     PRIMARY KEY (task_id, review_id)
+);
+
+CREATE TABLE IF NOT EXISTS github_review_comments (
+    task_id    INTEGER NOT NULL REFERENCES tasks(id),
+    comment_id INTEGER NOT NULL,
+    review_id  INTEGER NOT NULL,
+    sha        TEXT NOT NULL,
+    author     TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    line       INTEGER,
+    body       TEXT NOT NULL,
+    PRIMARY KEY (task_id, comment_id)
 );
 
 CREATE TABLE IF NOT EXISTS github_check_runs (
@@ -376,6 +391,8 @@ pub struct CodeJob {
     pub checks: Vec<CheckEvidence>,
     pub failure: Option<String>,
     pub cleanup_pending: bool,
+    pub repair_review_id: Option<i64>,
+    pub repair_feedback: Option<RepairFeedback>,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
 }
@@ -433,6 +450,44 @@ pub struct ReviewFact {
     pub submitted_at: Option<String>,
 }
 
+/// Durable GitHub observation for one inline review comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCommentFact {
+    pub comment_id: i64,
+    pub review_id: i64,
+    pub sha: String,
+    pub author: String,
+    pub path: String,
+    pub line: Option<i64>,
+    pub body: String,
+}
+
+/// One bounded inline comment included in a repair brief.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairComment {
+    pub path: String,
+    pub line: Option<i64>,
+    pub body: String,
+}
+
+/// The exact untrusted feedback that triggered one repair round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairFeedback {
+    pub review_id: i64,
+    pub reviewed_sha: String,
+    pub author: String,
+    pub body: String,
+    pub comments: Vec<RepairComment>,
+}
+
+/// One durable repair attempt linked to its triggering review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairAttempt {
+    pub source_sha: String,
+    pub review_id: i64,
+    pub status: CodeJobStatus,
+}
+
 /// Durable GitHub observation for one selected CI check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckFact {
@@ -461,7 +516,9 @@ pub struct DeliveryTaskSnapshot {
     pub task: Task,
     pub pr: Option<PullRequestFact>,
     pub reviews: Vec<ReviewFact>,
+    pub review_comments: Vec<ReviewCommentFact>,
     pub checks: Vec<CheckFact>,
+    pub repairs: Vec<RepairAttempt>,
 }
 
 impl DeliveryTaskSnapshot {
@@ -471,6 +528,12 @@ impl DeliveryTaskSnapshot {
 
     pub fn checks_for(&self, sha: &str) -> impl Iterator<Item = &CheckFact> {
         self.checks.iter().filter(move |check| check.sha == sha)
+    }
+
+    pub fn repair_attempt(&self, sha: &str, review_id: i64) -> Option<&RepairAttempt> {
+        self.repairs
+            .iter()
+            .find(|repair| repair.source_sha == sha && repair.review_id == review_id)
     }
 }
 
@@ -555,6 +618,20 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
         "cleanup_pending",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_column(&connection, "code_jobs", "repair_review_id", "INTEGER")?;
+    ensure_column(&connection, "code_jobs", "repair_feedback", "TEXT")?;
+    connection
+        .execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_repair_per_review \
+                ON code_jobs(task_id, source_sha, repair_review_id) \
+                WHERE repair_review_id IS NOT NULL;",
+        )
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot initialize repair deduplication in {}: {error}",
+                path.display()
+            ))
+        })?;
     ensure_column(
         &connection,
         "pull_requests",
@@ -918,6 +995,48 @@ fn load_delivery_task(connection: &Connection, task: Task) -> Result<DeliveryTas
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let mut statement = connection.prepare(
+        "SELECT comment_id, review_id, sha, author, path, line, body \
+         FROM github_review_comments WHERE task_id = ?1 ORDER BY comment_id",
+    )?;
+    let review_comments = statement
+        .query_map([task.id], |row| {
+            Ok(ReviewCommentFact {
+                comment_id: row.get(0)?,
+                review_id: row.get(1)?,
+                sha: row.get(2)?,
+                author: row.get(3)?,
+                path: row.get(4)?,
+                line: row.get(5)?,
+                body: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let mut statement = connection.prepare(
+        "SELECT source_sha, repair_review_id, status FROM code_jobs \
+         WHERE task_id = ?1 AND repair_review_id IS NOT NULL ORDER BY id",
+    )?;
+    let repairs = statement
+        .query_map([task.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let repairs = repairs
+        .into_iter()
+        .map(|(source_sha, review_id, status)| {
+            Ok(RepairAttempt {
+                source_sha,
+                review_id,
+                status: CodeJobStatus::parse(&status)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut statement = connection.prepare(
         "SELECT sha, name, run_id, status, conclusion \
          FROM github_check_runs WHERE task_id = ?1 ORDER BY name, run_id",
     )?;
@@ -937,7 +1056,9 @@ fn load_delivery_task(connection: &Connection, task: Task) -> Result<DeliveryTas
         task,
         pr,
         reviews,
+        review_comments,
         checks,
+        repairs,
     })
 }
 
@@ -1432,10 +1553,15 @@ pub fn replace_observations(
     task_id: i64,
     head_sha: &str,
     reviews: &[ReviewFact],
+    comments: &[ReviewCommentFact],
     checks: &[CheckFact],
 ) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute("DELETE FROM github_reviews WHERE task_id = ?1", [task_id])?;
+    transaction.execute(
+        "DELETE FROM github_review_comments WHERE task_id = ?1",
+        [task_id],
+    )?;
     transaction.execute(
         "DELETE FROM github_check_runs WHERE task_id = ?1 AND sha = ?2",
         params![task_id, head_sha],
@@ -1453,6 +1579,23 @@ pub fn replace_observations(
                 review.author,
                 review.body,
                 review.submitted_at
+            ],
+        )?;
+    }
+    for comment in comments {
+        transaction.execute(
+            "INSERT OR REPLACE INTO github_review_comments \
+                 (task_id, comment_id, review_id, sha, author, path, line, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                task_id,
+                comment.comment_id,
+                comment.review_id,
+                comment.sha,
+                comment.author,
+                comment.path,
+                comment.line,
+                comment.body
             ],
         )?;
     }
@@ -1475,7 +1618,101 @@ pub fn replace_observations(
     Ok(())
 }
 
-/// Each registered repository and its one pending delivery Task, if any.
+/// Collect only the triggering review's body and inline comments.
+///
+/// Ordinary issue comments never reach this table, and comments for another
+/// review or another commit are excluded here even when they were observed for
+/// the same pull request.
+pub fn repair_feedback(
+    connection: &Connection,
+    task_id: i64,
+    reviewed_sha: &str,
+    review_id: i64,
+    trusted_reviewers: &[String],
+) -> Result<Option<RepairFeedback>> {
+    let review = connection
+        .query_row(
+            "SELECT review_id, sha, state, author, body \
+             FROM github_reviews WHERE task_id = ?1 AND review_id = ?2 AND sha = ?3",
+            params![task_id, review_id, reviewed_sha],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((review_id, sha, state, author, body)) = review else {
+        return Ok(None);
+    };
+    if state != "CHANGES_REQUESTED"
+        || !trusted_reviewers
+            .iter()
+            .any(|trusted| trusted.eq_ignore_ascii_case(&author))
+    {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare(
+        "SELECT path, line, body FROM github_review_comments \
+         WHERE task_id = ?1 AND review_id = ?2 AND sha = ?3 ORDER BY comment_id",
+    )?;
+    let rows = statement
+        .query_map(params![task_id, review_id, sha], |row| {
+            Ok(RepairComment {
+                path: row.get(0)?,
+                line: row.get(1)?,
+                body: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    Ok(Some(bound_repair_feedback(RepairFeedback {
+        review_id,
+        reviewed_sha: sha,
+        author,
+        body,
+        comments: rows,
+    })))
+}
+
+fn bound_repair_feedback(mut feedback: RepairFeedback) -> RepairFeedback {
+    feedback.body = truncate_text(feedback.body, MAX_REPAIR_FEEDBACK_LENGTH);
+    feedback.comments.truncate(MAX_REPAIR_COMMENTS);
+    let mut total = feedback.body.len();
+    feedback.comments = feedback
+        .comments
+        .into_iter()
+        .take_while(|comment| {
+            let body = truncate_text(comment.body.clone(), MAX_REPAIR_COMMENT_LENGTH);
+            let size = body.len() + comment.path.len() + 32;
+            if total.saturating_add(size) > MAX_REPAIR_FEEDBACK_LENGTH {
+                return false;
+            }
+            total += size;
+            true
+        })
+        .map(|mut comment| {
+            comment.body = truncate_text(comment.body, MAX_REPAIR_COMMENT_LENGTH);
+            comment
+        })
+        .collect();
+    feedback
+}
+
+fn truncate_text(value: String, limit: usize) -> String {
+    if value.len() <= limit {
+        return value;
+    }
+    let mut end = limit;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
+}
 pub fn delivery_ownership_facts(connection: &Connection) -> Result<Vec<(i64, Option<i64>)>> {
     let mut statement = connection.prepare(
         "SELECT r.id, (\
@@ -1566,43 +1803,116 @@ pub fn start_code_job(
              branch = COALESCE(branch, ?1) WHERE id = ?2",
         params![branch, task_id],
     )?;
+    let job = insert_code_job(
+        &transaction,
+        repository_id,
+        task_id,
+        source_sha,
+        vm_namespace,
+        None,
+    )?;
+    transaction.commit()?;
+    Ok(job)
+}
 
+/// Create one durable repair `CodeJob` for its exact triggering review.
+///
+/// The partial unique index on `(task_id, source_sha, repair_review_id)` is the
+/// authority for at-most-once repair dispatch per `(sha, review_id)`.
+pub fn start_repair_code_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    feedback: &RepairFeedback,
+    vm_namespace: &str,
+) -> Result<CodeJob> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.repository_id != repository_id {
+        return Err(Error::invalid(format!(
+            "task {task_id} does not belong to repository {repository_id}"
+        )));
+    }
+    if task.status != TaskStatus::Checked || !task.delivery_pending {
+        return Err(Error::conflict(format!(
+            "task {task_id} is {} without pending delivery and cannot be repaired",
+            task.status.as_str()
+        )));
+    }
+    if task.candidate_sha.as_deref() != Some(feedback.reviewed_sha.as_str()) {
+        return Err(Error::conflict(format!(
+            "task {task_id} candidate no longer matches reviewed commit {}",
+            feedback.reviewed_sha
+        )));
+    }
+    if task.branch.is_none() {
+        return Err(Error::conflict(format!(
+            "task {task_id} has no stable branch for repair"
+        )));
+    }
+    let job = insert_code_job(
+        &transaction,
+        repository_id,
+        task_id,
+        &feedback.reviewed_sha,
+        vm_namespace,
+        Some(feedback),
+    )?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+fn insert_code_job(
+    connection: &Connection,
+    repository_id: i64,
+    task_id: i64,
+    source_sha: &str,
+    vm_namespace: &str,
+    repair: Option<&RepairFeedback>,
+) -> Result<CodeJob> {
     let created_at_ms = now_ms()?;
-    if let Err(error) = transaction.execute(
+    let repair_review_id = repair.map(|feedback| feedback.review_id);
+    let repair_feedback = repair.map(serde_json::to_string).transpose()?;
+    if let Err(error) = connection.execute(
         "INSERT INTO code_jobs \
              (repository_id, task_id, status, source_sha, implementer_vm, verifier_vm, \
-              checks, created_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, '', '', '[]', ?5)",
+              checks, repair_review_id, repair_feedback, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, '', '', '[]', ?5, ?6, ?7)",
         params![
             repository_id,
             task_id,
             CodeJobStatus::Running.as_str(),
             source_sha,
+            repair_review_id,
+            repair_feedback,
             created_at_ms
         ],
     ) {
-        return Err(map_active_job_error(error, repository_id));
+        return Err(map_code_job_error(error, repository_id, repair.is_some()));
     }
-    let job_id = transaction.last_insert_rowid();
+    let job_id = connection.last_insert_rowid();
     let implementer_vm = format!("{vm_namespace}-{job_id}-implementer");
     let verifier_vm = format!("{vm_namespace}-{job_id}-verifier");
-    transaction.execute(
+    connection.execute(
         "UPDATE code_jobs SET implementer_vm = ?1, verifier_vm = ?2 WHERE id = ?3",
         params![implementer_vm, verifier_vm, job_id],
     )?;
-    let job = get_code_job(&transaction, job_id)?;
-    transaction.commit()?;
+    let job = get_code_job(connection, job_id)?;
     Ok(job)
 }
 
-fn map_active_job_error(error: rusqlite::Error, repository_id: i64) -> Error {
+fn map_code_job_error(error: rusqlite::Error, repository_id: i64, repair: bool) -> Error {
     match &error {
         rusqlite::Error::SqliteFailure(code, _)
             if code.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
-            Error::conflict(format!(
-                "repository {repository_id} already has an active CodeJob"
-            ))
+            if repair {
+                Error::conflict("this review already has a repair CodeJob")
+            } else {
+                Error::conflict(format!(
+                    "repository {repository_id} already has an active CodeJob"
+                ))
+            }
         }
         _ => Error::Database(error),
     }
@@ -1724,6 +2034,29 @@ pub fn finish_code_job(
             ],
         )?;
     }
+    if job.repair_review_id.is_some() && task.status == TaskStatus::Checked {
+        let repair_failure = match status {
+            CodeJobStatus::Failed => Some(failure.unwrap_or("repair CodeJob failed")),
+            CodeJobStatus::Interrupted => Some(
+                "repair CodeJob was interrupted before its candidate was verified; \
+                 the task is failed rather than publishing an unverified commit",
+            ),
+            _ => None,
+        };
+        if let Some(repair_failure) = repair_failure {
+            transaction.execute(
+                "UPDATE tasks SET status = ?1, candidate_sha = ?2, failure = ?3, \
+                     delivery_pending = 0 WHERE id = ?4 AND status = ?5",
+                params![
+                    TaskStatus::Failed.as_str(),
+                    job.source_sha,
+                    repair_failure,
+                    job.task_id,
+                    TaskStatus::Checked.as_str()
+                ],
+            )?;
+        }
+    }
     let job = get_code_job(&transaction, job_id)?;
     transaction.commit()?;
     Ok(job)
@@ -1745,10 +2078,26 @@ pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<
              SELECT task_id FROM code_jobs WHERE status = ?2)",
         params![ADMITTED, INTERRUPTED],
     )?;
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, candidate_sha = (\
+             SELECT source_sha FROM code_jobs c WHERE c.task_id = tasks.id \
+             AND c.repair_review_id IS NOT NULL ORDER BY c.id DESC LIMIT 1\
+         ), failure = ?2, delivery_pending = 0 \
+         WHERE status = ?3 AND id IN (\
+             SELECT task_id FROM code_jobs \
+             WHERE status = ?4 AND repair_review_id IS NOT NULL)",
+        params![
+            FAILED,
+            "repair CodeJob was interrupted before its candidate was verified; \
+             the task is failed rather than publishing an unverified commit",
+            CHECKED,
+            INTERRUPTED
+        ],
+    )?;
     let mut statement = transaction.prepare(
         "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                 implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                created_at_ms, finished_at_ms \
+                repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
          FROM code_jobs WHERE cleanup_pending = 1 ORDER BY id",
     )?;
     let jobs = statement
@@ -1776,7 +2125,7 @@ pub fn latest_code_job_for_task(connection: &Connection, task_id: i64) -> Result
         .query_row(
             "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                     implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                    created_at_ms, finished_at_ms \
+                    repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
              FROM code_jobs WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
             [task_id],
             stored_code_job_row,
@@ -1791,7 +2140,7 @@ pub fn get_code_job(connection: &Connection, id: i64) -> Result<CodeJob> {
         .query_row(
             "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                     implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                    created_at_ms, finished_at_ms \
+                    repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
              FROM code_jobs WHERE id = ?1",
             [id],
             stored_code_job_row,
@@ -1808,7 +2157,7 @@ pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<V
             let mut statement = connection.prepare(
                 "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                         implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                        created_at_ms, finished_at_ms \
+                        repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
                  FROM code_jobs WHERE task_id = ?1 ORDER BY id",
             )?;
             let rows = statement.query_map([task_id], stored_code_job_row)?;
@@ -1820,7 +2169,7 @@ pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<V
             let mut statement = connection.prepare(
                 "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                         implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                        created_at_ms, finished_at_ms \
+                        repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
                  FROM code_jobs ORDER BY id",
             )?;
             let rows = statement.query_map([], stored_code_job_row)?;
@@ -1962,6 +2311,8 @@ struct StoredCodeJob {
     checks: String,
     failure: Option<String>,
     cleanup_pending: bool,
+    repair_review_id: Option<i64>,
+    repair_feedback: Option<String>,
     created_at_ms: i64,
     finished_at_ms: Option<i64>,
 }
@@ -1980,6 +2331,11 @@ impl StoredCodeJob {
             checks: serde_json::from_str(&self.checks)?,
             failure: self.failure,
             cleanup_pending: self.cleanup_pending,
+            repair_review_id: self.repair_review_id,
+            repair_feedback: self
+                .repair_feedback
+                .map(|feedback| serde_json::from_str(&feedback))
+                .transpose()?,
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at_ms,
         })
@@ -1999,8 +2355,10 @@ fn stored_code_job_row(row: &Row<'_>) -> rusqlite::Result<StoredCodeJob> {
         checks: row.get(8)?,
         failure: row.get(9)?,
         cleanup_pending: row.get(10)?,
-        created_at_ms: row.get(11)?,
-        finished_at_ms: row.get(12)?,
+        repair_review_id: row.get(11)?,
+        repair_feedback: row.get(12)?,
+        created_at_ms: row.get(13)?,
+        finished_at_ms: row.get(14)?,
     })
 }
 
@@ -2010,14 +2368,18 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CodeJobStatus, DeliverySettings, ProjectCheck, RepositoryConfiguration, ReviewFact,
-        TaskAuthorization, admit_task, finish_code_job, get_checked_task, get_task,
-        load_delivery_task, open, reconciliation_snapshots, register_repository,
-        set_delivery_settings, set_repository_configuration, start_code_job, upsert_review,
+        CodeJobStatus, DeliverySettings, ProjectCheck, RepairComment, RepairFeedback,
+        RepositoryConfiguration, ReviewCommentFact, ReviewFact, TaskAuthorization, TaskStatus,
+        admit_task, finish_code_job, get_checked_task, get_task, load_delivery_task, open,
+        reconciliation_snapshots, record_code_job_candidate, register_repository, repair_feedback,
+        set_delivery_settings, set_repository_configuration, start_code_job, start_repair_code_job,
+        upsert_review,
     };
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     const CANDIDATE: &str = "2222222222222222222222222222222222222222";
+    const REPAIRED: &str = "4444444444444444444444444444444444444444";
+    const STALE: &str = "3333333333333333333333333333333333333333";
 
     #[test]
     fn fresh_databases_reusing_a_path_get_distinct_task_branches() {
@@ -2278,5 +2640,337 @@ mod tests {
         )
         .expect_err("blank owner");
         assert!(matches!(error, crate::error::Error::Invalid(_)));
+    }
+
+    fn checked_task(connection: &mut rusqlite::Connection) -> i64 {
+        let repository =
+            register_repository(connection, "/tmp/usine-repair-repository").expect("repository");
+        set_delivery_settings(
+            connection,
+            repository.id,
+            &DeliverySettings {
+                owner: "owner".to_owned(),
+                name: "repository".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: vec!["compte-rendu".to_owned()],
+            },
+        )
+        .expect("delivery settings");
+        let task = admit_task(
+            connection,
+            repository.id,
+            SHA,
+            vec!["keep the original behavior".to_owned()],
+            TaskAuthorization { merge: false },
+        )
+        .expect("task");
+        connection
+            .execute(
+                "UPDATE tasks SET status = 'checked', candidate_sha = ?1, published_sha = ?1, \
+                 branch = 'usine/test/task-1', delivery_pending = 1 WHERE id = ?2",
+                rusqlite::params![CANDIDATE, task.id],
+            )
+            .expect("checked task");
+        task.id
+    }
+
+    fn comment(
+        connection: &mut rusqlite::Connection,
+        task_id: i64,
+        comment_id: i64,
+        review_id: i64,
+        sha: &str,
+        body: &str,
+    ) {
+        connection
+            .execute(
+                "INSERT INTO github_review_comments \
+                     (task_id, comment_id, review_id, sha, author, path, line, body) \
+                 VALUES (?1, ?2, ?3, ?4, 'compte-rendu', 'src/lib.rs', 7, ?5)",
+                rusqlite::params![task_id, comment_id, review_id, sha, body],
+            )
+            .expect("comment");
+    }
+
+    #[test]
+    fn repair_feedback_keeps_only_the_triggering_review_on_the_reviewed_sha() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 5,
+                sha: CANDIDATE.to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "please fix the boundary".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+            },
+        )
+        .expect("triggering review");
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+                author: "bystander".to_owned(),
+                body: "ignore this review".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:02Z".to_owned()),
+            },
+        )
+        .expect("bystander review");
+        comment(
+            &mut connection,
+            task_id,
+            100,
+            5,
+            CANDIDATE,
+            "fix the edge case",
+        );
+        comment(
+            &mut connection,
+            task_id,
+            101,
+            6,
+            CANDIDATE,
+            "bystander comment",
+        );
+        comment(
+            &mut connection,
+            task_id,
+            102,
+            5,
+            STALE,
+            "comment on an older head",
+        );
+
+        let feedback = repair_feedback(
+            &connection,
+            task_id,
+            CANDIDATE,
+            5,
+            &["compte-rendu".to_owned()],
+        )
+        .expect("feedback")
+        .expect("triggering feedback");
+        assert_eq!(feedback.review_id, 5);
+        assert_eq!(feedback.reviewed_sha, CANDIDATE);
+        assert_eq!(feedback.body, "please fix the boundary");
+        assert_eq!(
+            feedback.comments,
+            vec![RepairComment {
+                path: "src/lib.rs".to_owned(),
+                line: Some(7),
+                body: "fix the edge case".to_owned(),
+            }],
+            "only the triggering review's comments on the reviewed head may be used"
+        );
+    }
+
+    #[test]
+    fn repair_feedback_requires_a_trusted_changes_requested_review() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 5,
+                sha: CANDIDATE.to_owned(),
+                state: "APPROVED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "cleared".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+            },
+        )
+        .expect("approved review");
+        assert!(
+            repair_feedback(
+                &connection,
+                task_id,
+                CANDIDATE,
+                5,
+                &["compte-rendu".to_owned()]
+            )
+            .expect("feedback")
+            .is_none()
+        );
+        assert!(
+            repair_feedback(
+                &connection,
+                task_id,
+                CANDIDATE,
+                5,
+                &["someone-else".to_owned()]
+            )
+            .expect("feedback")
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_review_can_trigger_only_one_repair_code_job() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        let feedback = RepairFeedback {
+            review_id: 5,
+            reviewed_sha: CANDIDATE.to_owned(),
+            author: "compte-rendu".to_owned(),
+            body: "fix".to_owned(),
+            comments: Vec::new(),
+        };
+        let repository_id = connection
+            .query_row(
+                "SELECT repository_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("repository id");
+        let first = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect("first repair");
+        assert_eq!(first.source_sha, CANDIDATE);
+        assert_eq!(first.repair_review_id, Some(5));
+        let second = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect_err("second repair must be refused");
+        assert!(matches!(second, crate::error::Error::Conflict(_)));
+
+        finish_code_job(
+            &mut connection,
+            first.id,
+            CodeJobStatus::Failed,
+            None,
+            &[],
+            Some("acceptance check failed"),
+            false,
+        )
+        .expect("failed repair");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(
+            task.failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("acceptance check failed")),
+            "repair failure evidence must remain durable"
+        );
+        assert!(!task.delivery_pending);
+    }
+
+    #[test]
+    fn an_interrupted_repair_never_publishes_its_unverified_candidate() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        let feedback = RepairFeedback {
+            review_id: 5,
+            reviewed_sha: CANDIDATE.to_owned(),
+            author: "compte-rendu".to_owned(),
+            body: "fix".to_owned(),
+            comments: Vec::new(),
+        };
+        let repository_id = connection
+            .query_row(
+                "SELECT repository_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("repository id");
+        let job = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect("repair");
+        record_code_job_candidate(&mut connection, job.id, REPAIRED).expect("candidate");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Interrupted,
+            Some(REPAIRED),
+            &[],
+            None,
+            false,
+        )
+        .expect("interrupted repair");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.candidate_sha.as_deref(), Some(CANDIDATE));
+        assert!(!task.delivery_pending);
+    }
+
+    #[test]
+    fn observed_review_comments_are_replaced_with_the_latest_facts() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        super::replace_observations(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[],
+            &[
+                ReviewCommentFact {
+                    comment_id: 1,
+                    review_id: 5,
+                    sha: CANDIDATE.to_owned(),
+                    author: "compte-rendu".to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    line: Some(3),
+                    body: "old".to_owned(),
+                },
+                ReviewCommentFact {
+                    comment_id: 2,
+                    review_id: 5,
+                    sha: CANDIDATE.to_owned(),
+                    author: "compte-rendu".to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    line: Some(4),
+                    body: "removed".to_owned(),
+                },
+            ],
+            &[],
+        )
+        .expect("first observations");
+        super::replace_observations(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[],
+            &[ReviewCommentFact {
+                comment_id: 1,
+                review_id: 5,
+                sha: CANDIDATE.to_owned(),
+                author: "compte-rendu".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                line: Some(3),
+                body: "updated".to_owned(),
+            }],
+            &[],
+        )
+        .expect("second observations");
+        let task = get_task(&connection, task_id).expect("task");
+        let snapshot = load_delivery_task(&connection, task).expect("snapshot");
+        assert_eq!(snapshot.review_comments.len(), 1);
+        assert_eq!(snapshot.review_comments[0].body, "updated");
     }
 }

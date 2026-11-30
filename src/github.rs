@@ -21,6 +21,18 @@ pub struct ReviewObservation {
     pub submitted_at: Option<String>,
 }
 
+/// One observed inline review comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCommentObservation {
+    pub id: i64,
+    pub review_id: Option<i64>,
+    pub sha: String,
+    pub author: String,
+    pub path: String,
+    pub line: Option<i64>,
+    pub body: String,
+}
+
 /// One observed GitHub check run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckObservation {
@@ -189,6 +201,35 @@ impl GitHubClient {
                 author: review.user.login,
                 body: review.body.unwrap_or_default(),
                 submitted_at: review.submitted_at,
+            })
+            .collect())
+    }
+
+    /// List every inline review comment on a pull request.
+    ///
+    /// Each comment keeps its exact review and commit identity so repair
+    /// feedback can exclude bystander reviews and comments on older heads.
+    pub async fn list_review_comments(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+    ) -> Result<Vec<ReviewCommentObservation>> {
+        let mut url =
+            Url::parse(&self.repository_url(owner, name, &format!("/pulls/{number}/comments")))
+                .map_err(|error| Error::internal(format!("cannot build GitHub URL: {error}")))?;
+        url.query_pairs_mut().append_pair("per_page", "100");
+        let comments = self.paged_array::<ReviewCommentJson>(url.as_str()).await?;
+        Ok(comments
+            .into_iter()
+            .map(|comment| ReviewCommentObservation {
+                id: comment.id,
+                review_id: comment.pull_request_review_id,
+                sha: comment.commit_id,
+                author: comment.user.login,
+                path: comment.path,
+                line: comment.line,
+                body: comment.body,
             })
             .collect())
     }
@@ -383,6 +424,17 @@ struct ReviewJson {
     state: String,
     body: Option<String>,
     submitted_at: Option<String>,
+    user: UserJson,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewCommentJson {
+    id: i64,
+    pull_request_review_id: Option<i64>,
+    commit_id: String,
+    path: String,
+    line: Option<i64>,
+    body: String,
     user: UserJson,
 }
 

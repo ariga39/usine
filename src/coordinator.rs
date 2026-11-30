@@ -6,7 +6,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::codejob::{Engine, PreparedRun, RunControl, RunOutcome};
+use crate::codejob::{CodeJobRequest, Engine, PreparedRun, RunControl, RunOutcome};
 use crate::delivery::DeliveryRuntime;
 use crate::error::{Error, Result};
 use crate::reconcile::{self, Decision};
@@ -262,7 +262,21 @@ impl Coordinator {
             match reconcile::decide(&snapshot) {
                 Decision::Idle => {}
                 Decision::StartCodeJob { task_id } => {
-                    self.start_automatic(snapshot.repository_id, task_id);
+                    self.start_automatic(snapshot.repository_id, task_id, CodeJobRequest::Initial);
+                }
+                Decision::StartRepairCodeJob {
+                    task_id,
+                    reviewed_sha,
+                    review_id,
+                } => {
+                    self.start_automatic(
+                        snapshot.repository_id,
+                        task_id,
+                        CodeJobRequest::Repair {
+                            reviewed_sha,
+                            review_id,
+                        },
+                    );
                 }
                 Decision::StartPublishJob {
                     task_id,
@@ -393,23 +407,28 @@ impl Coordinator {
         });
     }
 
-    fn start_automatic(self: &Arc<Self>, repository_id: i64, task_id: i64) {
+    fn start_automatic(
+        self: &Arc<Self>,
+        repository_id: i64,
+        task_id: i64,
+        request: CodeJobRequest,
+    ) {
         let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
             return;
         };
         let coordinator = Arc::clone(self);
         self.tracker.spawn(async move {
-            coordinator.run_automatic(task_id, run).await;
+            coordinator.run_automatic(task_id, request, run).await;
         });
     }
 
-    async fn run_automatic(self: Arc<Self>, task_id: i64, run: ActiveRun) {
+    async fn run_automatic(self: Arc<Self>, task_id: i64, request: CodeJobRequest, run: ActiveRun) {
         let mut defer = false;
         let prepared = tokio::select! {
             biased;
             _ = run.cancel.cancelled() => None,
             _ = self.shutdown.cancelled() => None,
-            result = self.engine.prepare(task_id) => Some(result),
+            result = self.engine.prepare_request(task_id, &request) => Some(result),
         };
         match prepared {
             None => {}
@@ -427,10 +446,15 @@ impl Coordinator {
                 let failure = error.to_string();
                 if let Err(error) = self
                     .engine
-                    .with(|connection| store::fail_task(connection, task_id, &failure))
+                    .with(|connection| store::fail_delivery_task(connection, task_id, &failure))
                 {
                     eprintln!(
                         "usine: cannot record pre-flight failure for task {task_id}: {error}"
+                    );
+                }
+                if let Err(error) = self.engine.release_delivery_ownership(task_id) {
+                    eprintln!(
+                        "usine: cannot release delivery ownership for task {task_id}: {error}"
                     );
                 }
             }
