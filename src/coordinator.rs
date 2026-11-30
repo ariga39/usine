@@ -13,20 +13,11 @@ use crate::store::{self, Task, TaskStatus};
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
+#[derive(Clone)]
 struct ActiveRun {
     repository_id: i64,
     cancel: CancellationToken,
     finished: CancellationToken,
-}
-
-impl Clone for ActiveRun {
-    fn clone(&self) -> Self {
-        Self {
-            repository_id: self.repository_id,
-            cancel: self.cancel.clone(),
-            finished: self.finished.clone(),
-        }
-    }
 }
 
 enum Claim {
@@ -109,7 +100,7 @@ impl Coordinator {
     /// or executing it immediately when the reconciler has not claimed it.
     pub async fn run_task(&self, task_id: i64) -> Result<RunOutcome> {
         let _manual = ManualRequest::new(self, task_id);
-        for _ in 0..8 {
+        loop {
             let task = self
                 .engine
                 .with(|connection| store::get_task(connection, task_id))?;
@@ -166,9 +157,6 @@ impl Coordinator {
                 }
             }
         }
-        Err(Error::conflict(format!(
-            "task {task_id} kept being claimed before this run could start"
-        )))
     }
 
     /// Start an on-demand run inside the coordinator's tracked task set.
