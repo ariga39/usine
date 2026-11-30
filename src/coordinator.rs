@@ -73,7 +73,6 @@ impl Coordinator {
         self.delivery.recover_interrupted_jobs().await?;
         self.engine
             .with(store::mark_running_campaign_notify_jobs_interrupted)?;
-        self.engine.recover_delivery_ownership().await?;
         self.wake();
         Ok(())
     }
@@ -134,11 +133,6 @@ impl Coordinator {
                     run.cancel.cancel();
                     run.finished.cancelled().await;
                 }
-                if let Err(error) = self.engine.release_delivery_ownership(task_id) {
-                    eprintln!(
-                        "usine: cannot release delivery ownership for task {task_id}: {error}"
-                    );
-                }
             }
             Err(Error::Conflict(_))
                 if self
@@ -179,12 +173,6 @@ impl Coordinator {
             .iter()
             .filter_map(|proposal| proposal.task_id)
             .collect::<Vec<_>>();
-        let cancelled = campaign
-            .proposals
-            .iter()
-            .filter(|proposal| proposal.task_status == Some(TaskStatus::Cancelled))
-            .filter_map(|proposal| proposal.task_id)
-            .collect::<Vec<_>>();
         let runs = members
             .iter()
             .filter_map(|task_id| self.active_run(*task_id))
@@ -194,11 +182,6 @@ impl Coordinator {
         }
         for run in &runs {
             run.finished.cancelled().await;
-        }
-        for task_id in cancelled {
-            if let Err(error) = self.engine.release_delivery_ownership(task_id) {
-                eprintln!("usine: cannot release delivery ownership for task {task_id}: {error}");
-            }
         }
         self.wake();
         Ok(campaign)
@@ -417,11 +400,6 @@ impl Coordinator {
                     self.engine.with(|connection| {
                         store::fail_delivery_task(connection, task_id, &failure)
                     })?;
-                    if let Err(error) = self.engine.release_delivery_ownership(task_id) {
-                        eprintln!(
-                            "usine: cannot release delivery ownership for task {task_id}: {error}"
-                        );
-                    }
                     self.wake();
                 }
             }
@@ -589,11 +567,6 @@ impl Coordinator {
                             "usine: cannot record delivery failure for task {task_id}: {error}"
                         );
                     }
-                    if let Err(error) = coordinator.engine.release_delivery_ownership(task_id) {
-                        eprintln!(
-                            "usine: cannot release delivery ownership for task {task_id}: {error}"
-                        );
-                    }
                     eprintln!("usine: delivery for task {task_id} failed: {error}");
                 }
             }
@@ -644,11 +617,6 @@ impl Coordinator {
                 {
                     eprintln!(
                         "usine: cannot record pre-flight failure for task {task_id}: {error}"
-                    );
-                }
-                if let Err(error) = self.engine.release_delivery_ownership(task_id) {
-                    eprintln!(
-                        "usine: cannot release delivery ownership for task {task_id}: {error}"
                     );
                 }
             }

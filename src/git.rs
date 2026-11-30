@@ -1,5 +1,4 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -15,7 +14,10 @@ use crate::sandbox::{MAX_DIAGNOSTIC_BYTES, RunInterruption, capture_bounded};
 const EXACT_SHA_LENGTH: usize = 40;
 const REPOSITORY_LOCK_FILE: &str = "usine-codejob.lock";
 
-/// Exclusive per-repository lock shared by every state directory and worktree.
+/// Process-lifetime exclusive lock for one repository common directory.
+///
+/// The lock serializes live daemons and worktrees while they run; it leaves no
+/// ownership fact behind after the process exits.
 pub struct RepositoryLock {
     _file: std::fs::File,
 }
@@ -40,154 +42,6 @@ pub fn lock_repository(common_dir: &str) -> Result<RepositoryLock> {
         }
     })?;
     Ok(RepositoryLock { _file: file })
-}
-
-fn repository_lock_path(common_dir: &str) -> PathBuf {
-    Path::new(common_dir).join(REPOSITORY_LOCK_FILE)
-}
-
-/// Read the state-directory owner recorded for an uncleaned VM, if any.
-///
-/// Callers hold the repository lock so the marker cannot change concurrently.
-pub fn cleanup_pending_owner(common_dir: &str) -> Result<Option<String>> {
-    let path = repository_lock_path(common_dir);
-    match fs::read_to_string(&path) {
-        Ok(contents) => {
-            let contents = contents.trim();
-            if contents.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(contents.to_owned()))
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::internal(format!(
-            "cannot read {}: {error}",
-            path.display()
-        ))),
-    }
-}
-
-/// Record that this state directory still owns an uncleaned VM.
-///
-/// An existing marker for the same owner is preserved unchanged.
-pub fn mark_cleanup_pending(common_dir: &str, owner: &str) -> Result<()> {
-    if let Some(existing) = cleanup_pending_owner(common_dir)? {
-        if existing == owner {
-            return Ok(());
-        }
-        return Err(Error::conflict(format!(
-            "repository {common_dir} already records an uncleaned CodeJob VM"
-        )));
-    }
-    let path = repository_lock_path(common_dir);
-    fs::write(&path, format!("{owner}\n"))
-        .map_err(|error| Error::internal(format!("cannot write {}: {error}", path.display())))
-}
-
-/// Clear the marker only when this state directory recorded it.
-pub fn clear_cleanup_pending(common_dir: &str, owner: &str) -> Result<()> {
-    if cleanup_pending_owner(common_dir)?.as_deref() == Some(owner) {
-        let path = repository_lock_path(common_dir);
-        fs::write(&path, b"").map_err(|error| {
-            Error::internal(format!("cannot write {}: {error}", path.display()))
-        })?;
-    }
-    Ok(())
-}
-
-const DELIVERY_OWNER_FILE: &str = "usine-delivery.owner";
-
-/// Stable owner identity for one state directory's delivery Task.
-pub fn delivery_owner_id(namespace: &str, task_id: i64) -> String {
-    format!("{namespace}:{task_id}")
-}
-
-/// Return the state-directory namespace recorded by a delivery owner marker.
-pub fn delivery_owner_namespace(owner: &str) -> Option<&str> {
-    owner.split_once(':').map(|(namespace, _)| namespace)
-}
-
-fn delivery_owner_path(common_dir: &str) -> PathBuf {
-    Path::new(common_dir).join(DELIVERY_OWNER_FILE)
-}
-
-/// Read the durable repository delivery owner, if any.
-pub fn delivery_owner(common_dir: &str) -> Result<Option<String>> {
-    let path = delivery_owner_path(common_dir);
-    match fs::read_to_string(&path) {
-        Ok(contents) => {
-            let contents = contents.trim();
-            if contents.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(contents.to_owned()))
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(Error::internal(format!(
-            "cannot read {}: {error}",
-            path.display()
-        ))),
-    }
-}
-
-/// Claim the repository for one delivery Task until it reaches terminal state.
-///
-/// Callers hold the repository lock so competing state directories serialize.
-pub fn claim_delivery_owner(common_dir: &str, owner: &str) -> Result<()> {
-    let path = delivery_owner_path(common_dir);
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-    {
-        Ok(mut file) => {
-            file.write_all(owner.as_bytes()).map_err(|error| {
-                Error::internal(format!("cannot write {}: {error}", path.display()))
-            })?;
-            file.sync_all().map_err(|error| {
-                Error::internal(format!("cannot sync {}: {error}", path.display()))
-            })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            match delivery_owner(common_dir)? {
-                Some(existing) if existing == owner => Ok(()),
-                None => {
-                    // A crash may leave an empty marker; finish claiming it.
-                    fs::write(&path, owner).map_err(|error| {
-                        Error::internal(format!("cannot write {}: {error}", path.display()))
-                    })
-                }
-                Some(_) => Err(Error::conflict(format!(
-                    "repository {common_dir} already has an active delivery Task"
-                ))),
-            }
-        }
-        Err(error) => Err(Error::internal(format!(
-            "cannot open {}: {error}",
-            path.display()
-        ))),
-    }
-}
-
-/// Release only the exact delivery owner recorded by this state directory.
-pub fn release_delivery_owner(common_dir: &str, owner: &str) -> Result<()> {
-    if delivery_owner(common_dir)?.as_deref() == Some(owner) {
-        let path = delivery_owner_path(common_dir);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Error::internal(format!(
-                    "cannot remove {}: {error}",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Resolve the canonical common Git directory for a path inside a worktree.

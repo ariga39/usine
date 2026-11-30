@@ -2381,20 +2381,25 @@ fn truncate_text(value: String, limit: usize) -> String {
     }
     format!("{}…", &value[..end])
 }
-pub fn delivery_ownership_facts(connection: &Connection) -> Result<Vec<(i64, Option<i64>)>> {
-    let mut statement = connection.prepare(
-        "SELECT r.id, (\
-             SELECT t.id FROM tasks t \
-             WHERE t.repository_id = r.id AND t.status IN (?1, ?2) AND t.delivery_pending = 1 \
-             ORDER BY t.id LIMIT 1\
-         ) FROM repositories r ORDER BY r.id",
-    )?;
-    let facts = statement
-        .query_map(params![CHECKED, AWAITING_DECISION], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(facts)
+/// Return the Task that currently owns durable delivery for a repository.
+///
+/// Terminal Tasks and Tasks without pending delivery never own the repository,
+/// so cancellation and settlement release the slot with their own durable
+/// status transition.
+pub fn repository_delivery_owner(
+    connection: &Connection,
+    repository_id: i64,
+) -> Result<Option<i64>> {
+    connection
+        .query_row(
+            "SELECT id FROM tasks \
+             WHERE repository_id = ?1 AND status IN (?2, ?3) AND delivery_pending = 1 \
+             ORDER BY id LIMIT 1",
+            params![repository_id, CHECKED, AWAITING_DECISION],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Error::from)
 }
 
 /// Tasks whose open pull request still needs GitHub review and check facts.

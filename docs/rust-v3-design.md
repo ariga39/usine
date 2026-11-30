@@ -79,7 +79,7 @@ flowchart LR
 ### Daemon runtime model
 
 - **Single instance per state directory:** `usine daemon` acquires an exclusive lock (`<state-dir>/usine.lock`), recovers any stale `<state-dir>/usine.sock`, and serves HTTP/1.1 + JSON over the Unix domain socket (`0600`) with a private SQLite database (`0600`). No TCP port, bearer token, or browser CORS surface exists.
-- **Per-repository serialization, cross-repository parallelism:** At most one active `Task` (and at most one running `Job`) advances per canonical Git repository at a time; independent repositories reconcile and execute concurrently without blocking each other.
+- **Per-repository serialization, cross-repository parallelism:** Within one daemon's durable state, at most one active `Task` (and at most one running `Job`) advances per canonical Git repository at a time. Live daemons sharing a repository serialize CodeJob execution with a process-lifetime lock file; delivery and cleanup ownership persist only in SQLite, so an exited daemon leaves no blocking marker. Independent repositories reconcile and execute concurrently.
 - **Restart reconciliation:** On startup, any jobs left active by a prior daemon instance are marked `interrupted`, only their exact persisted `vm_name` entries are removed via `msb rm -f`, and reconciliation immediately resumes remaining queued or active tasks (unless a cleanup failure halts that repository).
 
 ---

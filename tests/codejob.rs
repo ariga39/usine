@@ -1588,7 +1588,7 @@ fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
 }
 
 #[test]
-fn delivery_pending_keeps_repository_exclusive_across_state_directories_and_restart() {
+fn delivery_pending_keeps_repository_exclusive_within_the_owning_state_directory() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
     fake.scenario("delayed_delivery_push");
@@ -1636,25 +1636,17 @@ fn delivery_pending_keeps_repository_exclusive_across_state_directories_and_rest
         "main",
     );
     let third = admit(&second_state, second_repository_id, &base_sha, &["third"]);
-    thread::sleep(Duration::from_millis(500));
-    assert_eq!(task_get(&second_state, &third)["status"], "admitted");
-    assert!(
-        failure(&second_state, &["job", "get", "1"]).contains("does not exist"),
-        "a second state directory must not start a CodeJob during delivery"
+    let third = wait_for_task_status(&second_state, &third, "checked", Duration::from_secs(20));
+    assert_eq!(third["status"], "checked");
+    assert_eq!(third["delivery_pending"], true);
+    assert_eq!(
+        job_get(&second_state, &json!({ "id": 1 }))["status"],
+        "succeeded",
+        "another state directory is no longer blocked by this state's delivery"
     );
-    failure(
-        &second_state,
-        &[
-            "task",
-            "run",
-            &third["id"].as_i64().expect("task id").to_string(),
-        ],
-    );
-    assert_eq!(task_get(&second_state, &third)["status"], "admitted");
-    assert!(
-        failure(&second_state, &["job", "get", "1"]).contains("does not exist"),
-        "a rejected manual run must not record a CodeJob"
-    );
+    let third_outcome = run_task(&second_state, &third);
+    assert_eq!(third_outcome["task"]["status"], "checked");
+    assert_eq!(third_outcome["job"]["id"], 1, "no extra CodeJob may start");
 
     assert!(first_daemon.shutdown().success());
     let restarted = Daemon::start(&first_state, &fake);
@@ -2757,7 +2749,7 @@ fn restart_recovery_removes_only_its_recorded_vms_and_resumes_work() {
 }
 
 #[test]
-fn cleanup_pending_blocks_other_state_directories_until_owner_recovers() {
+fn cleanup_pending_is_scoped_to_the_owning_state_directory() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
     fake.scenario("hold_cleanup_fails");
@@ -2780,6 +2772,13 @@ fn cleanup_pending_blocks_other_state_directories_until_owner_recovers() {
     );
     let owner_job = job_get(&owner_state, &json!({ "id": 1 }));
     assert_eq!(owner_job["cleanup_pending"], true, "{owner_job}");
+    let owner_vms = ["implementer_vm", "verifier_vm"]
+        .iter()
+        .filter_map(|field| owner_job[*field].as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(!owner_vms.is_empty(), "{owner_job}");
 
     let owner_blocked = admit(&owner_state, repository_id, &base_sha, &["owner blocked"]);
     thread::sleep(Duration::from_secs(2));
@@ -2787,6 +2786,9 @@ fn cleanup_pending_blocks_other_state_directories_until_owner_recovers() {
     assert!(failure(&owner_state, &["job", "get", "2"]).contains("does not exist"));
     assert_cleanup_blocks_task_run(&owner_state, &owner_blocked);
 
+    owner_daemon.stop();
+    fake.scenario("commit");
+    let calls_before_other = fake.calls();
     let other_daemon = Daemon::start(&other_state, &fake);
     let other_repository = register(&other_state, &repository_path);
     let other_repository_id = other_repository["id"].as_i64().expect("repository id");
@@ -2797,17 +2799,30 @@ fn cleanup_pending_blocks_other_state_directories_until_owner_recovers() {
         &base_sha,
         &["other state"],
     );
-    thread::sleep(Duration::from_secs(2));
-    assert_eq!(
-        task_get(&other_state, &other_task)["status"],
-        "admitted",
-        "the shared repository must not start another state's queued task"
+    let other_task = wait_for_task_status(
+        &other_state,
+        &other_task,
+        "checked",
+        Duration::from_secs(20),
     );
-    assert!(failure(&other_state, &["job", "get", "1"]).contains("does not exist"));
-    assert_cleanup_blocks_task_run(&other_state, &other_task);
+    assert_eq!(other_task["status"], "checked");
+    assert_eq!(
+        job_get(&other_state, &json!({ "id": 1 }))["status"],
+        "succeeded"
+    );
+    let other_removals = fake
+        .calls()
+        .into_iter()
+        .skip(calls_before_other.len())
+        .filter(|call| call.starts_with("rm "))
+        .collect::<Vec<_>>();
+    for vm in &owner_vms {
+        assert!(
+            !other_removals.contains(&format!("rm {vm}")),
+            "another state must not remove this state's VMs: {other_removals:?}"
+        );
+    }
 
-    owner_daemon.stop();
-    fake.scenario("commit");
     let owner_daemon = Daemon::start(&owner_state, &fake);
     let owner_blocked = wait_for_task_status(
         &owner_state,
@@ -2823,25 +2838,19 @@ fn cleanup_pending_blocks_other_state_directories_until_owner_recovers() {
         job_get(&owner_state, &json!({ "id": 2 }))["status"],
         "succeeded"
     );
-
-    let other_task = wait_for_task_status(
-        &other_state,
-        &other_task,
-        "checked",
-        Duration::from_secs(20),
-    );
-    assert_eq!(other_task["status"], "checked");
-    assert_eq!(
-        job_get(&other_state, &json!({ "id": 1 }))["status"],
-        "succeeded"
-    );
+    for vm in &owner_vms {
+        assert!(
+            fake.calls().contains(&format!("rm {vm}")),
+            "the owning state must remove its exact VM {vm}"
+        );
+    }
 
     owner_daemon.stop();
     other_daemon.stop();
 }
 
 #[test]
-fn abrupt_exit_during_a_vm_keeps_other_states_blocked_until_owner_recovers() {
+fn abrupt_exit_releases_cross_state_work_while_owner_cleans_its_exact_vms() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
     fake.scenario("hold");
@@ -2859,9 +2868,18 @@ fn abrupt_exit_during_a_vm_keeps_other_states_blocked_until_owner_recovers() {
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
     let owner_job = job_get(&owner_state, &json!({ "id": 1 }));
     assert_eq!(owner_job["status"], "running", "{owner_job}");
+    let owner_vms = ["implementer_vm", "verifier_vm"]
+        .iter()
+        .filter_map(|field| owner_job[*field].as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(!owner_vms.is_empty(), "{owner_job}");
 
     owner_daemon.stop();
 
+    fake.scenario("commit");
+    let calls_before_other = fake.calls();
     let other_daemon = Daemon::start(&other_state, &fake);
     let other_repository = register(&other_state, &repository_path);
     let other_repository_id = other_repository["id"].as_i64().expect("repository id");
@@ -2872,17 +2890,32 @@ fn abrupt_exit_during_a_vm_keeps_other_states_blocked_until_owner_recovers() {
         &base_sha,
         &["other state"],
     );
-    thread::sleep(Duration::from_secs(2));
-    assert_eq!(
-        task_get(&other_state, &other_task)["status"],
-        "admitted",
-        "the active VM owner marker must block another state"
+    let other_task = wait_for_task_status(
+        &other_state,
+        &other_task,
+        "checked",
+        Duration::from_secs(20),
     );
-    assert!(failure(&other_state, &["job", "get", "1"]).contains("does not exist"));
-    assert_cleanup_blocks_task_run(&other_state, &other_task);
+    assert_eq!(other_task["status"], "checked");
+    assert_eq!(
+        job_get(&other_state, &json!({ "id": 1 }))["status"],
+        "succeeded"
+    );
+    let other_removals = fake
+        .calls()
+        .into_iter()
+        .skip(calls_before_other.len())
+        .filter(|call| call.starts_with("rm "))
+        .collect::<Vec<_>>();
+    for vm in &owner_vms {
+        assert!(
+            !other_removals.contains(&format!("rm {vm}")),
+            "another state must not remove this state's VMs: {other_removals:?}"
+        );
+    }
 
     fs::write(fake.data.join("release"), b"").expect("release interrupted run");
-    fake.scenario("commit");
+    let calls_before_owner = fake.calls();
     let owner_daemon = Daemon::start(&owner_state, &fake);
     let owner_task = wait_for_task_status(
         &owner_state,
@@ -2897,14 +2930,18 @@ fn abrupt_exit_during_a_vm_keeps_other_states_blocked_until_owner_recovers() {
         interrupted_job["cleanup_pending"], false,
         "{interrupted_job}"
     );
-
-    let other_task = wait_for_task_status(
-        &other_state,
-        &other_task,
-        "checked",
-        Duration::from_secs(20),
-    );
-    assert_eq!(other_task["status"], "checked");
+    let owner_removals = fake
+        .calls()
+        .into_iter()
+        .skip(calls_before_owner.len())
+        .filter(|call| call.starts_with("rm "))
+        .collect::<Vec<_>>();
+    for vm in &owner_vms {
+        assert!(
+            owner_removals.contains(&format!("rm {vm}")),
+            "the owning state must remove its exact VM {vm}: {owner_removals:?}"
+        );
+    }
     assert_eq!(
         job_get(&other_state, &json!({ "id": 1 }))["status"],
         "succeeded"
@@ -3281,9 +3318,6 @@ fn recovery_continues_when_an_unavailable_repository_still_has_pending_cleanup()
     let owner_job = job_get(&state, &json!({ "id": 1 }));
     assert_eq!(owner_job["status"], "cancelled");
     assert_eq!(owner_job["cleanup_pending"], true, "{owner_job}");
-    let marker = fs::read_to_string(moved_owner.join(".git").join("usine-codejob.lock"))
-        .expect("preserved owner marker");
-    assert!(!marker.trim().is_empty(), "the owner marker must remain");
     assert!(
         daemon.log_text().contains("cannot recover repository"),
         "the repo-local recovery error must be reported:\n{}",
