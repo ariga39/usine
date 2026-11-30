@@ -1032,10 +1032,10 @@ async fn run_wake_command(
     let payload = payload.to_owned();
     let execution = async move {
         let write = async move {
-            let _ = stdin.write_all(payload.as_bytes()).await;
-            let _ = stdin.shutdown().await;
+            stdin.write_all(payload.as_bytes()).await?;
+            stdin.shutdown().await
         };
-        let (_, stderr, status) = tokio::join!(
+        let (write, stderr, status) = tokio::join!(
             write,
             crate::sandbox::capture_bounded(stderr, MAX_WAKE_DIAGNOSTIC_BYTES),
             child.wait(),
@@ -1046,15 +1046,20 @@ async fn run_wake_command(
                 if truncated {
                     stderr.push('…');
                 }
-                if status.success() {
-                    WakeRun::Succeeded
-                } else {
-                    WakeRun::Failed(format!(
+                if !status.success() {
+                    return WakeRun::Failed(format!(
                         "responsible orchestrator wakeup exited with {}: {stderr}",
                         status
                             .code()
                             .map_or_else(|| "a signal".to_owned(), |code| code.to_string())
-                    ))
+                    ));
+                }
+                match write {
+                    Ok(()) => WakeRun::Succeeded,
+                    Err(error) => WakeRun::Failed(format!(
+                        "responsible orchestrator wakeup closed stdin before its payload \
+                         was written: {error}"
+                    )),
                 }
             }
             (Err(error), _) | (_, Err(error)) => {
@@ -2978,6 +2983,56 @@ mod tests {
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].status, CodeJobStatus::Failed);
         }
+    }
+
+    #[tokio::test]
+    async fn a_wakeup_that_closes_stdin_before_the_payload_is_written_fails_closed() {
+        let fixture = commented_delivery(false).await;
+        let checks = (0..50)
+            .map(|index| store::CheckEvidence {
+                id: format!("check-{index}"),
+                kind: store::CheckKind::Acceptance,
+                command: "true".to_owned(),
+                status: store::CheckStatus::Passed,
+                exit_code: Some(0),
+                output: "x".repeat(4096),
+            })
+            .collect::<Vec<_>>();
+        let checks = serde_json::to_string(&checks).expect("checks json");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                connection.execute(
+                    "UPDATE code_jobs SET checks = ?1 WHERE task_id = ?2",
+                    rusqlite::params![checks, fixture.task_id],
+                )?;
+                Ok::<(), crate::error::Error>(())
+            })
+            .expect("large local checks");
+        fixture.configure_wake(Some("exec 0<&-; sleep 1; exit 0".to_owned()));
+        let control = RunControl::detached();
+        let error = fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("a lost payload must fail the wakeup");
+        assert!(
+            error.to_string().contains("stdin") || error.to_string().contains("payload"),
+            "unexpected wakeup error: {error}"
+        );
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        let jobs = fixture
+            .runtime
+            .engine
+            .with(|connection| store::list_notify_jobs(connection, fixture.task_id))
+            .expect("notify jobs");
+        assert_eq!(jobs[0].status, CodeJobStatus::Failed);
     }
 
     #[tokio::test]

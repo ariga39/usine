@@ -1326,6 +1326,36 @@ mod tests {
     }
 
     #[test]
+    fn changes_requested_while_awaiting_decision_starts_a_repair() {
+        let mut snapshot = commented_snapshot();
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.task.status = TaskStatus::AwaitingDecision;
+            delivery.notifications = vec![crate::store::NotifyAttempt {
+                sha: CANDIDATE.to_owned(),
+                review_id: 5,
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+            delivery.reviews.push(review_at(
+                6,
+                CANDIDATE,
+                "CHANGES_REQUESTED",
+                "compte-rendu",
+                Some("2026-01-02T00:00:00Z"),
+            ));
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                review_id: 6,
+            },
+            "a newer CHANGES_REQUESTED must not wait for a COMMENTED decision"
+        );
+    }
+
+    #[test]
     fn a_newer_commented_review_requires_its_own_wakeup_and_decision() {
         let mut snapshot = commented_snapshot();
         {

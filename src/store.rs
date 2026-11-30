@@ -1130,23 +1130,7 @@ pub(crate) fn load_delivery_task(
             },
         )
         .optional()?;
-    let mut statement = connection.prepare(
-        "SELECT review_id, sha, state, author, body, submitted_at \
-         FROM github_reviews WHERE task_id = ?1 ORDER BY review_id",
-    )?;
-    let reviews = statement
-        .query_map([task.id], |row| {
-            Ok(ReviewFact {
-                review_id: row.get(0)?,
-                sha: row.get(1)?,
-                state: row.get(2)?,
-                author: row.get(3)?,
-                body: row.get(4)?,
-                submitted_at: row.get(5)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(statement);
+    let reviews = load_review_facts(connection, task.id)?;
     let mut statement = connection.prepare(
         "SELECT comment_id, review_id, sha, author, path, line, body \
          FROM github_review_comments WHERE task_id = ?1 ORDER BY comment_id",
@@ -1217,6 +1201,26 @@ pub(crate) fn load_delivery_task(
         decisions,
         notifications,
     })
+}
+
+fn load_review_facts(connection: &Connection, task_id: i64) -> Result<Vec<ReviewFact>> {
+    let mut statement = connection.prepare(
+        "SELECT review_id, sha, state, author, body, submitted_at \
+         FROM github_reviews WHERE task_id = ?1 ORDER BY review_id",
+    )?;
+    let reviews = statement
+        .query_map([task_id], |row| {
+            Ok(ReviewFact {
+                review_id: row.get(0)?,
+                sha: row.get(1)?,
+                state: row.get(2)?,
+                author: row.get(3)?,
+                body: row.get(4)?,
+                submitted_at: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(reviews)
 }
 
 fn load_decision_facts(connection: &Connection, task_id: i64) -> Result<Vec<DecisionFact>> {
@@ -2387,6 +2391,22 @@ pub fn record_decision(
             "review {review_id} is not from a trusted reviewer"
         )));
     }
+    let reviews = load_review_facts(&transaction, task_id)?;
+    let newest = crate::reconcile::latest_commented(
+        reviews.iter().filter(|review| review.sha == sha),
+        &settings.trusted_reviewers,
+    )
+    .ok_or_else(|| {
+        Error::conflict(format!(
+            "task {task_id} has no trusted COMMENTED review on {sha}"
+        ))
+    })?;
+    if newest.review_id != review_id {
+        return Err(Error::conflict(format!(
+            "review {review_id} was superseded by COMMENTED review {} on {sha}",
+            newest.review_id
+        )));
+    }
     let wakeup: i64 = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM notify_jobs \
          WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND status = ?4)",
@@ -2547,6 +2567,12 @@ pub fn start_repair_code_job(
         &feedback.reviewed_sha,
         vm_namespace,
         Some(&feedback),
+    )?;
+    // A newer `CHANGES_REQUESTED` supersedes an outstanding COMMENTED
+    // decision, so the freshly inserted repair must be executable immediately.
+    transaction.execute(
+        "UPDATE tasks SET status = ?1 WHERE id = ?2 AND status = ?3",
+        params![CHECKED, task_id, AWAITING_DECISION],
     )?;
     transaction.commit()?;
     Ok(Some(job))
@@ -4045,6 +4071,97 @@ mod tests {
         )
         .expect_err("unknown review");
         assert!(matches!(stale_review, crate::error::Error::Conflict(_)));
+    }
+
+    #[test]
+    fn a_decision_for_a_superseded_commented_review_is_rejected() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        wake(&mut connection, task_id, repository_id);
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "COMMENTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "newer feedback".to_owned(),
+                submitted_at: Some("2026-01-02T00:00:00Z".to_owned()),
+            },
+        )
+        .expect("newer COMMENTED review");
+        let job = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 6)
+            .expect("notify newer review")
+            .expect("newer review notified");
+        finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("newer notification finished");
+
+        let superseded =
+            record_decision(&mut connection, task_id, CANDIDATE, 5, TaskDecision::Merge)
+                .expect_err("a superseded review cannot decide the head");
+        assert!(matches!(superseded, crate::error::Error::Conflict(_)));
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision,
+            "the Task must keep waiting for the newest review's decision"
+        );
+
+        let task = record_decision(&mut connection, task_id, CANDIDATE, 6, TaskDecision::Merge)
+            .expect("newest decision");
+        assert_eq!(task.status, TaskStatus::Checked);
+        let snapshot = load_delivery_task(&connection, task).expect("snapshot");
+        assert_eq!(snapshot.decisions.len(), 1);
+        assert_eq!(snapshot.decisions[0].review_id, 6);
+    }
+
+    #[test]
+    fn changes_requested_while_awaiting_decision_inserts_an_executable_repair() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        wake(&mut connection, task_id, repository_id);
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision
+        );
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "blocking change".to_owned(),
+                submitted_at: Some("2026-01-02T00:00:00Z".to_owned()),
+            },
+        )
+        .expect("newer changes requested");
+        let feedback = repair_feedback(
+            &connection,
+            task_id,
+            CANDIDATE,
+            6,
+            &["compte-rendu".to_owned()],
+            false,
+        )
+        .expect("feedback")
+        .expect("changes requested feedback");
+        let job = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect("repair")
+        .expect("repair job inserted");
+        assert_eq!(job.repair_review_id, Some(6));
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
     }
 
     #[test]
