@@ -150,8 +150,6 @@ impl DeliveryRuntime {
         if pushed.is_none() {
             return Err(interrupted_error(control));
         }
-        self.engine
-            .with(|connection| store::record_task_published(connection, task.id, expected_sha))?;
 
         let client = self.client()?;
         let pull = match client
@@ -195,9 +193,18 @@ impl DeliveryRuntime {
         };
         // The successful non-force push moved the task branch to the expected
         // commit, so the same open pull request now heads that exact commit.
+        // Persist the publication and its bound PR facts together so a crash
+        // leaves either the complete old state or the complete new state.
         let mut pull = pull;
         pull.head_sha = expected_sha.to_owned();
-        self.record_pull_request(task.id, pull)
+        self.engine.with(|connection| {
+            store::record_published_pull_request(
+                connection,
+                task.id,
+                expected_sha,
+                &pull_fact(&pull),
+            )
+        })
     }
 
     /// Finish as `reviewed_pr` after refreshing every current GitHub fact.
@@ -2248,6 +2255,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_reentry_records_the_pushed_sha_and_pr_facts_together() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("initial publish");
+        let branch = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task")
+            .branch
+            .expect("branch");
+
+        std::fs::write(fixture.repository_path.join("README.md"), "reentered\n")
+            .expect("reentered file");
+        git(&fixture.repository_path, &["add", "."]);
+        git(
+            &fixture.repository_path,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "reentered repair",
+            ],
+        );
+        let published = git(&fixture.repository_path, &["rev-parse", "HEAD"]);
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                connection.execute(
+                    "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+                    rusqlite::params![published, fixture.task_id],
+                )?;
+                Ok(())
+            })
+            .expect("verified repair candidate");
+        // The push completed before the daemon crashed, so only the remote
+        // branch moved; the durable publication still describes the old head.
+        git(
+            &fixture.repository_path,
+            &[
+                "push",
+                fixture.remote_path.to_str().expect("remote path"),
+                &format!("{published}:refs/heads/{branch}"),
+            ],
+        );
+        let before = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(
+            before.published_sha.as_deref(),
+            Some(fixture.candidate.as_str())
+        );
+
+        fixture
+            .runtime
+            .publish(fixture.task_id, &published, &control)
+            .await
+            .expect("publication re-entry");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.published_sha.as_deref(), Some(published.as_str()));
+        let snapshot = fixture
+            .runtime
+            .engine
+            .with(|connection| store::reconciliation_snapshots(connection))
+            .expect("snapshots")
+            .into_iter()
+            .find(|snapshot| snapshot.repository_id == 1)
+            .expect("repository snapshot");
+        let delivery = snapshot.delivery_task.expect("delivery task");
+        assert_eq!(
+            delivery.pr.expect("pull request").head_sha.as_str(),
+            published.as_str(),
+            "published SHA and PR head must be recorded together"
+        );
+        assert_eq!(fixture.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_stale_poll_cannot_overwrite_a_newer_publication() {
         let fixture = Fixture::new(false).await;
         let control = RunControl::detached();
@@ -2456,7 +2556,8 @@ mod tests {
                     task.id,
                     &feedback,
                     "test-namespace",
-                )?;
+                )?
+                .ok_or_else(|| crate::error::Error::busy("repair request is stale"))?;
                 Ok((task, feedback, job))
             })
             .expect("repair job");
