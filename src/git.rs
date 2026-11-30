@@ -179,13 +179,24 @@ pub async fn is_commit(common_dir: &str, sha: &str) -> Result<bool> {
     Ok(String::from_utf8_lossy(&output.stdout).trim() == "commit")
 }
 
-/// One controlled Git export result.
+struct ControlledOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+/// One controlled Git result.
 enum ControlledGit {
-    Finished(Output),
+    Finished(ControlledOutput),
     Interrupted(RunInterruption),
 }
 
 /// Run one Git command that owns a subprocess and can be stopped promptly.
+///
+/// Output is bounded like other host-observed process output. Dropping the
+/// wait future on cancellation kills the owned process via `kill_on_drop`.
 async fn git_with_cancellation(
     common_dir: &str,
     arguments: &[&str],
@@ -207,21 +218,51 @@ async fn git_with_cancellation(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-    let output = child.wait_with_output();
-    tokio::pin!(output);
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::internal("git has no captured stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::internal("git has no captured stderr"))?;
+    let captured = async move {
+        let (stdout, stderr, status) = tokio::join!(
+            capture_bounded(stdout, MAX_DIAGNOSTIC_BYTES),
+            capture_bounded(stderr, MAX_DIAGNOSTIC_BYTES),
+            child.wait(),
+        );
+        let (stdout, stdout_truncated) =
+            stdout.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+        let (stderr, stderr_truncated) =
+            stderr.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+        let status = status.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+        Ok::<ControlledOutput, Error>(ControlledOutput {
+            status,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+        })
+    };
+    tokio::pin!(captured);
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Ok(ControlledGit::Interrupted(RunInterruption::Cancelled)),
         _ = shutdown.cancelled() => Ok(ControlledGit::Interrupted(RunInterruption::Shutdown)),
-        result = &mut output => {
-            let output = result
-                .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-            Ok(ControlledGit::Finished(output))
-        }
+        result = &mut captured => Ok(ControlledGit::Finished(result?)),
     }
+}
+
+fn controlled_stderr(output: &ControlledOutput) -> String {
+    let mut text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if output.stderr_truncated {
+        text.push('…');
+    }
+    text
 }
 
 /// Export one commit as a bundle using a private, temporary ref.
@@ -254,9 +295,12 @@ pub async fn export_bundle(
     let result = result?;
     cleanup?;
     match result {
-        ControlledGit::Finished(output) if !output.status.success() => Err(Error::internal(
-            format!("cannot export source bundle: {}", stderr(&output)),
-        )),
+        ControlledGit::Finished(output) if !output.status.success() => {
+            Err(Error::internal(format!(
+                "cannot export source bundle: {}",
+                controlled_stderr(&output)
+            )))
+        }
         ControlledGit::Finished(_) => Ok(None),
         ControlledGit::Interrupted(interruption) => Ok(Some(interruption)),
     }
@@ -285,74 +329,65 @@ pub async fn export_ref_bundle(
         ControlledGit::Finished(output) if output.status.success() => Ok(None),
         ControlledGit::Finished(output) => Err(Error::internal(format!(
             "cannot export verification bundle: {}",
-            stderr(&output)
+            controlled_stderr(&output)
         ))),
         ControlledGit::Interrupted(interruption) => Ok(Some(interruption)),
     }
 }
 
 /// Verify the bundle itself before any object or ref is imported.
-pub async fn verify_bundle(common_dir: &str, bundle: &Path) -> Result<()> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(common_dir)
-        .args(["bundle", "verify"])
-        .arg(bundle)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| Error::internal("git bundle verify has no captured stderr"))?;
-    let (stderr, status) =
-        tokio::join!(capture_bounded(stderr, MAX_DIAGNOSTIC_BYTES), child.wait());
-    let (stderr, truncated) =
-        stderr.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-    let status = status.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-    if !status.success() {
-        return Err(Error::invalid(format!(
+pub async fn verify_bundle(
+    common_dir: &str,
+    bundle: &Path,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<()>> {
+    let bundle_text = path_text(bundle)?;
+    match git_with_cancellation(
+        common_dir,
+        &["bundle", "verify", bundle_text],
+        cancel,
+        shutdown,
+    )
+    .await?
+    {
+        ControlledGit::Interrupted(_) => Ok(None),
+        ControlledGit::Finished(output) if output.status.success() => Ok(Some(())),
+        ControlledGit::Finished(output) => Err(Error::invalid(format!(
             "candidate bundle failed verification: {}",
-            bounded_text(&stderr, truncated)
-        )));
+            controlled_stderr(&output)
+        ))),
     }
-    Ok(())
 }
 
 /// Read the single advertised head of a candidate bundle.
-pub async fn bundle_head(bundle: &Path) -> Result<String> {
-    let mut command = Command::new("git");
-    command
-        .args(["bundle", "list-heads"])
-        .arg(bundle)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::internal("git bundle list-heads has no captured stdout"))?;
-    let (stdout, status) =
-        tokio::join!(capture_bounded(stdout, MAX_DIAGNOSTIC_BYTES), child.wait());
-    let (stdout, truncated) =
-        stdout.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-    let status = status.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-    if !status.success() {
+pub async fn bundle_head(
+    common_dir: &str,
+    bundle: &Path,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<String>> {
+    let bundle_text = path_text(bundle)?;
+    let output = match git_with_cancellation(
+        common_dir,
+        &["bundle", "list-heads", bundle_text],
+        cancel,
+        shutdown,
+    )
+    .await?
+    {
+        ControlledGit::Interrupted(_) => return Ok(None),
+        ControlledGit::Finished(output) => output,
+    };
+    if !output.status.success() {
         return Err(Error::invalid("candidate bundle is not readable"));
     }
-    if truncated {
+    if output.stdout_truncated {
         return Err(Error::invalid(
             "candidate bundle must advertise exactly one commit",
         ));
     }
-    let text = String::from_utf8(stdout)
+    let text = String::from_utf8(output.stdout)
         .map_err(|_| Error::invalid("candidate bundle advertised a non-UTF-8 head"))?;
     let heads = text
         .lines()
@@ -373,15 +408,7 @@ pub async fn bundle_head(bundle: &Path) -> Result<String> {
             "candidate bundle advertised an invalid commit name",
         ));
     }
-    Ok(sha.to_owned())
-}
-
-fn bounded_text(bytes: &[u8], truncated: bool) -> String {
-    let mut text = String::from_utf8_lossy(bytes).trim().to_owned();
-    if truncated {
-        text.push('…');
-    }
-    text
+    Ok(Some(sha.to_owned()))
 }
 
 /// Fetch a bundle directly into a private ref without writing `FETCH_HEAD`.
@@ -390,10 +417,12 @@ pub async fn import_bundle(
     bundle: &Path,
     sha: &str,
     destination: &str,
-) -> Result<()> {
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<()>> {
     let bundle_text = path_text(bundle)?;
     let refspec = format!("+{sha}:{destination}");
-    let output = git(
+    let output = match git_with_cancellation(
         common_dir,
         &[
             "fetch",
@@ -403,12 +432,18 @@ pub async fn import_bundle(
             bundle_text,
             &refspec,
         ],
+        cancel,
+        shutdown,
     )
-    .await?;
+    .await?
+    {
+        ControlledGit::Interrupted(_) => return Ok(None),
+        ControlledGit::Finished(output) => output,
+    };
     if !output.status.success() {
         return Err(Error::invalid(format!(
             "candidate bundle cannot be imported: {}",
-            stderr(&output)
+            controlled_stderr(&output)
         )));
     }
     let imported = rev_parse(common_dir, destination).await?;
@@ -417,7 +452,7 @@ pub async fn import_bundle(
             "candidate bundle imported a different commit than it advertised",
         ));
     }
-    Ok(())
+    Ok(Some(()))
 }
 
 /// Delete one private ref after a rejected candidate.
@@ -430,20 +465,49 @@ pub async fn is_strict_ancestor(
     common_dir: &str,
     ancestor: &str,
     descendant: &str,
-) -> Result<bool> {
-    let output = git(
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<bool>> {
+    let output = match git_with_cancellation(
         common_dir,
         &["merge-base", "--is-ancestor", ancestor, descendant],
+        cancel,
+        shutdown,
     )
-    .await?;
+    .await?
+    {
+        ControlledGit::Interrupted(_) => return Ok(None),
+        ControlledGit::Finished(output) => output,
+    };
     match output.status.code() {
-        Some(0) => Ok(ancestor != descendant),
-        Some(1) => Ok(false),
+        Some(0) => Ok(Some(ancestor != descendant)),
+        Some(1) => Ok(Some(false)),
         _ => Err(Error::internal(format!(
             "cannot inspect candidate ancestry: {}",
-            stderr(&output)
+            controlled_stderr(&output)
         ))),
     }
+}
+
+/// Return whether the raw object named by `sha` is a commit, with cancellation.
+pub async fn is_commit_controlled(
+    common_dir: &str,
+    sha: &str,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<bool>> {
+    let output = match git_with_cancellation(common_dir, &["cat-file", "-t", sha], cancel, shutdown)
+        .await?
+    {
+        ControlledGit::Interrupted(_) => return Ok(None),
+        ControlledGit::Finished(output) => output,
+    };
+    if !output.status.success() {
+        return Ok(Some(false));
+    }
+    Ok(Some(
+        String::from_utf8_lossy(&output.stdout).trim() == "commit",
+    ))
 }
 
 pub async fn rev_parse(common_dir: &str, reference: &str) -> Result<String> {

@@ -98,7 +98,7 @@ pub enum TaskCommand {
         /// Durable Task identifier.
         task_id: i64,
     },
-    /// Cancel a queued Task.
+    /// Cancel a queued or active Task.
     Cancel {
         /// Durable Task identifier.
         task_id: i64,

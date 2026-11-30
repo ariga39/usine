@@ -9,7 +9,7 @@ use tokio_util::task::TaskTracker;
 use crate::codejob::{Engine, PreparedRun, RunControl, RunOutcome};
 use crate::error::{Error, Result};
 use crate::reconcile::{self, Decision};
-use crate::store::{self, Task, TaskStatus};
+use crate::store::{self, CodeJobStatus, Task, TaskStatus};
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -138,21 +138,32 @@ impl Coordinator {
                         "task {task_id} is cancelled and cannot run"
                     )));
                 }
-                TaskStatus::Checked | TaskStatus::Failed => {
+                TaskStatus::Checked => {
                     let job = self
                         .engine
                         .with(|connection| store::latest_code_job_for_task(connection, task_id))?;
                     return match job {
-                        Some(job) => Ok(RunOutcome { task, job }),
-                        None => Err(Error::conflict(match task.failure {
-                            Some(failure) => {
-                                format!("task {task_id} is failed: {failure}")
-                            }
-                            None => format!(
-                                "task {task_id} is {} and has no CodeJob",
-                                task_status_text(task.status)
-                            ),
-                        })),
+                        Some(job) if job.status == CodeJobStatus::Succeeded => {
+                            Ok(RunOutcome { task, job })
+                        }
+                        _ => Err(Error::conflict(format!(
+                            "task {task_id} is checked without a succeeded CodeJob"
+                        ))),
+                    };
+                }
+                TaskStatus::Failed => {
+                    let job = self
+                        .engine
+                        .with(|connection| store::latest_code_job_for_task(connection, task_id))?;
+                    let detail = match &task.failure {
+                        Some(failure) => format!("task {task_id} is failed: {failure}"),
+                        None => format!("task {task_id} is failed and has no failed CodeJob"),
+                    };
+                    return match job {
+                        Some(job) if job.status == CodeJobStatus::Failed => {
+                            Ok(RunOutcome { task, job })
+                        }
+                        _ => Err(Error::conflict(detail)),
                     };
                 }
             }
@@ -332,14 +343,5 @@ impl Drop for ManualRequest<'_> {
             state.manual.remove(&self.task_id);
         }
         self.coordinator.wake();
-    }
-}
-
-fn task_status_text(status: TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Admitted => "admitted",
-        TaskStatus::Cancelled => "cancelled",
-        TaskStatus::Checked => "checked",
-        TaskStatus::Failed => "failed",
     }
 }

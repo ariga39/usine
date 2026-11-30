@@ -645,6 +645,10 @@ pub fn start_code_job(
             task.status.as_str()
         )));
     }
+    transaction.execute(
+        "UPDATE tasks SET candidate_sha = NULL WHERE id = ?1",
+        [task_id],
+    )?;
 
     let created_at_ms = now_ms()?;
     if let Err(error) = transaction.execute(
@@ -761,6 +765,12 @@ pub fn finish_code_job(
         ],
     )?;
 
+    if status == CodeJobStatus::Interrupted && task.status == TaskStatus::Admitted {
+        transaction.execute(
+            "UPDATE tasks SET candidate_sha = NULL WHERE id = ?1",
+            [job.task_id],
+        )?;
+    }
     if status != CodeJobStatus::Interrupted && task.status == TaskStatus::Admitted {
         let task_status = match status {
             CodeJobStatus::Succeeded => TaskStatus::Checked,
@@ -800,6 +810,11 @@ pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<
         "UPDATE code_jobs SET status = ?1, cleanup_pending = 1, finished_at_ms = ?2 \
          WHERE status = ?3",
         params![INTERRUPTED, finished_at_ms, CodeJobStatus::Running.as_str()],
+    )?;
+    transaction.execute(
+        "UPDATE tasks SET candidate_sha = NULL WHERE status = ?1 AND id IN (\
+             SELECT task_id FROM code_jobs WHERE status = ?2)",
+        params![ADMITTED, INTERRUPTED],
     )?;
     let mut statement = transaction.prepare(
         "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
