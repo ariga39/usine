@@ -161,6 +161,22 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
     {
         return false;
     }
+    for name in &proposal.required_checks {
+        for check in proposal
+            .head_checks
+            .iter()
+            .filter(|check| &check.name == name)
+        {
+            if !check.status.eq_ignore_ascii_case("completed")
+                || !check
+                    .conclusion
+                    .as_deref()
+                    .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
+            {
+                return false;
+            }
+        }
+    }
     if !proposal.delivery_configured {
         return status == TaskStatus::Checked;
     }
@@ -1711,6 +1727,7 @@ mod tests {
                 .map(|_| "0123456789abcdef0123456789abcdef01234567".to_owned()),
             task_failure: None,
             delivery_configured: false,
+            required_checks: Vec::new(),
             delivery: None,
             checks: Vec::new(),
             head_checks: Vec::new(),
