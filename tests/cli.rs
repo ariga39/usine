@@ -593,6 +593,7 @@ fn parses_every_normal_cli_invocation() {
         &["task", "get", "--help"][..],
         &["task", "cancel", "--help"][..],
         &["task", "run", "--help"][..],
+        &["task", "decide", "--help"][..],
         &["job", "--help"][..],
         &["job", "get", "--help"][..],
     ] {
@@ -633,6 +634,17 @@ fn parses_every_normal_cli_invocation() {
         &["task", "get", "1"][..],
         &["task", "cancel", "1"][..],
         &["task", "run", "1"][..],
+        &[
+            "task",
+            "decide",
+            "1",
+            "--sha",
+            SHA,
+            "--review-id",
+            "5",
+            "--decision",
+            "merge",
+        ][..],
         &[
             "repository",
             "configure",
@@ -757,6 +769,8 @@ fn configures_and_updates_delivery_settings() {
             "compte-rendu",
             "--check",
             "project",
+            "--wake-command",
+            "herdr send orchestrator",
         ],
     );
     assert_eq!(settings["owner"], "acme");
@@ -764,6 +778,7 @@ fn configures_and_updates_delivery_settings() {
     assert_eq!(settings["base_branch"], "main");
     assert_eq!(settings["trusted_reviewers"], json!(["compte-rendu"]));
     assert_eq!(settings["checks"], json!(["project"]));
+    assert_eq!(settings["wake_command"], "herdr send orchestrator");
     assert_eq!(run_json(&state, &["repository", "delivery", &id]), settings);
 
     let updated = run_json(
@@ -816,5 +831,72 @@ fn configures_and_updates_delivery_settings() {
     );
     assert_eq!(task["authorization"]["merge"], true);
     assert_eq!(task["status"], "admitted");
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn rejects_a_decision_before_the_task_awaits_one() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let repository_id = repository["id"]
+        .as_i64()
+        .expect("repository id")
+        .to_string();
+    let base_sha = {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&repository_path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("run git");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            &base_sha,
+        ],
+    );
+    let task_id = task["id"].as_i64().expect("task id").to_string();
+
+    let stderr = failure(
+        usine(
+            &state,
+            &[
+                "task",
+                "decide",
+                &task_id,
+                "--sha",
+                &base_sha,
+                "--review-id",
+                "5",
+                "--decision",
+                "repair",
+            ],
+        )
+        .output()
+        .expect("run usine"),
+    );
+    assert!(
+        stderr.contains("not awaiting a decision"),
+        "decisions must be bound to an awaiting COMMENTED review: {stderr}"
+    );
     assert!(daemon.shutdown().success());
 }

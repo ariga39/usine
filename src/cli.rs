@@ -105,6 +105,10 @@ pub enum RepositoryCommand {
         /// Selected CI check name; repeat for several checks.
         #[arg(long = "check", value_name = "NAME")]
         check: Vec<String>,
+        /// Host command that wakes the responsible AI orchestrator for a
+        /// COMMENTED-only review. The bounded JSON payload is written to stdin.
+        #[arg(long)]
+        wake_command: Option<String>,
     },
 }
 
@@ -140,6 +144,35 @@ pub enum TaskCommand {
         /// Durable Task identifier.
         task_id: i64,
     },
+    /// Record a COMMENTED-review decision for one exact head and review.
+    Decide {
+        /// Durable Task identifier.
+        task_id: i64,
+        /// Exact reviewed commit SHA bound to the decision.
+        #[arg(long)]
+        sha: String,
+        /// GitHub review identifier bound to the decision.
+        #[arg(long)]
+        review_id: i64,
+        /// What the responsible orchestrator decided.
+        #[arg(long, value_enum)]
+        decision: DecisionArgument,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum DecisionArgument {
+    Repair,
+    Merge,
+}
+
+impl From<DecisionArgument> for crate::store::TaskDecision {
+    fn from(value: DecisionArgument) -> Self {
+        match value {
+            DecisionArgument::Repair => Self::Repair,
+            DecisionArgument::Merge => Self::Merge,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -244,6 +277,7 @@ async fn execute(cli: &Cli) -> Result<()> {
                 base_branch,
                 trusted_reviewer,
                 check,
+                wake_command,
             } => (
                 Method::POST,
                 format!("/repositories/{repository_id}/delivery"),
@@ -253,6 +287,7 @@ async fn execute(cli: &Cli) -> Result<()> {
                     "base_branch": base_branch,
                     "trusted_reviewers": trusted_reviewer,
                     "checks": check,
+                    "wake_command": wake_command,
                 })),
             ),
         },
@@ -277,6 +312,20 @@ async fn execute(cli: &Cli) -> Result<()> {
                 (Method::POST, format!("/tasks/{task_id}/cancel"), None)
             }
             TaskCommand::Run { task_id } => (Method::POST, format!("/tasks/{task_id}/run"), None),
+            TaskCommand::Decide {
+                task_id,
+                sha,
+                review_id,
+                decision,
+            } => (
+                Method::POST,
+                format!("/tasks/{task_id}/decide"),
+                Some(json!({
+                    "sha": sha,
+                    "review_id": review_id,
+                    "decision": crate::store::TaskDecision::from(*decision),
+                })),
+            ),
         },
         Command::Job { command } => match command {
             JobCommand::Get { job_id } => (Method::GET, format!("/jobs/{job_id}"), None),

@@ -290,18 +290,25 @@ impl Engine {
                 })?;
                 let feedback = self
                     .with(|connection| {
+                        let allow_commented = store::repair_decision_exists(
+                            connection,
+                            task_id,
+                            reviewed_sha,
+                            *review_id,
+                        )?;
                         store::repair_feedback(
                             connection,
                             task_id,
                             reviewed_sha,
                             *review_id,
                             &settings.trusted_reviewers,
+                            allow_commented,
                         )
                     })?
                     .ok_or_else(|| {
                         Error::conflict(format!(
-                            "review {review_id} is no longer an unresolved trusted \
-                             CHANGES_REQUESTED review on {reviewed_sha}"
+                            "review {review_id} is no longer a trusted repair trigger \
+                             on {reviewed_sha}"
                         ))
                     })?;
                 self.prepare_for(task, reviewed_sha.clone(), Some(feedback))
@@ -1643,6 +1650,7 @@ mod tests {
                 base_branch: "main".to_owned(),
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: Vec::new(),
+                wake_command: None,
             },
         )
         .expect("delivery settings");
