@@ -416,9 +416,9 @@ impl DeliveryRuntime {
         let task = self
             .engine
             .with(|connection| store::get_task(connection, task_id))?;
-        if task.status != TaskStatus::Checked {
+        if task.status != TaskStatus::Checked || !task.delivery_pending {
             return Err(Error::conflict(format!(
-                "task {task_id} is {} and cannot start delivery",
+                "task {task_id} is {} without pending delivery and cannot start delivery",
                 task.status.as_str()
             )));
         }
