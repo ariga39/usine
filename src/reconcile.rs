@@ -57,42 +57,50 @@ pub enum CampaignDecision {
 pub fn campaign_evidence_hash(campaign: &Campaign) -> String {
     let mut evidence = Vec::with_capacity(campaign.proposals.len());
     for proposal in &campaign.proposals {
+        let delivery = proposal.delivery.as_ref();
+        let local_checks = proposal
+            .checks
+            .iter()
+            .map(|check| (&check.id, check.kind, check.status, check.exit_code))
+            .collect::<Vec<_>>();
+        let head_checks = proposal
+            .head_checks
+            .iter()
+            .map(|check| {
+                (
+                    &check.name,
+                    check.run_id,
+                    &check.status,
+                    check.conclusion.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>();
         evidence.push(format!(
-            "{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
+            "id={};key={};repo={};base={};corrective={};resolves={};status={:?};\
+             task={};candidate={};failure={};configured={};required={:?};\
+             branch={:?};published={:?};pr_number={:?};pr_state={:?};\
+             pr_head={:?};pr_base={:?};pr_merged={};pr_url={:?};\
+             local={local_checks:?};head={head_checks:?}",
             proposal.id,
             proposal.key,
             proposal.repository_id,
             proposal.base_sha,
+            proposal.corrective,
+            proposal.resolves.as_deref().unwrap_or("-"),
             proposal.task_status,
             proposal.task_id.unwrap_or_default(),
             proposal.task_candidate_sha.as_deref().unwrap_or("-"),
             proposal.task_failure.as_deref().unwrap_or("-"),
             proposal.delivery_configured,
-            proposal
-                .delivery
-                .as_ref()
-                .and_then(|delivery| delivery.published_sha.as_deref())
-                .unwrap_or("-"),
-            proposal
-                .delivery
-                .as_ref()
-                .and_then(|delivery| delivery.pr_head_sha.as_deref())
-                .unwrap_or("-"),
-            proposal
-                .delivery
-                .as_ref()
-                .and_then(|delivery| delivery.pr_state.as_deref())
-                .unwrap_or("-"),
-            proposal
-                .delivery
-                .as_ref()
-                .is_some_and(|delivery| delivery.pr_merged),
-            proposal.checks.len(),
-            proposal
-                .checks
-                .iter()
-                .map(|check| (&check.id, check.status))
-                .collect::<Vec<_>>(),
+            proposal.required_checks,
+            delivery.and_then(|delivery| delivery.branch.as_deref()),
+            delivery.and_then(|delivery| delivery.published_sha.as_deref()),
+            delivery.and_then(|delivery| delivery.pr_number),
+            delivery.and_then(|delivery| delivery.pr_state.as_deref()),
+            delivery.and_then(|delivery| delivery.pr_head_sha.as_deref()),
+            delivery.and_then(|delivery| delivery.pr_base_branch.as_deref()),
+            delivery.is_some_and(|delivery| delivery.pr_merged),
+            delivery.and_then(|delivery| delivery.pr_url.as_deref()),
         ));
     }
     let digest = sha2::Sha256::digest(evidence.join("\n").as_bytes());
@@ -141,7 +149,19 @@ pub fn campaign_evidence_satisfied(campaign: &Campaign) -> bool {
     if campaign.proposals.is_empty() {
         return false;
     }
-    campaign.proposals.iter().all(proposal_satisfied)
+    campaign.proposals.iter().all(|proposal| {
+        proposal_satisfied(proposal) || resolved_by_satisfied_corrective(campaign, proposal)
+    })
+}
+
+fn resolved_by_satisfied_corrective(
+    campaign: &Campaign,
+    proposal: &crate::store::CampaignTask,
+) -> bool {
+    campaign.proposals.iter().any(|candidate| {
+        candidate.resolves.as_deref() == Some(proposal.key.as_str())
+            && proposal_satisfied(candidate)
+    })
 }
 
 fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
@@ -161,12 +181,20 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
     {
         return false;
     }
+    if !proposal.delivery_configured {
+        return status == TaskStatus::Checked;
+    }
+    if !matches!(status, TaskStatus::Merged | TaskStatus::ReviewedPr) {
+        return false;
+    }
     for name in &proposal.required_checks {
+        let mut found = false;
         for check in proposal
             .head_checks
             .iter()
             .filter(|check| &check.name == name)
         {
+            found = true;
             if !check.status.eq_ignore_ascii_case("completed")
                 || !check
                     .conclusion
@@ -176,12 +204,9 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
                 return false;
             }
         }
-    }
-    if !proposal.delivery_configured {
-        return status == TaskStatus::Checked;
-    }
-    if !matches!(status, TaskStatus::Merged | TaskStatus::ReviewedPr) {
-        return false;
+        if !found {
+            return false;
+        }
     }
     let Some(delivery) = proposal.delivery.as_ref() else {
         return false;
@@ -189,34 +214,16 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
     if delivery.published_sha.as_deref() != Some(candidate) {
         return false;
     }
-    if delivery
-        .pr_head_sha
-        .as_deref()
-        .is_some_and(|head| head != candidate)
-    {
+    if delivery.pr_number.is_none() || delivery.pr_head_sha.as_deref() != Some(candidate) {
         return false;
     }
     match status {
-        TaskStatus::Merged => {
-            if delivery.pr_state.is_some() && !delivery.pr_merged {
-                return false;
-            }
-        }
+        TaskStatus::Merged => delivery.pr_merged && delivery.pr_state.as_deref() == Some("closed"),
         TaskStatus::ReviewedPr => {
-            if delivery.pr_merged {
-                return false;
-            }
-            if delivery
-                .pr_state
-                .as_deref()
-                .is_some_and(|state| state != "open")
-            {
-                return false;
-            }
+            !delivery.pr_merged && delivery.pr_state.as_deref() == Some("open")
         }
-        _ => return false,
+        _ => false,
     }
-    true
 }
 
 fn is_exact_sha(value: &str) -> bool {
@@ -314,11 +321,7 @@ fn proposal_ready(campaign: &Campaign, proposal: &crate::store::CampaignTask) ->
         return false;
     }
     for dependency in &proposal.dependencies {
-        let Some(predecessor) = campaign
-            .proposals
-            .iter()
-            .find(|candidate| &candidate.key == dependency)
-        else {
+        let Some(predecessor) = campaign_effective_predecessor(campaign, dependency) else {
             return false;
         };
         let satisfied = match predecessor.task_status {
@@ -331,6 +334,34 @@ fn proposal_ready(campaign: &Campaign, proposal: &crate::store::CampaignTask) ->
         }
     }
     true
+}
+
+/// The delivered proposal that stands in for one dependency key.
+///
+/// A failed original stays in the immutable history. Its verified corrective
+/// proposal satisfies dependent work only after that corrective itself reaches
+/// a delivered state.
+pub(crate) fn campaign_effective_predecessor<'a>(
+    campaign: &'a Campaign,
+    key: &str,
+) -> Option<&'a crate::store::CampaignTask> {
+    let original = campaign
+        .proposals
+        .iter()
+        .find(|candidate| candidate.key == key)?;
+    if matches!(
+        original.task_status,
+        Some(TaskStatus::Merged | TaskStatus::ReviewedPr)
+    ) {
+        return Some(original);
+    }
+    campaign.proposals.iter().find(|candidate| {
+        candidate.resolves.as_deref() == Some(key)
+            && matches!(
+                candidate.task_status,
+                Some(TaskStatus::Merged | TaskStatus::ReviewedPr)
+            )
+    })
 }
 
 pub(crate) fn decide_delivery(
@@ -684,7 +715,10 @@ pub fn latest_unresolved_changes_requested<'a>(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    use super::{Decision, ReviewVerdict, campaign_task_ready, decide, review_verdict};
+    use super::{
+        Decision, ReviewVerdict, campaign_evidence_satisfied, campaign_task_ready, decide,
+        review_verdict,
+    };
     use crate::store::{
         CampaignStatus, CheckFact, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact,
         QueuedTask, RepositorySnapshot, ReviewFact, Task, TaskAuthorization, TaskStatus,
@@ -1721,6 +1755,8 @@ mod tests {
             authorization: TaskAuthorization { merge: false },
             dependencies: dependencies.into_iter().map(str::to_owned).collect(),
             corrective: false,
+            resolves: None,
+            assessment_trigger: None,
             task_id: status.map(|_| id + 100),
             task_status: status,
             task_candidate_sha: status
@@ -1747,6 +1783,37 @@ mod tests {
             notifications: Vec::new(),
             proposals,
         }
+    }
+
+    #[test]
+    fn a_verified_correction_resolves_only_its_own_failed_proposal() {
+        let failed = || campaign_proposal(1, "root", 1, Some(TaskStatus::Failed), Vec::new());
+        let correction = |id: i64, key: &str, resolves: &str| {
+            let mut proposal = campaign_proposal(id, key, 1, Some(TaskStatus::Checked), Vec::new());
+            proposal.corrective = true;
+            proposal.resolves = Some(resolves.to_owned());
+            proposal
+        };
+        let partially_corrected = campaign(vec![
+            failed(),
+            campaign_proposal(2, "other", 1, Some(TaskStatus::Failed), Vec::new()),
+            correction(3, "fix-root", "root"),
+        ]);
+        assert!(
+            !campaign_evidence_satisfied(&partially_corrected),
+            "an unrelated failed proposal must not be excused"
+        );
+
+        let campaign = campaign(vec![
+            failed(),
+            campaign_proposal(2, "other", 1, Some(TaskStatus::Failed), Vec::new()),
+            correction(3, "fix-root", "root"),
+            correction(4, "fix-other", "other"),
+        ]);
+        assert!(
+            campaign_evidence_satisfied(&campaign),
+            "each failed proposal is resolved by verified corrective work"
+        );
     }
 
     #[test]
