@@ -77,29 +77,66 @@ impl Engine {
         operation(&mut connection)
     }
 
-    /// Remove VMs recorded on jobs left running by a prior daemon instance.
+    /// Retry exact VM removal for jobs left pending by a prior daemon instance.
     ///
-    /// Jobs are first made durably `interrupted`, then only their exact
-    /// implementer and verifier names are removed. A failed removal leaves
-    /// `cleanup_pending` set so future work on that repository stays halted.
+    /// Running jobs are first made durably `interrupted`. Failed or cancelled
+    /// jobs keep their terminal status. Under the shared repository lock, this
+    /// state directory retries only its own recorded VM names and clears the
+    /// shared marker after confirmed removal or absence. Another state
+    /// directory's marker is left untouched.
     pub async fn recover_interrupted_jobs(&self) -> Result<()> {
         let jobs = self.with(store::mark_running_jobs_interrupted)?;
-        for job in jobs {
-            let mut cleaned = true;
-            for name in [&job.implementer_vm, &job.verifier_vm] {
-                if name.is_empty() {
+        let repositories = self.with(|connection| store::list_repositories(connection))?;
+        for repository in repositories {
+            let pending = jobs
+                .iter()
+                .filter(|job| job.repository_id == repository.id)
+                .collect::<Vec<_>>();
+            let _repository_lock = match git::lock_repository(&repository.common_dir) {
+                Ok(lock) => lock,
+                Err(Error::Conflict(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            let marker = git::cleanup_pending_owner(&repository.common_dir)?;
+            if let Some(owner) = marker.as_deref() {
+                if owner != self.namespace {
                     continue;
                 }
-                if let Err(error) = sandbox::remove(&self.msb, name).await {
-                    cleaned = false;
-                    eprintln!(
-                        "usine: cannot remove interrupted CodeJob {} VM {name}: {error}",
-                        job.id
-                    );
+            }
+            if pending.is_empty() {
+                if marker.as_deref() == Some(self.namespace.as_str()) {
+                    git::clear_cleanup_pending(&repository.common_dir, &self.namespace)?;
+                }
+                continue;
+            }
+
+            let mut cleaned = true;
+            for job in &pending {
+                for name in [&job.implementer_vm, &job.verifier_vm] {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if let Err(error) = sandbox::remove(&self.msb, name).await {
+                        cleaned = false;
+                        eprintln!(
+                            "usine: cannot remove pending CodeJob {} VM {name}: {error}",
+                            job.id
+                        );
+                    }
                 }
             }
             if cleaned {
-                self.with(|connection| store::clear_cleanup_pending(connection, job.id))?;
+                for job in pending {
+                    self.with(|connection| store::clear_cleanup_pending(connection, job.id))?;
+                }
+                git::clear_cleanup_pending(&repository.common_dir, &self.namespace)?;
+            } else if let Err(error) =
+                git::mark_cleanup_pending(&repository.common_dir, &self.namespace)
+            {
+                eprintln!(
+                    "usine: cannot record pending cleanup for repository {}: {error}",
+                    repository.id
+                );
             }
         }
         Ok(())
@@ -127,8 +164,16 @@ impl Engine {
                 task.base_sha, repository.id
             )));
         }
-        sandbox::probe(&self.msb).await?;
         let repository_lock = git::lock_repository(&repository.common_dir)?;
+        if self.with(|connection| store::repository_cleanup_pending(connection, repository.id))?
+            || git::cleanup_pending_owner(&repository.common_dir)?.is_some()
+        {
+            return Err(Error::conflict(format!(
+                "repository {} still has an uncleaned CodeJob VM",
+                repository.id
+            )));
+        }
+        sandbox::probe(&self.msb).await?;
         Ok(PreparedRun {
             task,
             repository,
@@ -161,6 +206,9 @@ impl Engine {
             Ok(completion) => completion,
             Err(error) => Completion::failed(format!("code job could not finish: {error}")),
         };
+        if completion.cleanup_pending {
+            git::mark_cleanup_pending(&prepared.repository.common_dir, &self.namespace)?;
+        }
         let job = self.with(|connection| {
             store::finish_code_job(
                 connection,

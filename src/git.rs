@@ -1,4 +1,4 @@
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::sandbox::{MAX_DIAGNOSTIC_BYTES, capture_bounded};
 
 const EXACT_SHA_LENGTH: usize = 40;
+const REPOSITORY_LOCK_FILE: &str = "usine-codejob.lock";
 
 /// Exclusive per-repository lock shared by every state directory and worktree.
 pub struct RepositoryLock {
@@ -18,7 +19,7 @@ pub struct RepositoryLock {
 }
 
 pub fn lock_repository(common_dir: &str) -> Result<RepositoryLock> {
-    let path = Path::new(common_dir).join("usine-codejob.lock");
+    let path = Path::new(common_dir).join(REPOSITORY_LOCK_FILE);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -37,6 +38,57 @@ pub fn lock_repository(common_dir: &str) -> Result<RepositoryLock> {
         }
     })?;
     Ok(RepositoryLock { _file: file })
+}
+
+fn repository_lock_path(common_dir: &str) -> PathBuf {
+    Path::new(common_dir).join(REPOSITORY_LOCK_FILE)
+}
+
+/// Read the state-directory owner recorded for an uncleaned VM, if any.
+///
+/// Callers hold the repository lock so the marker cannot change concurrently.
+pub fn cleanup_pending_owner(common_dir: &str) -> Result<Option<String>> {
+    let path = repository_lock_path(common_dir);
+    match fs::read_to_string(&path) {
+        Ok(contents) => {
+            let contents = contents.trim();
+            if contents.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(contents.to_owned()))
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::internal(format!(
+            "cannot read {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Record that this state directory still owns an uncleaned VM.
+pub fn mark_cleanup_pending(common_dir: &str, owner: &str) -> Result<()> {
+    if let Some(existing) = cleanup_pending_owner(common_dir)? {
+        if existing != owner {
+            return Err(Error::conflict(format!(
+                "repository {common_dir} already records an uncleaned CodeJob VM"
+            )));
+        }
+    }
+    let path = repository_lock_path(common_dir);
+    fs::write(&path, format!("{owner}\n"))
+        .map_err(|error| Error::internal(format!("cannot write {}: {error}", path.display())))
+}
+
+/// Clear the marker only when this state directory recorded it.
+pub fn clear_cleanup_pending(common_dir: &str, owner: &str) -> Result<()> {
+    if cleanup_pending_owner(common_dir)?.as_deref() == Some(owner) {
+        let path = repository_lock_path(common_dir);
+        fs::write(&path, b"").map_err(|error| {
+            Error::internal(format!("cannot write {}: {error}", path.display()))
+        })?;
+    }
+    Ok(())
 }
 
 /// Resolve the canonical common Git directory for a path inside a worktree.
