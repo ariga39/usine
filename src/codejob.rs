@@ -1,4 +1,4 @@
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -710,7 +710,6 @@ impl Engine {
         exchange_dir: &Path,
         control: &RunControl,
     ) -> Result<FreezeOutcome> {
-        validate_exchange_directory(exchange_dir).await?;
         let bundle = exchange_dir.join("candidate.bundle");
         let metadata = match tokio::fs::symlink_metadata(&bundle).await {
             Ok(metadata) => metadata,
@@ -726,7 +725,7 @@ impl Engine {
                 )));
             }
         };
-        if !is_regular_single_link(&metadata) {
+        if !metadata.is_file() {
             return Err(Error::invalid(
                 "implementer candidate bundle must be a regular file",
             ));
@@ -918,26 +917,6 @@ async fn remove_directory(path: &Path) -> Result<()> {
     }
 }
 
-async fn validate_exchange_directory(path: &Path) -> Result<()> {
-    let metadata = tokio::fs::symlink_metadata(path).await.map_err(|error| {
-        Error::internal(format!(
-            "cannot inspect exchange {}: {error}",
-            path.display()
-        ))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(Error::invalid(format!(
-            "exchange {} must be a regular directory",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-fn is_regular_single_link(metadata: &std::fs::Metadata) -> bool {
-    metadata.file_type().is_file() && !metadata.file_type().is_symlink() && metadata.nlink() == 1
-}
-
 async fn write_read_only(path: &Path, contents: &[u8]) -> Result<()> {
     tokio::fs::write(path, contents)
         .await
@@ -1055,7 +1034,6 @@ async fn read_checks(
     configuration: &RepositoryConfiguration,
     exchange_dir: &Path,
 ) -> Result<Vec<CheckEvidence>> {
-    validate_exchange_directory(exchange_dir).await?;
     let results = exchange_dir.join("results");
     match tokio::fs::symlink_metadata(&results).await {
         Ok(metadata) => {
@@ -1161,7 +1139,7 @@ async fn read_regular_file(path: &Path, limit: usize) -> Result<Option<(String, 
             )));
         }
     };
-    if !is_regular_single_link(&metadata) {
+    if !metadata.is_file() {
         return Err(Error::invalid(format!(
             "{} must be a regular file",
             path.display()
