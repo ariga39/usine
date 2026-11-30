@@ -389,10 +389,53 @@ esac
 exit 0
 "#;
 
+const GIT_SCRIPT: &str = r#"#!/bin/sh
+set -u
+dir="${FAKE_MSB_DIR:?}"
+scenario="commit"
+if [ -f "$dir/scenario" ]; then
+  scenario="$(cat "$dir/scenario")"
+fi
+delay=0
+daemon_git=0
+case " $* " in
+  *" -C "*) daemon_git=1 ;;
+esac
+if [ "$daemon_git" -eq 1 ]; then
+  case " $* " in
+    *" bundle create "*)
+      case "$scenario" in
+        delayed_bundle_export)
+          delay=1
+          ;;
+        delayed_verify_bundle)
+          count=0
+          if [ -f "$dir/git-bundle-count" ]; then
+            count="$(cat "$dir/git-bundle-count")"
+          fi
+          count=$((count + 1))
+          printf '%s' "$count" > "$dir/git-bundle-count"
+          [ "$count" -ge 2 ] && delay=1
+          ;;
+      esac
+      ;;
+  esac
+fi
+if [ "$delay" -eq 1 ]; then
+  printf '%s\n' "$$" > "$dir/git-bundle-delay.pid"
+  : > "$dir/git-bundle-delay-started"
+  while [ ! -f "$dir/git-bundle-release" ]; do
+    sleep 0.05
+  done
+fi
+exec "${FAKE_REAL_GIT:?}" "$@"
+"#;
+
 struct Fake {
     bin: PathBuf,
     data: PathBuf,
     log: PathBuf,
+    real_git: PathBuf,
 }
 
 impl Fake {
@@ -403,10 +446,13 @@ impl Fake {
         fs::create_dir_all(&data).expect("fake data");
         write_executable(&bin.join("msb"), MSB_SCRIPT);
         write_executable(&bin.join("opencode"), OPENCODE_SCRIPT);
+        write_executable(&bin.join("git"), GIT_SCRIPT);
+        let real_git = find_real_git(&bin);
         Self {
             bin,
             data,
             log: root.join("msb.log"),
+            real_git,
         }
     }
 
@@ -420,6 +466,7 @@ impl Fake {
             .env("USINE_MSB", self.bin.join("msb"))
             .env("FAKE_MSB_DIR", &self.data)
             .env("FAKE_MSB_LOG", &self.log)
+            .env("FAKE_REAL_GIT", &self.real_git)
             .env("PATH", path);
     }
 
@@ -438,6 +485,18 @@ impl Fake {
             .map(str::to_owned)
             .collect()
     }
+}
+
+fn find_real_git(fake_bin: &Path) -> PathBuf {
+    if let Some(path) = env::var_os("PATH") {
+        for directory in env::split_paths(&path) {
+            let candidate = directory.join("git");
+            if candidate != fake_bin.join("git") && candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("git")
 }
 
 fn write_executable(path: &Path, contents: &str) {
@@ -1770,6 +1829,22 @@ fn propagates_bundle_export_failure_before_launching_a_vm() {
     daemon.stop();
 }
 
+fn wait_for_git_subprocess_exit(fake: &Fake, timeout: Duration) {
+    let pid_path = fake.data.join("git-bundle-delay.pid");
+    let text = fs::read_to_string(&pid_path).expect("git subprocess pid");
+    let pid = Pid::from_raw(text.trim().parse::<i32>().expect("git subprocess pid"));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if kill(pid, None).is_err() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("git subprocess {pid} was not stopped");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn assert_cleanup_blocks_task_run(state: &Path, task: &Value) {
     let id = task["id"].as_i64().expect("task id").to_string();
     for _ in 0..40 {
@@ -2404,4 +2479,186 @@ fn abrupt_exit_during_a_vm_keeps_other_states_blocked_until_owner_recovers() {
 
     owner_daemon.stop();
     other_daemon.stop();
+}
+
+#[test]
+fn cancels_during_slow_implementer_export_before_vm_launch() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("delayed_bundle_export");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["cancelled before VM"],
+    );
+    wait_for_file(
+        &fake.data.join("git-bundle-delay-started"),
+        Duration::from_secs(10),
+    );
+
+    let id = task["id"].as_i64().expect("task id").to_string();
+    assert_eq!(
+        run_json(&state, &["task", "cancel", &id])["status"],
+        "cancelled"
+    );
+    let job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(job["status"], "cancelled", "{job}");
+    assert_eq!(job["cleanup_pending"], false, "{job}");
+    assert!(job["candidate_sha"].is_null(), "{job}");
+    assert!(job["checks"].as_array().expect("checks").is_empty());
+    assert!(
+        fake.calls().is_empty(),
+        "cancellation must finish before any VM launch: {:?}",
+        fake.calls()
+    );
+    assert_eq!(
+        git_stdout(
+            &repository_path,
+            &["for-each-ref", "--format=%(refname)", "refs/usine/"]
+        ),
+        "",
+        "the temporary export ref must be removed"
+    );
+    assert!(!state.join("runs").join("1").exists());
+    wait_for_git_subprocess_exit(&fake, Duration::from_secs(5));
+
+    fake.scenario("commit");
+    let next = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["next"],
+    );
+    wait_for_task_status(&state, &next, "checked", Duration::from_secs(10));
+    assert_eq!(job_get(&state, &json!({ "id": 2 }))["status"], "succeeded");
+    daemon.stop();
+}
+
+#[test]
+fn cancels_during_slow_verifier_export_before_vm_launch() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("delayed_verify_bundle");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["cancelled before verification VM"],
+    );
+    wait_for_file(
+        &fake.data.join("git-bundle-delay-started"),
+        Duration::from_secs(10),
+    );
+    let running = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(running["status"], "running", "{running}");
+    assert!(running["candidate_sha"].is_string(), "{running}");
+
+    let id = task["id"].as_i64().expect("task id").to_string();
+    assert_eq!(
+        run_json(&state, &["task", "cancel", &id])["status"],
+        "cancelled"
+    );
+    let job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(job["status"], "cancelled", "{job}");
+    assert_eq!(job["cleanup_pending"], false, "{job}");
+    assert!(job["candidate_sha"].is_string(), "{job}");
+    assert!(job["checks"].as_array().expect("checks").is_empty());
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    assert!(
+        !fake.log_text().contains(&format!("run {verifier}")),
+        "cancellation must finish before the verification VM launches"
+    );
+    let references = git_stdout(
+        &repository_path,
+        &["for-each-ref", "--format=%(refname)", "refs/usine/"],
+    );
+    assert!(
+        references
+            .lines()
+            .all(|reference| !reference.contains("/exports/")),
+        "{references}"
+    );
+    assert!(!state.join("runs").join("1").exists());
+    wait_for_git_subprocess_exit(&fake, Duration::from_secs(5));
+
+    fake.scenario("commit");
+    let next = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["next"],
+    );
+    wait_for_task_status(&state, &next, "checked", Duration::from_secs(10));
+    assert_eq!(job_get(&state, &json!({ "id": 2 }))["status"], "succeeded");
+    daemon.stop();
+}
+
+#[test]
+fn graceful_shutdown_stops_a_slow_implementer_export() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("delayed_bundle_export");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["shutdown before VM"],
+    );
+    wait_for_file(
+        &fake.data.join("git-bundle-delay-started"),
+        Duration::from_secs(10),
+    );
+
+    assert!(daemon.shutdown().success());
+    wait_for_git_subprocess_exit(&fake, Duration::from_secs(5));
+    assert!(
+        fake.calls().is_empty(),
+        "shutdown must finish before any VM launch: {:?}",
+        fake.calls()
+    );
+    assert_eq!(
+        git_stdout(
+            &repository_path,
+            &["for-each-ref", "--format=%(refname)", "refs/usine/"]
+        ),
+        "",
+        "the temporary export ref must be removed"
+    );
+    assert!(!state.join("runs").join("1").exists());
+
+    fake.scenario("commit");
+    let daemon = Daemon::start(&state, &fake);
+    let task = wait_for_task_status(&state, &task, "checked", Duration::from_secs(10));
+    assert_eq!(task["status"], "checked");
+    assert_eq!(
+        job_get(&state, &json!({ "id": 1 }))["status"],
+        "interrupted"
+    );
+    assert_eq!(job_get(&state, &json!({ "id": 2 }))["status"], "succeeded");
+    daemon.stop();
 }

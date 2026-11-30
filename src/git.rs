@@ -6,9 +6,10 @@ use std::process::{Output, Stdio};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
-use crate::sandbox::{MAX_DIAGNOSTIC_BYTES, capture_bounded};
+use crate::sandbox::{MAX_DIAGNOSTIC_BYTES, RunInterruption, capture_bounded};
 
 const EXACT_SHA_LENGTH: usize = 40;
 const REPOSITORY_LOCK_FILE: &str = "usine-codejob.lock";
@@ -67,13 +68,16 @@ pub fn cleanup_pending_owner(common_dir: &str) -> Result<Option<String>> {
 }
 
 /// Record that this state directory still owns an uncleaned VM.
+///
+/// An existing marker for the same owner is preserved unchanged.
 pub fn mark_cleanup_pending(common_dir: &str, owner: &str) -> Result<()> {
     if let Some(existing) = cleanup_pending_owner(common_dir)? {
-        if existing != owner {
-            return Err(Error::conflict(format!(
-                "repository {common_dir} already records an uncleaned CodeJob VM"
-            )));
+        if existing == owner {
+            return Ok(());
         }
+        return Err(Error::conflict(format!(
+            "repository {common_dir} already records an uncleaned CodeJob VM"
+        )));
     }
     let path = repository_lock_path(common_dir);
     fs::write(&path, format!("{owner}\n"))
@@ -175,53 +179,116 @@ pub async fn is_commit(common_dir: &str, sha: &str) -> Result<bool> {
     Ok(String::from_utf8_lossy(&output.stdout).trim() == "commit")
 }
 
+/// One controlled Git export result.
+enum ControlledGit {
+    Finished(Output),
+    Interrupted(RunInterruption),
+}
+
+/// Run one Git command that owns a subprocess and can be stopped promptly.
+async fn git_with_cancellation(
+    common_dir: &str,
+    arguments: &[&str],
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<ControlledGit> {
+    if cancel.is_cancelled() {
+        return Ok(ControlledGit::Interrupted(RunInterruption::Cancelled));
+    }
+    if shutdown.is_cancelled() {
+        return Ok(ControlledGit::Interrupted(RunInterruption::Shutdown));
+    }
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(common_dir)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command
+        .spawn()
+        .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(ControlledGit::Interrupted(RunInterruption::Cancelled)),
+        _ = shutdown.cancelled() => Ok(ControlledGit::Interrupted(RunInterruption::Shutdown)),
+        result = &mut output => {
+            let output = result
+                .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+            Ok(ControlledGit::Finished(output))
+        }
+    }
+}
+
 /// Export one commit as a bundle using a private, temporary ref.
 ///
 /// A raw object name alone is not enough for `git bundle create`; the private
 /// ref names the exact exported commit and is removed before returning. The
-/// shared `FETCH_HEAD` is never touched.
+/// shared `FETCH_HEAD` is never touched. Cancellation stops the Git subprocess
+/// and removes the temporary ref.
 pub async fn export_bundle(
     common_dir: &str,
     sha: &str,
     temporary_ref: &str,
     bundle: &Path,
-) -> Result<()> {
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<RunInterruption>> {
     if let Some(parent) = bundle.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     let bundle_text = path_text(bundle)?;
     update_ref(common_dir, temporary_ref, Some(sha)).await?;
-    let output = git(
+    let result = git_with_cancellation(
         common_dir,
         &["bundle", "create", bundle_text, temporary_ref],
+        cancel,
+        shutdown,
     )
     .await;
     let cleanup = update_ref(common_dir, temporary_ref, None).await;
-    let output = output?;
-    if !output.status.success() {
-        return Err(Error::internal(format!(
-            "cannot export source bundle: {}",
-            stderr(&output)
-        )));
-    }
+    let result = result?;
     cleanup?;
-    Ok(())
+    match result {
+        ControlledGit::Finished(output) if !output.status.success() => Err(Error::internal(
+            format!("cannot export source bundle: {}", stderr(&output)),
+        )),
+        ControlledGit::Finished(_) => Ok(None),
+        ControlledGit::Interrupted(interruption) => Ok(Some(interruption)),
+    }
 }
 
 /// Export an existing private ref as a bundle for a fresh verification VM.
-pub async fn export_ref_bundle(common_dir: &str, reference: &str, bundle: &Path) -> Result<()> {
+pub async fn export_ref_bundle(
+    common_dir: &str,
+    reference: &str,
+    bundle: &Path,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<RunInterruption>> {
     if let Some(parent) = bundle.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     let bundle_text = path_text(bundle)?;
-    let output = git(common_dir, &["bundle", "create", bundle_text, reference]).await?;
-    if !output.status.success() {
-        return Err(Error::internal(format!(
+    match git_with_cancellation(
+        common_dir,
+        &["bundle", "create", bundle_text, reference],
+        cancel,
+        shutdown,
+    )
+    .await?
+    {
+        ControlledGit::Finished(output) if output.status.success() => Ok(None),
+        ControlledGit::Finished(output) => Err(Error::internal(format!(
             "cannot export verification bundle: {}",
             stderr(&output)
-        )));
+        ))),
+        ControlledGit::Interrupted(interruption) => Ok(Some(interruption)),
     }
-    Ok(())
 }
 
 /// Verify the bundle itself before any object or ref is imported.
