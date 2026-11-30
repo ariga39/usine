@@ -3053,10 +3053,12 @@ pub fn record_code_job_candidate(
         "UPDATE code_jobs SET candidate_sha = ?1 WHERE id = ?2",
         params![candidate_sha, job_id],
     )?;
-    transaction.execute(
-        "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
-        params![candidate_sha, job.task_id],
-    )?;
+    if !delivery_merge_dispatched(&transaction, job.task_id)? {
+        transaction.execute(
+            "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+            params![candidate_sha, job.task_id],
+        )?;
+    }
     transaction.commit()?;
     Ok(())
 }
@@ -4101,9 +4103,9 @@ pub fn task_in_abandoned_campaign(connection: &Connection, task_id: i64) -> Resu
 /// The status change and every member Task cancellation commit in one
 /// transaction, so once abandonment is visible no new CodeJob, publication, or
 /// merge can start for the Campaign. A Task whose merge request was already
-/// dispatched cannot be withdrawn; it keeps observing the immutable outcome.
-/// Repeated abandonment returns the current terminal Campaign without changing
-/// any durable fact.
+/// dispatched cannot be withdrawn; its original candidate is restored so the
+/// immutable merge outcome stays observable. Repeated abandonment returns the
+/// current terminal Campaign without changing any durable fact.
 pub fn abandon_campaign(connection: &mut Connection, campaign_id: i64) -> Result<Campaign> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let campaign = load_campaign(&transaction, campaign_id)?;
@@ -4138,6 +4140,23 @@ pub fn abandon_campaign(connection: &mut Connection, campaign_id: i64) -> Result
             AWAITING_DECISION,
             CHECKED,
             MERGE,
+            RUNNING,
+            INTERRUPTED
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE tasks SET candidate_sha = (\
+             SELECT expected_sha FROM delivery_jobs dj \
+             WHERE dj.task_id = tasks.id AND dj.kind = ?2 AND dj.dispatched = 1 \
+               AND dj.status IN (?3, ?4) ORDER BY dj.id DESC LIMIT 1) \
+         WHERE id IN (SELECT task_id FROM campaign_tasks \
+                      WHERE campaign_id = ?1 AND task_id IS NOT NULL) \
+           AND EXISTS (SELECT 1 FROM delivery_jobs dj \
+                       WHERE dj.task_id = tasks.id AND dj.kind = ?2 \
+                         AND dj.dispatched = 1 AND dj.status IN (?3, ?4))",
+        params![
+            campaign_id,
+            DeliveryJobKind::Merge.as_str(),
             RUNNING,
             INTERRUPTED
         ],
@@ -7414,18 +7433,6 @@ mod tests {
         )
         .expect("merge job");
         dispatch_delivery_job(&mut connection, job.id).expect("merge dispatched");
-        abandon_campaign(&mut connection, second.id).expect("dispatched abandonment");
-        assert_eq!(
-            get_task(&connection, dispatched.id)
-                .expect("dispatched")
-                .status,
-            TaskStatus::Checked,
-            "an already dispatched merge cannot be withdrawn"
-        );
-        assert!(
-            super::delivery_merge_dispatched(&connection, dispatched.id)
-                .expect("merge dispatch fact")
-        );
         upsert_review(
             &mut connection,
             dispatched.id,
@@ -7439,6 +7446,46 @@ mod tests {
             },
         )
         .expect("changes requested review");
+        let repair = start_repair_code_job(
+            &mut connection,
+            repository.id,
+            dispatched.id,
+            &RepairFeedback {
+                review_id: 5,
+                reviewed_sha: CANDIDATE.to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "please change the dispatched work".to_owned(),
+                comments: Vec::new(),
+            },
+            "namespace",
+        )
+        .expect("repair decision")
+        .expect("active repair");
+        record_code_job_candidate(&mut connection, repair.id, STALE).expect("repair candidate");
+        assert_eq!(
+            get_task(&connection, dispatched.id)
+                .expect("dispatched")
+                .candidate_sha
+                .as_deref(),
+            Some(CANDIDATE),
+            "an in-flight repair must not replace the dispatched merge candidate"
+        );
+        abandon_campaign(&mut connection, second.id).expect("dispatched abandonment");
+        let task = get_task(&connection, dispatched.id).expect("dispatched");
+        assert_eq!(
+            task.status,
+            TaskStatus::Checked,
+            "an already dispatched merge cannot be withdrawn"
+        );
+        assert_eq!(
+            task.candidate_sha.as_deref(),
+            Some(CANDIDATE),
+            "abandonment must keep the dispatched merge candidate observable"
+        );
+        assert!(
+            super::delivery_merge_dispatched(&connection, dispatched.id)
+                .expect("merge dispatch fact")
+        );
         let snapshot = load_delivery_task(
             &connection,
             get_task(&connection, dispatched.id).expect("dispatched"),

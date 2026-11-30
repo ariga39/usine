@@ -174,13 +174,18 @@ impl Coordinator {
         let campaign = self
             .engine
             .with(|connection| store::abandon_campaign(connection, campaign_id))?;
+        let members = campaign
+            .proposals
+            .iter()
+            .filter_map(|proposal| proposal.task_id)
+            .collect::<Vec<_>>();
         let cancelled = campaign
             .proposals
             .iter()
             .filter(|proposal| proposal.task_status == Some(TaskStatus::Cancelled))
             .filter_map(|proposal| proposal.task_id)
             .collect::<Vec<_>>();
-        let runs = cancelled
+        let runs = members
             .iter()
             .filter_map(|task_id| self.active_run(*task_id))
             .collect::<Vec<_>>();
@@ -770,5 +775,142 @@ impl Drop for ManualRequest<'_> {
             state.manual.remove(&self.task_id);
         }
         self.coordinator.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{ActiveRun, Coordinator};
+    use crate::codejob::Engine;
+    use crate::store::{
+        self, CodeJobStatus, DeliveryJobKind, DeliverySettings, TaskAuthorization, TaskStatus,
+    };
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const CANDIDATE: &str = "2222222222222222222222222222222222222222";
+
+    #[tokio::test]
+    async fn abandonment_signals_active_runs_for_tasks_that_cannot_be_cancelled() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = store::open(temporary.path()).expect("database");
+        let repository =
+            store::register_repository(&mut connection, "/tmp/usine-abandon-active-run")
+                .expect("repository");
+        store::set_delivery_settings(
+            &mut connection,
+            repository.id,
+            &DeliverySettings {
+                owner: "acme".to_owned(),
+                name: "widgets".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: Vec::new(),
+                wake_command: None,
+            },
+        )
+        .expect("delivery settings");
+        let campaign = store::publish_campaign(
+            &mut connection,
+            &store::NewCampaign {
+                repository_id: repository.id,
+                anchor_sha: SHA.to_owned(),
+                goal: "abandon an active dispatched merge".to_owned(),
+                proposals: vec![store::NewCampaignTask {
+                    key: "only".to_owned(),
+                    repository_id: repository.id,
+                    base_sha: SHA.to_owned(),
+                    acceptance: Vec::new(),
+                    authorization: TaskAuthorization { merge: true },
+                    dependencies: Vec::new(),
+                    resolves: None,
+                }],
+            },
+        )
+        .expect("campaign");
+        let task = store::release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release")
+            .expect("task");
+        let job = store::start_code_job(&mut connection, repository.id, task.id, SHA, "namespace")
+            .expect("code job");
+        store::finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("verification");
+        let job = store::start_delivery_job(
+            &mut connection,
+            repository.id,
+            task.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(1),
+        )
+        .expect("merge job");
+        store::dispatch_delivery_job(&mut connection, job.id).expect("merge dispatched");
+
+        let engine = Arc::new(
+            Engine::new(
+                temporary.path().to_path_buf(),
+                Arc::new(Mutex::new(connection)),
+                "msb".to_owned(),
+            )
+            .expect("engine"),
+        );
+        let coordinator = Arc::new(Coordinator::new(engine));
+        let run = ActiveRun {
+            repository_id: repository.id,
+            cancel: CancellationToken::new(),
+            finished: CancellationToken::new(),
+        };
+        coordinator
+            .state
+            .lock()
+            .expect("state")
+            .runs
+            .insert(task.id, run.clone());
+
+        let cleanup_gate = CancellationToken::new();
+        let cleanup = {
+            let cancel = run.cancel.clone();
+            let finished = run.finished.clone();
+            let gate = cleanup_gate.clone();
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+                gate.cancelled().await;
+                finished.cancel();
+            })
+        };
+        let abandon = tokio::spawn({
+            let coordinator = Arc::clone(&coordinator);
+            async move { coordinator.abandon_campaign(campaign.id).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), run.cancel.cancelled())
+            .await
+            .expect("abandonment must signal a member run that cannot be cancelled");
+        assert!(
+            !abandon.is_finished(),
+            "abandonment must wait for cleanup after signalling"
+        );
+        cleanup_gate.cancel();
+        let campaign = abandon.await.expect("join").expect("abandon");
+        cleanup.await.expect("cleanup");
+        assert_eq!(
+            campaign.proposals[0].task_status,
+            Some(TaskStatus::Checked),
+            "the dispatched merge task remains observable"
+        );
     }
 }
