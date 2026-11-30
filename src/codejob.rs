@@ -34,6 +34,11 @@ pub struct PreparedRun {
     _repository_lock: git::RepositoryLock,
 }
 
+struct PhasePaths<'a> {
+    brief: &'a Path,
+    exchange: &'a Path,
+}
+
 /// Cancellation sources shared by an automatic or on-demand run.
 #[derive(Clone)]
 pub struct RunControl {
@@ -251,22 +256,35 @@ impl Engine {
         create_directory(&implementer_brief).await?;
         create_directory(&implementer_exchange).await?;
 
-        if let Err(error) = self
+        match self
             .prepare_implementer(
                 task,
                 job,
                 repository,
                 configuration,
-                &implementer_brief,
-                &implementer_exchange,
+                &PhasePaths {
+                    brief: &implementer_brief,
+                    exchange: &implementer_exchange,
+                },
+                control,
             )
             .await
         {
-            let cleanup = remove_directory(&run_dir).await;
-            return Ok(Completion::failed(cleanup_failure(
-                format!("cannot prepare implementer VM: {error}"),
-                cleanup,
-            )));
+            Ok(None) => {}
+            Ok(Some(status)) => {
+                let cleanup = remove_directory(&run_dir).await;
+                return Ok(Completion::interrupted(
+                    status,
+                    cleanup.err().map(|error| format!("{error}")),
+                ));
+            }
+            Err(error) => {
+                let cleanup = remove_directory(&run_dir).await;
+                return Ok(Completion::failed(cleanup_failure(
+                    format!("cannot prepare implementer VM: {error}"),
+                    cleanup,
+                )));
+            }
         }
         if let Some(status) = interrupted_status(control) {
             let cleanup = remove_directory(&run_dir).await;
@@ -372,22 +390,36 @@ impl Engine {
         let candidate_sha = candidate_sha.ok_or_else(|| {
             Error::internal(format!("code job {} has no frozen candidate", job.id))
         })?;
-        if let Err(error) = self
+        match self
             .prepare_verifier(
                 job,
                 configuration,
                 repository,
-                &verifier_brief,
-                &verifier_exchange,
+                &PhasePaths {
+                    brief: &verifier_brief,
+                    exchange: &verifier_exchange,
+                },
+                control,
             )
             .await
         {
-            let cleanup = remove_directory(&run_dir).await;
-            return Ok(Completion::failed(cleanup_failure(
-                format!("cannot prepare verification VM: {error}"),
-                cleanup,
-            ))
-            .with_candidate(Some(candidate_sha)));
+            Ok(None) => {}
+            Ok(Some(status)) => {
+                let cleanup = remove_directory(&run_dir).await;
+                return Ok(Completion::interrupted(
+                    status,
+                    cleanup.err().map(|error| format!("{error}")),
+                )
+                .with_candidate(Some(candidate_sha)));
+            }
+            Err(error) => {
+                let cleanup = remove_directory(&run_dir).await;
+                return Ok(Completion::failed(cleanup_failure(
+                    format!("cannot prepare verification VM: {error}"),
+                    cleanup,
+                ))
+                .with_candidate(Some(candidate_sha)));
+            }
         }
         if let Some(status) = interrupted_status(control) {
             let cleanup = remove_directory(&run_dir).await;
@@ -513,26 +545,35 @@ impl Engine {
         job: &CodeJob,
         repository: &Repository,
         configuration: &RepositoryConfiguration,
-        brief_dir: &Path,
-        exchange_dir: &Path,
-    ) -> Result<()> {
+        paths: &PhasePaths<'_>,
+        control: &RunControl,
+    ) -> Result<Option<CodeJobStatus>> {
+        if let Some(status) = interrupted_status(control) {
+            return Ok(Some(status));
+        }
         write_read_only(
-            &brief_dir.join("brief.md"),
+            &paths.brief.join("brief.md"),
             implementer_brief(task, job, configuration).as_bytes(),
         )
         .await?;
         write_read_only(
-            &brief_dir.join("implement.sh"),
+            &paths.brief.join("implement.sh"),
             IMPLEMENTER_SCRIPT.as_bytes(),
         )
         .await?;
-        git::export_bundle(
+        if let Some(status) = interrupted_status(control) {
+            return Ok(Some(status));
+        }
+        let interruption = git::export_bundle(
             &repository.common_dir,
             &job.source_sha,
             &git::source_export_ref(&self.namespace, job.id),
-            &exchange_dir.join("base.bundle"),
+            &paths.exchange.join("base.bundle"),
+            &control.cancel,
+            &control.shutdown,
         )
-        .await
+        .await?;
+        Ok(interruption.map(interruption_status))
     }
 
     async fn freeze_candidate(
@@ -607,28 +648,37 @@ impl Engine {
         job: &CodeJob,
         configuration: &RepositoryConfiguration,
         repository: &Repository,
-        brief_dir: &Path,
-        exchange_dir: &Path,
-    ) -> Result<()> {
+        paths: &PhasePaths<'_>,
+        control: &RunControl,
+    ) -> Result<Option<CodeJobStatus>> {
+        if let Some(status) = interrupted_status(control) {
+            return Ok(Some(status));
+        }
         write_read_only(
-            &brief_dir.join("check-project.sh"),
+            &paths.brief.join("check-project.sh"),
             configuration.project_check.command.as_bytes(),
         )
         .await?;
         for (index, check) in configuration.acceptance_checks.iter().enumerate() {
-            write_check(brief_dir, &acceptance_index(index), &check.command).await?;
+            write_check(paths.brief, &acceptance_index(index), &check.command).await?;
         }
         write_read_only(
-            &brief_dir.join("verify.sh"),
+            &paths.brief.join("verify.sh"),
             verification_script(configuration).as_bytes(),
         )
         .await?;
-        git::export_ref_bundle(
+        if let Some(status) = interrupted_status(control) {
+            return Ok(Some(status));
+        }
+        let interruption = git::export_ref_bundle(
             &repository.common_dir,
             &git::candidate_ref(&self.namespace, job.id),
-            &exchange_dir.join("verify.bundle"),
+            &paths.exchange.join("verify.bundle"),
+            &control.cancel,
+            &control.shutdown,
         )
-        .await
+        .await?;
+        Ok(interruption.map(interruption_status))
     }
 }
 
