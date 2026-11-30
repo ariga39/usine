@@ -487,6 +487,7 @@ impl Fake {
             .env("FAKE_MSB_DIR", &self.data)
             .env("FAKE_MSB_LOG", &self.log)
             .env("FAKE_REAL_GIT", &self.real_git)
+            .env("USINE_GITHUB_TOKEN", "test-token")
             .env("PATH", path);
     }
 

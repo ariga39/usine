@@ -342,6 +342,7 @@ impl IntoResponse for Error {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict(_) | Self::Busy(_) => StatusCode::CONFLICT,
+            Self::Ambiguous(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) | Self::Io(_) | Self::Database(_) | Self::Json(_) | Self::Http(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR

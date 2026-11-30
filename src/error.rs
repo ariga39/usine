@@ -12,6 +12,8 @@ pub enum Error {
     #[error("{0}")]
     Busy(String),
     #[error("{0}")]
+    Ambiguous(String),
+    #[error("{0}")]
     Unavailable(String),
     #[error("{0}")]
     Internal(String),
@@ -42,6 +44,10 @@ impl Error {
         Self::Busy(message.into())
     }
 
+    pub fn ambiguous(message: impl Into<String>) -> Self {
+        Self::Ambiguous(message.into())
+    }
+
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self::Unavailable(message.into())
     }
@@ -57,6 +63,7 @@ impl Error {
             Self::NotFound(_) => "not_found",
             Self::Conflict(_) => "conflict",
             Self::Busy(_) => "busy",
+            Self::Ambiguous(_) => "ambiguous",
             Self::Unavailable(_) => "unavailable",
             Self::Internal(_) | Self::Io(_) | Self::Database(_) | Self::Json(_) | Self::Http(_) => {
                 "internal"

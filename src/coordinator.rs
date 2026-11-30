@@ -65,8 +65,7 @@ impl Coordinator {
     /// Mark jobs from a prior daemon instance interrupted and clean their VMs.
     pub async fn recover(&self) -> Result<()> {
         self.engine.recover_interrupted_jobs().await?;
-        self.engine
-            .with(store::mark_running_delivery_jobs_interrupted)?;
+        self.delivery.recover_interrupted_jobs().await?;
         self.engine.recover_delivery_ownership().await?;
         self.wake();
         Ok(())
@@ -117,16 +116,33 @@ impl Coordinator {
         let before = self
             .engine
             .with(|connection| store::get_task(connection, task_id))?;
-        self.engine
-            .with(|connection| store::cancel_task(connection, task_id))?;
-        if let Some(run) = self.active_run(task_id) {
-            run.cancel.cancel();
-            run.finished.cancelled().await;
-        }
-        if before.delivery_pending {
-            if let Err(error) = self.engine.release_delivery_ownership(task_id) {
-                eprintln!("usine: cannot release delivery ownership for task {task_id}: {error}");
+        let cancelled = self
+            .engine
+            .with(|connection| store::cancel_task(connection, task_id));
+        match cancelled {
+            Ok(_) => {
+                if let Some(run) = self.active_run(task_id) {
+                    run.cancel.cancel();
+                    run.finished.cancelled().await;
+                }
+                if before.delivery_pending {
+                    if let Err(error) = self.engine.release_delivery_ownership(task_id) {
+                        eprintln!(
+                            "usine: cannot release delivery ownership for task {task_id}: {error}"
+                        );
+                    }
+                }
             }
+            Err(Error::Conflict(_))
+                if self
+                    .engine
+                    .with(|connection| store::delivery_merge_dispatched(connection, task_id))? =>
+            {
+                if let Some(run) = self.active_run(task_id) {
+                    run.finished.cancelled().await;
+                }
+            }
+            Err(error) => return Err(error),
         }
         self.wake();
         self.engine
