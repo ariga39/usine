@@ -34,6 +34,14 @@ pub struct ProposalRequest {
     pub merge: bool,
     #[serde(default, alias = "dependencies")]
     pub depends_on: Vec<String>,
+    /// Original failed proposal key that this corrective Task resolves.
+    #[serde(
+        default,
+        alias = "replaces",
+        alias = "resolves_key",
+        alias = "corrects"
+    )]
+    pub resolves: Option<String>,
 }
 
 impl ProposalRequest {
@@ -45,6 +53,7 @@ impl ProposalRequest {
             acceptance: self.acceptance,
             authorization: TaskAuthorization { merge: self.merge },
             dependencies: self.depends_on,
+            resolves: self.resolves,
         }
     }
 }

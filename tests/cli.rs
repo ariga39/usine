@@ -11,7 +11,7 @@ use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use usine::store::{
-    self, CodeJobStatus, DATABASE_FILE, DeliverySettings, PullRequestFact, TaskStatus,
+    self, CheckFact, CodeJobStatus, DATABASE_FILE, DeliverySettings, PullRequestFact, TaskStatus,
 };
 
 const USINE: &str = env!("CARGO_BIN_EXE_usine");
@@ -1669,6 +1669,21 @@ fn wakes_campaign_assessment_once_and_accepts_matching_exact_sha_evidence() {
             false,
         )
         .expect("finish code job");
+        store::replace_observations(
+            &mut connection,
+            task_id,
+            &candidate,
+            &[],
+            &[],
+            &[CheckFact {
+                sha: candidate.clone(),
+                name: "compte-rendu".to_owned(),
+                run_id: 9,
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+            }],
+        )
+        .expect("selected check evidence");
         let task = store::get_task(&connection, task_id).expect("task");
         let branch = task.branch.expect("task branch");
         store::record_published_pull_request(
@@ -1742,12 +1757,30 @@ fn wakes_campaign_assessment_once_and_accepts_matching_exact_sha_evidence() {
 }
 
 #[test]
-fn records_gaps_and_admits_scoped_corrective_proposals_through_the_cli() {
+fn verified_corrective_work_resolves_the_assessed_failed_proposal() {
     let temporary = TempDir::new().expect("temp directory");
     let state = state_directory(&temporary);
     let repository_path = temporary.path().join("repository");
     init_repository(&repository_path);
     let base = revision(&repository_path);
+    git(&repository_path, &["checkout", "-q", "-b", "correction"]);
+    fs::write(repository_path.join("correction.txt"), "corrective work\n")
+        .expect("correction file");
+    git(&repository_path, &["add", "."]);
+    git(
+        &repository_path,
+        &[
+            "-c",
+            "user.name=Usine Test",
+            "-c",
+            "user.email=usine@example.invalid",
+            "commit",
+            "-qm",
+            "corrective work",
+        ],
+    );
+    let candidate = revision(&repository_path);
+    git(&repository_path, &["checkout", "-q", "-"]);
     let payload_path = temporary.path().join("gaps-payload.json");
     let wake_command = format!("cat > {}", payload_path.display());
 
@@ -1868,6 +1901,7 @@ fn records_gaps_and_admits_scoped_corrective_proposals_through_the_cli() {
             "repository_id": repository_id,
             "base_sha": base,
             "acceptance": ["the corrective Task repairs the failed root"],
+            "resolves": "root",
         }]),
     );
     let proposed = run_json(
@@ -1882,14 +1916,18 @@ fn records_gaps_and_admits_scoped_corrective_proposals_through_the_cli() {
     );
     assert_eq!(proposed["proposals"][1]["key"], json!("corrective"));
     assert_eq!(proposed["proposals"][1]["corrective"], json!(true));
+    assert_eq!(proposed["proposals"][1]["resolves"], json!("root"));
+    assert_eq!(
+        proposed["proposals"][1]["assessment_trigger"],
+        json!(trigger)
+    );
     let admitted = wait_for_campaign(&state, &campaign_id, |campaign| {
         campaign["proposals"][1]["task_id"].is_number()
     });
     let corrective_task_id = admitted["proposals"][1]["task_id"]
         .as_i64()
-        .expect("corrective task id")
-        .to_string();
-    let task = run_json(&state, &["task", "get", &corrective_task_id]);
+        .expect("corrective task id");
+    let task = run_json(&state, &["task", "get", &corrective_task_id.to_string()]);
     assert_eq!(task["status"], json!("admitted"));
     assert_eq!(task["base_sha"], json!(base));
     assert_eq!(
@@ -1897,6 +1935,99 @@ fn records_gaps_and_admits_scoped_corrective_proposals_through_the_cli() {
         json!(["the corrective Task repairs the failed root"])
     );
     assert_initially_preserved(&admitted);
+    assert!(daemon.shutdown().success());
+
+    {
+        let mut connection = store::open(&state).expect("database");
+        let job = store::start_code_job(
+            &mut connection,
+            repository_id,
+            corrective_task_id,
+            &base,
+            "test",
+        )
+        .expect("corrective code job");
+        store::record_code_job_candidate(&mut connection, job.id, &candidate).expect("candidate");
+        store::finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(&candidate),
+            &[],
+            None,
+            false,
+        )
+        .expect("corrective verification");
+        let task = store::get_task(&connection, corrective_task_id).expect("corrective task");
+        let branch = task.branch.expect("corrective branch");
+        store::record_published_pull_request(
+            &mut connection,
+            corrective_task_id,
+            &candidate,
+            &PullRequestFact {
+                number: 8,
+                url: "https://github.com/acme/widgets/pull/8".to_owned(),
+                state: "open".to_owned(),
+                head_sha: candidate.clone(),
+                head_ref: branch,
+                base_branch: "main".to_owned(),
+                merged: false,
+            },
+        )
+        .expect("corrective publication");
+        store::mark_task_reviewed_pr(&mut connection, corrective_task_id)
+            .expect("corrective reviewed PR");
+    }
+
+    let daemon = Daemon::start(&state);
+    run_json(&state, &["campaign", "checkpoint", &campaign_id]);
+    let checkpointed = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["notifications"]
+            .as_array()
+            .is_some_and(|notifications| {
+                notifications.iter().any(|notification| {
+                    notification["status"] == "succeeded"
+                        && notification["trigger"]
+                            .as_str()
+                            .is_some_and(|trigger| trigger.starts_with("checkpoint:"))
+                })
+            })
+    });
+    let trigger = checkpointed["notifications"]
+        .as_array()
+        .expect("notifications")
+        .iter()
+        .rev()
+        .find(|notification| {
+            notification["status"] == "succeeded"
+                && notification["trigger"]
+                    .as_str()
+                    .is_some_and(|trigger| trigger.starts_with("checkpoint:"))
+        })
+        .and_then(|notification| notification["trigger"].as_str())
+        .expect("checkpoint assessment trigger");
+    let accepted = run_json(
+        &state,
+        &[
+            "campaign",
+            "assess",
+            &campaign_id,
+            "--trigger",
+            trigger,
+            "--verdict",
+            "satisfied",
+            "--summary",
+            "the verified correction resolves the assessed gap",
+        ],
+    );
+    assert_eq!(accepted["status"], json!("accepted"));
+    assert_eq!(accepted["assessment"]["accepted"], json!(true));
+    assert_eq!(accepted["proposals"][0]["task_status"], json!("failed"));
+    assert_eq!(
+        accepted["proposals"][1]["task_status"],
+        json!("reviewed_pr")
+    );
+    assert_eq!(accepted["proposals"][1]["resolves"], json!("root"));
     assert!(daemon.shutdown().success());
 }
 

@@ -862,15 +862,12 @@ impl DeliveryRuntime {
         trigger: &str,
         control: &RunControl,
     ) -> Result<()> {
-        let Some(job) = self
-            .engine
-            .with(|connection| store::start_campaign_notify_job(connection, campaign_id))?
+        let Some(job) = self.engine.with(|connection| {
+            store::start_campaign_notify_job(connection, campaign_id, trigger)
+        })?
         else {
             return Ok(());
         };
-        if job.trigger != trigger {
-            return Ok(());
-        }
         let Some(command) = self
             .engine
             .with(|connection| store::campaign_wake_command(connection, campaign_id))?

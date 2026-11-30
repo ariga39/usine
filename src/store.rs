@@ -192,6 +192,8 @@ CREATE TABLE IF NOT EXISTS campaign_tasks (
     dependencies     TEXT NOT NULL,
     task_id          INTEGER REFERENCES tasks(id),
     corrective       INTEGER NOT NULL DEFAULT 0,
+    resolves         TEXT,
+    assessment_trigger TEXT,
     UNIQUE (campaign_id, proposal_key)
 );
 
@@ -331,6 +333,8 @@ pub struct NewCampaignTask {
     pub acceptance: Vec<String>,
     pub authorization: TaskAuthorization,
     pub dependencies: Vec<String>,
+    /// Original proposal key whose failed gap this corrective Task resolves.
+    pub resolves: Option<String>,
 }
 
 /// A Goal publication request before any durable fact is written.
@@ -423,6 +427,8 @@ pub struct CampaignTask {
     pub authorization: TaskAuthorization,
     pub dependencies: Vec<String>,
     pub corrective: bool,
+    pub resolves: Option<String>,
+    pub assessment_trigger: Option<String>,
     pub task_id: Option<i64>,
     pub task_status: Option<TaskStatus>,
     pub task_candidate_sha: Option<String>,
@@ -1050,6 +1056,8 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
         "corrective",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_column(&connection, "campaign_tasks", "resolves", "TEXT")?;
+    ensure_column(&connection, "campaign_tasks", "assessment_trigger", "TEXT")?;
     connection
         .execute(
             "INSERT OR IGNORE INTO database_identity (id, namespace) \
@@ -3191,6 +3199,12 @@ pub(crate) fn validate_new_campaign(campaign: &NewCampaign) -> Result<()> {
         validate_text("proposal key", &proposal.key)?;
         validate_exact_sha("base_sha", &proposal.base_sha)?;
         normalize_acceptance(proposal.acceptance.clone())?;
+        if proposal.resolves.is_some() {
+            return Err(Error::invalid(format!(
+                "initial proposal {} cannot resolve an earlier gap",
+                proposal.key
+            )));
+        }
         if proposals_by_key
             .insert(proposal.key.as_str(), proposal)
             .is_some()
@@ -3336,8 +3350,9 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
         .ok_or_else(|| Error::not_found(format!("campaign {id} does not exist")))?;
     let mut statement = connection.prepare(
         "SELECT ct.id, ct.proposal_key, ct.repository_id, ct.base_sha, ct.acceptance, \
-                ct.merge_authorized, ct.dependencies, ct.corrective, ct.task_id, \
-                t.status, t.candidate_sha, t.failure \
+                ct.merge_authorized, ct.dependencies, ct.corrective, ct.resolves, \
+                ct.assessment_trigger, ct.task_id, t.status, t.candidate_sha, t.failure, \
+                t.branch, t.published_sha, t.delivery \
          FROM campaign_tasks ct LEFT JOIN tasks t ON t.id = ct.task_id \
          WHERE ct.campaign_id = ?1 ORDER BY ct.id",
     )?;
@@ -3352,10 +3367,15 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
                 row.get::<_, bool>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, bool>(7)?,
-                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<i64>>(10)?,
                 row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<String>>(16)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3370,13 +3390,23 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
         merge_authorized,
         dependencies,
         corrective,
+        resolves,
+        assessment_trigger,
         task_id,
         task_status,
         task_candidate_sha,
         task_failure,
+        task_branch,
+        task_published_sha,
+        task_delivery,
     ) in rows
     {
-        let delivery_settings = get_delivery_settings(connection, repository_id)?;
+        // Requirements are bound to the Task when its CodeJob finishes. A
+        // later repository-delivery change never rewrites an existing Task.
+        let delivery_settings = match task_delivery {
+            Some(delivery) => Some(serde_json::from_str::<DeliverySettings>(&delivery)?),
+            None => None,
+        };
         let delivery_configured = delivery_settings.is_some();
         let required_checks = delivery_settings
             .map(|settings| settings.checks)
@@ -3425,24 +3455,7 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
         }
-        if let Some(task_id) = task_id {
-            let (branch, published_sha) = connection
-                .query_row(
-                    "SELECT branch, published_sha FROM tasks WHERE id = ?1",
-                    [task_id],
-                    |row| {
-                        Ok((
-                            row.get::<_, Option<String>>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                        ))
-                    },
-                )
-                .optional()?
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "campaign proposal {proposal_id} references missing task {task_id}"
-                    ))
-                })?;
+        if task_id.is_some() {
             let entry = delivery.get_or_insert(CampaignDeliveryEvidence {
                 branch: None,
                 published_sha: None,
@@ -3453,8 +3466,8 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
                 pr_base_branch: None,
                 pr_merged: false,
             });
-            entry.branch = branch;
-            entry.published_sha = published_sha;
+            entry.branch = task_branch;
+            entry.published_sha = task_published_sha;
         }
         proposals.push(CampaignTask {
             id: proposal_id,
@@ -3467,6 +3480,8 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
             },
             dependencies: serde_json::from_str(&dependencies)?,
             corrective,
+            resolves,
+            assessment_trigger,
             task_id,
             task_status: task_status
                 .map(|status| TaskStatus::parse(&status))
@@ -3608,16 +3623,13 @@ pub fn campaign_release(
     }
     let mut same_repository_candidates = Vec::new();
     for dependency in &proposal.dependencies {
-        let predecessor = campaign
-            .proposals
-            .iter()
-            .find(|candidate| &candidate.key == dependency)
+        let predecessor = crate::reconcile::campaign_effective_predecessor(&campaign, dependency)
             .ok_or_else(|| {
-                Error::internal(format!(
-                    "proposal {} lost its dependency {dependency}",
-                    proposal.key
-                ))
-            })?;
+            Error::internal(format!(
+                "proposal {} has no delivered predecessor for {dependency}",
+                proposal.key
+            ))
+        })?;
         if predecessor.repository_id != proposal.repository_id {
             continue;
         }
@@ -3736,6 +3748,22 @@ pub fn propose_campaign_tasks(
             campaign.status.as_str()
         )));
     }
+    let assessment = campaign.assessment.as_ref().ok_or_else(|| {
+        Error::conflict(format!(
+            "campaign {campaign_id} has no recorded assessment to correct"
+        ))
+    })?;
+    if assessment.verdict != CampaignVerdict::Gaps {
+        return Err(Error::conflict(format!(
+            "campaign {campaign_id} assessment is {} and does not request correction",
+            assessment.verdict.as_str()
+        )));
+    }
+    if assessment.evidence_hash != crate::reconcile::campaign_evidence_hash(&campaign) {
+        return Err(Error::conflict(format!(
+            "campaign {campaign_id} assessment is stale; the evidence frontier changed"
+        )));
+    }
     let mut repositories = std::collections::HashSet::new();
     repositories.insert(campaign.repository_id);
     let mut merge_authority = std::collections::HashSet::new();
@@ -3769,6 +3797,56 @@ pub fn propose_campaign_tasks(
                 "corrective proposal {} expands merge authority outside the Goal",
                 proposal.key
             )));
+        }
+        if let Some(target_key) = &proposal.resolves {
+            validate_text("resolves", target_key)?;
+            if target_key == &proposal.key {
+                return Err(Error::invalid(format!(
+                    "proposal {} cannot resolve itself",
+                    proposal.key
+                )));
+            }
+            let target = campaign
+                .proposals
+                .iter()
+                .find(|candidate| &candidate.key == target_key)
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "proposal {} resolves unknown proposal {target_key}",
+                        proposal.key
+                    ))
+                })?;
+            if target.task_status != Some(TaskStatus::Failed) {
+                return Err(Error::conflict(format!(
+                    "proposal {} can only resolve a failed proposal; {target_key} is {}",
+                    proposal.key,
+                    target
+                        .task_status
+                        .map_or("unreleased".to_owned(), |status| status.as_str().to_owned())
+                )));
+            }
+            if target.repository_id != proposal.repository_id {
+                return Err(Error::invalid(format!(
+                    "proposal {} must resolve {target_key} in its original repository",
+                    proposal.key
+                )));
+            }
+            if proposal
+                .dependencies
+                .iter()
+                .any(|dependency| dependency == target_key)
+            {
+                return Err(Error::invalid(format!(
+                    "proposal {} cannot depend on the gap it resolves",
+                    proposal.key
+                )));
+            }
+            if proposal.authorization.merge && !target.authorization.merge {
+                return Err(Error::invalid(format!(
+                    "proposal {} expands merge authority beyond {target_key}",
+                    proposal.key
+                )));
+            }
         }
         let mut seen = std::collections::HashSet::new();
         for dependency in &proposal.dependencies {
@@ -3811,8 +3889,8 @@ pub fn propose_campaign_tasks(
         transaction.execute(
             "INSERT INTO campaign_tasks \
                  (campaign_id, proposal_key, repository_id, base_sha, acceptance, \
-                  merge_authorized, dependencies, corrective) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+                  merge_authorized, dependencies, corrective, resolves, assessment_trigger) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)",
             params![
                 campaign_id,
                 proposal.key,
@@ -3820,7 +3898,9 @@ pub fn propose_campaign_tasks(
                 proposal.base_sha,
                 acceptance,
                 i64::from(proposal.authorization.merge),
-                dependencies
+                dependencies,
+                proposal.resolves,
+                assessment.trigger
             ],
         )?;
     }
@@ -3890,10 +3970,16 @@ pub fn campaign_wake_command(connection: &Connection, campaign_id: i64) -> Resul
     Ok(None)
 }
 
-/// Create one deduplicated Campaign assessment wakeup for the current frontier.
+/// Create one deduplicated Campaign assessment wakeup for the exact trigger
+/// observed by the caller.
+///
+/// The transaction re-evaluates the pure decision over current durable facts.
+/// A stale snapshot whose expected trigger no longer matches starts nothing,
+/// so it cannot leave an orphan `running` notification behind.
 pub fn start_campaign_notify_job(
     connection: &mut Connection,
     campaign_id: i64,
+    expected_trigger: &str,
 ) -> Result<Option<CampaignNotifyJob>> {
     let created_at_ms = now_ms()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3905,7 +3991,7 @@ pub fn start_campaign_notify_job(
     else {
         return Ok(None);
     };
-    if decision_campaign != campaign_id {
+    if decision_campaign != campaign_id || trigger != expected_trigger {
         return Ok(None);
     }
     let evidence_hash = crate::reconcile::campaign_evidence_hash(&campaign);
@@ -4426,16 +4512,17 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Campaign, CampaignStatus, CampaignVerdict, CheckEvidence, CheckKind, CheckStatus,
-        CodeJobStatus, DeliverySettings, NewCampaign, NewCampaignTask, ProjectCheck,
+        Campaign, CampaignStatus, CampaignVerdict, CheckEvidence, CheckFact, CheckKind,
+        CheckStatus, CodeJobStatus, DeliverySettings, NewCampaign, NewCampaignTask, ProjectCheck,
         PullRequestFact, RepairComment, RepairFeedback, Repository, RepositoryConfiguration,
         ReviewCommentFact, ReviewFact, Task, TaskAuthorization, TaskDecision, TaskStatus,
         admit_task, checkpoint_campaign, finish_campaign_notify_job, finish_code_job,
-        finish_notify_job, get_campaign, get_checked_task, get_task, list_code_jobs,
-        list_notify_jobs, load_delivery_task, open, propose_campaign_tasks, publish_campaign,
-        reconciliation_snapshots, record_campaign_assessment, record_code_job_candidate,
-        record_decision, record_pull_request, register_repository, release_campaign_task,
-        repair_feedback, set_delivery_settings, set_repository_configuration,
+        finish_notify_job, get_campaign, get_checked_task, get_task, list_campaign_notify_jobs,
+        list_code_jobs, list_notify_jobs, load_delivery_task, open, propose_campaign_tasks,
+        publish_campaign, reconciliation_snapshots, record_campaign_assessment,
+        record_code_job_candidate, record_decision, record_published_pull_request,
+        record_pull_request, register_repository, release_campaign_task, repair_feedback,
+        replace_observations, set_delivery_settings, set_repository_configuration,
         start_campaign_notify_job, start_code_job, start_notify_job, start_repair_code_job,
         upsert_review,
     };
@@ -5535,6 +5622,7 @@ mod tests {
             acceptance: vec![format!("{key} is accepted")],
             authorization: TaskAuthorization { merge: false },
             dependencies: dependencies.into_iter().map(str::to_owned).collect(),
+            resolves: None,
         }
     }
 
@@ -5872,7 +5960,7 @@ mod tests {
             panic!("the settled frontier must request an assessment");
         };
         assert_eq!(campaign_id, campaign.id);
-        let job = start_campaign_notify_job(&mut connection, campaign.id)
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
             .expect("notify")
             .expect("assessment wakeup");
         assert_eq!(job.trigger, trigger);
@@ -5881,7 +5969,7 @@ mod tests {
             Some(CANDIDATE)
         );
         assert!(
-            start_campaign_notify_job(&mut connection, campaign.id)
+            start_campaign_notify_job(&mut connection, campaign.id, &trigger)
                 .expect("deduplicated notify")
                 .is_none(),
             "one wakeup per exact evidence frontier"
@@ -5936,7 +6024,7 @@ mod tests {
         else {
             panic!("assessment required");
         };
-        let job = start_campaign_notify_job(&mut connection, campaign.id)
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
             .expect("notify")
             .expect("started");
         finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
@@ -5990,7 +6078,7 @@ mod tests {
         else {
             panic!("checkpoint must request an assessment");
         };
-        let job = start_campaign_notify_job(&mut connection, campaign.id)
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
             .expect("notify")
             .expect("checkpoint wakeup");
         finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
@@ -6009,6 +6097,164 @@ mod tests {
             crate::reconcile::decide_campaign(&campaign),
             crate::reconcile::CampaignDecision::StartAssessment { trigger, .. }
                 if trigger.starts_with("checkpoint:")
+        ));
+    }
+
+    #[test]
+    fn a_stale_expected_trigger_never_inserts_a_running_wakeup() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (_repository, campaign, _task) =
+            settled_local_campaign(&mut connection, "/tmp/usine-campaign-stale-trigger");
+        let crate::reconcile::CampaignDecision::StartAssessment { trigger, .. } =
+            crate::reconcile::decide_campaign(&campaign)
+        else {
+            panic!("assessment required");
+        };
+        let campaign = checkpoint_campaign(&mut connection, campaign.id).expect("checkpoint");
+        assert!(
+            start_campaign_notify_job(&mut connection, campaign.id, &trigger)
+                .expect("stale claim")
+                .is_none(),
+            "a snapshot for the old frontier must not start a wakeup"
+        );
+        assert!(
+            list_campaign_notify_jobs(&connection, campaign.id)
+                .expect("notifications")
+                .is_empty(),
+            "the stale claim must leave no orphan running notification"
+        );
+    }
+
+    #[test]
+    fn post_delivery_configuration_does_not_change_bound_task_requirements() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-bound").expect("repo");
+        let old = DeliverySettings {
+            owner: "acme".to_owned(),
+            name: "widgets".to_owned(),
+            base_branch: "main".to_owned(),
+            trusted_reviewers: vec!["compte-rendu".to_owned()],
+            checks: vec!["old-check".to_owned()],
+            wake_command: None,
+        };
+        set_delivery_settings(&mut connection, repository.id, &old).expect("old delivery");
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![proposal("root", repository.id, Vec::new())],
+            ),
+        )
+        .expect("campaign");
+        let task = release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release")
+            .expect("released");
+        let job = start_code_job(&mut connection, repository.id, task.id, SHA, "namespace")
+            .expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("verified candidate");
+        record_published_pull_request(
+            &mut connection,
+            task.id,
+            CANDIDATE,
+            &PullRequestFact {
+                number: 9,
+                url: "https://github.com/acme/widgets/pull/9".to_owned(),
+                state: "open".to_owned(),
+                head_sha: CANDIDATE.to_owned(),
+                head_ref: "usine/test".to_owned(),
+                base_branch: "main".to_owned(),
+                merged: false,
+            },
+        )
+        .expect("published PR");
+        replace_observations(
+            &mut connection,
+            task.id,
+            CANDIDATE,
+            &[],
+            &[],
+            &[CheckFact {
+                sha: CANDIDATE.to_owned(),
+                name: "old-check".to_owned(),
+                run_id: 1,
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+            }],
+        )
+        .expect("old check");
+        super::mark_task_reviewed_pr(&mut connection, task.id).expect("reviewed PR");
+        set_delivery_settings(
+            &mut connection,
+            repository.id,
+            &DeliverySettings {
+                checks: vec!["new-check".to_owned()],
+                ..old
+            },
+        )
+        .expect("new delivery");
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert_eq!(
+            campaign.proposals[0].required_checks,
+            vec!["old-check".to_owned()]
+        );
+        assert!(
+            crate::reconcile::campaign_evidence_satisfied(&campaign),
+            "the Task keeps the checks bound when it was delivered"
+        );
+        replace_observations(&mut connection, task.id, CANDIDATE, &[], &[], &[])
+            .expect("missing check");
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert!(
+            !crate::reconcile::campaign_evidence_satisfied(&campaign),
+            "a missing selected check is not a passing run"
+        );
+        let passing = [CheckFact {
+            sha: CANDIDATE.to_owned(),
+            name: "old-check".to_owned(),
+            run_id: 1,
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+        }];
+        replace_observations(&mut connection, task.id, CANDIDATE, &[], &[], &passing)
+            .expect("restored check");
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        let crate::reconcile::CampaignDecision::StartAssessment { trigger, .. } =
+            crate::reconcile::decide_campaign(&campaign)
+        else {
+            panic!("the delivered frontier must request an assessment");
+        };
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
+            .expect("notify")
+            .expect("assessment wakeup");
+        finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup succeeded");
+        let failing = [CheckFact {
+            conclusion: Some("failure".to_owned()),
+            ..passing[0].clone()
+        }];
+        replace_observations(&mut connection, task.id, CANDIDATE, &[], &[], &failing)
+            .expect("failing check");
+        assert!(matches!(
+            record_campaign_assessment(
+                &mut connection,
+                campaign.id,
+                Some(&trigger),
+                CampaignVerdict::Satisfied,
+                "the selected check changed",
+            ),
+            Err(crate::error::Error::Conflict(_))
         ));
     }
 
@@ -6032,7 +6278,7 @@ mod tests {
         else {
             panic!("checkpoint must request an assessment");
         };
-        let job = start_campaign_notify_job(&mut connection, campaign.id)
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
             .expect("notify")
             .expect("checkpoint wakeup");
         finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
@@ -6056,7 +6302,7 @@ mod tests {
     }
 
     #[test]
-    fn corrective_proposals_stay_inside_the_original_goal_scope_and_authority() {
+    fn verified_corrective_work_resolves_only_its_assessed_failed_gap() {
         let temporary = TempDir::new().expect("temp");
         let mut connection = open(temporary.path()).expect("database");
         let first =
@@ -6068,18 +6314,62 @@ mod tests {
             &campaign_plan(first.id, vec![proposal("root", first.id, Vec::new())]),
         )
         .expect("campaign");
-        let outside = proposal("outside", second.id, Vec::new());
+        let root = release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release")
+            .expect("root released");
+        let job =
+            start_code_job(&mut connection, first.id, root.id, SHA, "namespace").expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Failed,
+            None,
+            &[],
+            Some("implementer failed"),
+            false,
+        )
+        .expect("failed code job");
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        let mut premature = proposal("premature", first.id, Vec::new());
+        premature.resolves = Some("root".to_owned());
+        assert!(matches!(
+            propose_campaign_tasks(&mut connection, campaign.id, &[premature]),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        let crate::reconcile::CampaignDecision::StartAssessment { trigger, .. } =
+            crate::reconcile::decide_campaign(&campaign)
+        else {
+            panic!("the failed frontier must request an assessment");
+        };
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
+            .expect("notify")
+            .expect("assessment wakeup");
+        finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup succeeded");
+        let campaign = record_campaign_assessment(
+            &mut connection,
+            campaign.id,
+            Some(&trigger),
+            CampaignVerdict::Gaps,
+            "the root failed",
+        )
+        .expect("gaps assessment");
+
+        let mut outside = proposal("outside", second.id, Vec::new());
+        outside.resolves = Some("root".to_owned());
         assert!(matches!(
             propose_campaign_tasks(&mut connection, campaign.id, &[outside]),
             Err(crate::error::Error::Invalid(_))
         ));
         let mut expanded = proposal("expanded", first.id, Vec::new());
         expanded.authorization.merge = true;
+        expanded.resolves = Some("root".to_owned());
         assert!(matches!(
             propose_campaign_tasks(&mut connection, campaign.id, &[expanded]),
             Err(crate::error::Error::Invalid(_))
         ));
-        let corrective = proposal("corrective", first.id, Vec::new());
+        let mut corrective = proposal("corrective", first.id, Vec::new());
+        corrective.resolves = Some("root".to_owned());
         let campaign = propose_campaign_tasks(&mut connection, campaign.id, &[corrective])
             .expect("corrective proposal");
         let proposal = campaign
@@ -6088,9 +6378,75 @@ mod tests {
             .find(|proposal| proposal.key == "corrective")
             .expect("appended proposal");
         assert!(proposal.corrective);
+        assert_eq!(proposal.resolves.as_deref(), Some("root"));
+        assert_eq!(
+            proposal.assessment_trigger.as_deref(),
+            Some(trigger.as_str())
+        );
+        assert_eq!(
+            campaign
+                .proposals
+                .iter()
+                .find(|proposal| proposal.key == "root")
+                .expect("original proposal")
+                .task_status,
+            Some(TaskStatus::Failed),
+            "the failed original remains in the immutable history"
+        );
         let task = release_campaign_task(&mut connection, proposal.id)
             .expect("release")
             .expect("corrective Task admitted");
         assert_eq!(task.acceptance, vec!["corrective is accepted".to_owned()]);
+        let job = start_code_job(&mut connection, first.id, task.id, SHA, "namespace")
+            .expect("corrective code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("corrective code job succeeded");
+
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        let crate::reconcile::CampaignDecision::StartAssessment { trigger, .. } =
+            crate::reconcile::decide_campaign(&campaign)
+        else {
+            panic!("the corrected frontier must request a fresh assessment");
+        };
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
+            .expect("notify")
+            .expect("fresh assessment wakeup");
+        finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("fresh wakeup succeeded");
+        let campaign = record_campaign_assessment(
+            &mut connection,
+            campaign.id,
+            Some(&trigger),
+            CampaignVerdict::Satisfied,
+            "the corrective resolved the failed root",
+        )
+        .expect("satisfied assessment");
+        assert_eq!(campaign.status, CampaignStatus::Accepted);
+        assert_eq!(
+            campaign
+                .proposals
+                .iter()
+                .find(|proposal| proposal.key == "root")
+                .expect("root")
+                .task_status,
+            Some(TaskStatus::Failed)
+        );
+        assert_eq!(
+            campaign
+                .proposals
+                .iter()
+                .find(|proposal| proposal.key == "corrective")
+                .expect("corrective")
+                .task_status,
+            Some(TaskStatus::Checked)
+        );
     }
 }
