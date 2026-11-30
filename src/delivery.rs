@@ -7,7 +7,7 @@ use crate::github::{GitHubClient, PullRequestObservation};
 use crate::reconcile::{self, Decision};
 use crate::store::{
     self, CheckFact, CodeJobStatus, DeliveryJobKind, DeliveryObservation, DeliverySettings,
-    DeliveryTaskSnapshot, PullRequestFact, ReviewFact, Task, TaskStatus,
+    DeliveryTaskSnapshot, PullRequestFact, ReviewCommentFact, ReviewFact, Task, TaskStatus,
 };
 
 const MAX_FAILURE_LENGTH: usize = 8192;
@@ -193,6 +193,10 @@ impl DeliveryRuntime {
                 }
             },
         };
+        // The successful non-force push moved the task branch to the expected
+        // commit, so the same open pull request now heads that exact commit.
+        let mut pull = pull;
+        pull.head_sha = expected_sha.to_owned();
         self.record_pull_request(task.id, pull)
     }
 
@@ -506,6 +510,18 @@ impl DeliveryRuntime {
                 )));
             }
         };
+        let comments = match client
+            .list_review_comments(&settings.owner, &settings.name, number)
+            .await
+        {
+            Ok(comments) => comments,
+            Err(error) => {
+                return Err(Error::busy(format!(
+                    "cannot refresh task {} review comments: {error}",
+                    task.id
+                )));
+            }
+        };
         let runs = match client
             .list_check_runs(&settings.owner, &settings.name, &pull.head_sha)
             .await
@@ -529,9 +545,17 @@ impl DeliveryRuntime {
                 submitted_at: review.submitted_at,
             })
             .collect::<Vec<_>>();
+        let comments = review_comments(comments);
         let checks = selected_checks(settings, &pull.head_sha, &runs);
         self.engine.with(|connection| {
-            store::replace_observations(connection, task.id, &pull.head_sha, &reviews, &checks)
+            store::replace_observations(
+                connection,
+                task.id,
+                &pull.head_sha,
+                &reviews,
+                &comments,
+                &checks,
+            )
         })?;
         self.record_pull_request(task.id, pull.clone())?;
         Ok((pull, reviews, checks))
@@ -550,7 +574,9 @@ impl DeliveryRuntime {
             task: task.clone(),
             pr: Some(pull_fact(pull)),
             reviews: reviews.to_vec(),
+            review_comments: Vec::new(),
             checks: checks.to_vec(),
+            repairs: Vec::new(),
         };
         let decision = reconcile::decide_delivery(settings, &snapshot);
         if &decision == expected {
@@ -738,6 +764,14 @@ impl DeliveryRuntime {
                 submitted_at: review.submitted_at,
             })
             .collect::<Vec<_>>();
+        let comments = client
+            .list_review_comments(
+                &observation.settings.owner,
+                &observation.settings.name,
+                observation.pr_number,
+            )
+            .await?;
+        let comments = review_comments(comments);
         let runs = client
             .list_check_runs(
                 &observation.settings.owner,
@@ -752,6 +786,7 @@ impl DeliveryRuntime {
                 observation.task_id,
                 &head_sha,
                 &reviews,
+                &comments,
                 &checks,
             )
         })?;
@@ -840,6 +875,29 @@ fn pull_fact(pull: &PullRequestObservation) -> PullRequestFact {
         base_branch: pull.base_branch.clone(),
         merged: pull.merged,
     }
+}
+
+/// Keep only comments that belong to a native review.
+///
+/// Standalone issue-style comments and review comments without a review are
+/// dropped before they reach repair feedback selection.
+fn review_comments(
+    comments: Vec<crate::github::ReviewCommentObservation>,
+) -> Vec<ReviewCommentFact> {
+    comments
+        .into_iter()
+        .filter_map(|comment| {
+            comment.review_id.map(|review_id| ReviewCommentFact {
+                comment_id: comment.id,
+                review_id,
+                sha: comment.sha,
+                author: comment.author,
+                path: comment.path,
+                line: comment.line,
+                body: truncate(comment.body),
+            })
+        })
+        .collect()
 }
 
 fn selected_checks(
@@ -981,6 +1039,7 @@ mod tests {
         head_sha: Arc<Mutex<String>>,
         pulls: Arc<Mutex<Vec<Value>>>,
         reviews: Arc<Mutex<Vec<Value>>>,
+        comments: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
         fail_reviews: Arc<AtomicBool>,
         merge_5xx: Arc<AtomicBool>,
@@ -1010,6 +1069,12 @@ mod tests {
         Json(json!({
             "check_runs": state.checks.lock().expect("checks").clone(),
         }))
+    }
+
+    async fn list_comments(State(state): State<FakeGitHub>) -> Json<Value> {
+        Json(Value::Array(
+            state.comments.lock().expect("comments").clone(),
+        ))
     }
 
     async fn create_pull(
@@ -1124,6 +1189,7 @@ mod tests {
         _temporary: TempDir,
         remote: Arc<Mutex<Vec<Value>>>,
         reviews: Arc<Mutex<Vec<Value>>>,
+        comments: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
         fail_reviews: Arc<AtomicBool>,
         merge_5xx: Arc<AtomicBool>,
@@ -1133,6 +1199,7 @@ mod tests {
         runtime: DeliveryRuntime,
         task_id: i64,
         candidate: String,
+        repository_path: PathBuf,
         remote_path: PathBuf,
         server: tokio::task::JoinHandle<()>,
     }
@@ -1216,6 +1283,7 @@ mod tests {
                 head_sha: Arc::new(Mutex::new(candidate.clone())),
                 pulls: Arc::new(Mutex::new(Vec::new())),
                 reviews: Arc::new(Mutex::new(Vec::new())),
+                comments: Arc::new(Mutex::new(Vec::new())),
                 checks: Arc::new(Mutex::new(Vec::new())),
                 fail_reviews: Arc::new(AtomicBool::new(false)),
                 merge_5xx: Arc::new(AtomicBool::new(false)),
@@ -1227,6 +1295,7 @@ mod tests {
                 .route("/repos/o/r/pulls", get(list_pulls).post(create_pull))
                 .route("/repos/o/r/pulls/1", get(get_pull))
                 .route("/repos/o/r/pulls/1/reviews", get(list_reviews))
+                .route("/repos/o/r/pulls/1/comments", get(list_comments))
                 .route("/repos/o/r/commits/{sha}/check-runs", get(list_checks))
                 .route("/repos/o/r/pulls/1/merge", put(merge_pull))
                 .with_state(fake.clone());
@@ -1252,6 +1321,7 @@ mod tests {
                 _temporary: temporary,
                 remote: fake.pulls,
                 reviews: fake.reviews,
+                comments: fake.comments,
                 checks: fake.checks,
                 fail_reviews: fake.fail_reviews,
                 merge_5xx: fake.merge_5xx,
@@ -1261,6 +1331,7 @@ mod tests {
                 runtime,
                 task_id: task.id,
                 candidate,
+                repository_path,
                 remote_path: bare,
                 server,
             }
@@ -2161,5 +2232,179 @@ mod tests {
             .await
             .expect_err("base mismatch");
         assert!(error.to_string().contains("base"));
+    }
+
+    #[tokio::test]
+    async fn a_verified_repair_updates_the_same_pull_request_without_force() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("initial publish");
+        assert_eq!(fixture.creates.load(Ordering::SeqCst), 1);
+
+        *fixture.reviews.lock().expect("reviews") = vec![json!({
+            "id": 5,
+            "commit_id": fixture.candidate,
+            "state": "CHANGES_REQUESTED",
+            "body": "Please repair this branch.",
+            "submitted_at": "2026-01-01T00:00:05Z",
+            "user": { "login": "compte-rendu" },
+        })];
+        *fixture.comments.lock().expect("comments") = vec![
+            json!({
+                "id": 100,
+                "pull_request_review_id": 5,
+                "commit_id": fixture.candidate,
+                "path": "README.md",
+                "line": 1,
+                "body": "covered by the triggering review",
+                "user": { "login": "compte-rendu" },
+            }),
+            json!({
+                "id": 101,
+                "pull_request_review_id": 6,
+                "commit_id": fixture.candidate,
+                "path": "README.md",
+                "line": 1,
+                "body": "bystander comment",
+                "user": { "login": "bystander" },
+            }),
+            json!({
+                "id": 102,
+                "pull_request_review_id": 5,
+                "commit_id": "3333333333333333333333333333333333333333",
+                "path": "README.md",
+                "line": 1,
+                "body": "stale comment",
+                "user": { "login": "compte-rendu" },
+            }),
+        ];
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe changes requested");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartRepairCodeJob {
+                task_id: fixture.task_id,
+                reviewed_sha: fixture.candidate.clone(),
+                review_id: 5,
+            }
+        );
+
+        std::fs::write(fixture.repository_path.join("README.md"), "repaired\n")
+            .expect("repair file");
+        git(&fixture.repository_path, &["add", "."]);
+        git(
+            &fixture.repository_path,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "repaired",
+            ],
+        );
+        let repaired = git(&fixture.repository_path, &["rev-parse", "HEAD"]);
+
+        let (task, feedback, job) = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                let task = store::get_task(connection, fixture.task_id)?;
+                let settings = task.delivery.clone().expect("delivery settings");
+                let feedback = store::repair_feedback(
+                    connection,
+                    task.id,
+                    &fixture.candidate,
+                    5,
+                    &settings.trusted_reviewers,
+                )?
+                .expect("repair feedback");
+                let job = store::start_repair_code_job(
+                    connection,
+                    task.repository_id,
+                    task.id,
+                    &feedback,
+                    "test-namespace",
+                )?;
+                Ok((task, feedback, job))
+            })
+            .expect("repair job");
+        assert_eq!(
+            feedback.comments.len(),
+            1,
+            "bystander and stale comments must be excluded"
+        );
+        assert_eq!(job.source_sha, fixture.candidate);
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::record_code_job_candidate(connection, job.id, &repaired))
+            .expect("record repaired candidate");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::finish_code_job(
+                    connection,
+                    job.id,
+                    CodeJobStatus::Succeeded,
+                    Some(&repaired),
+                    &[],
+                    None,
+                    false,
+                )
+            })
+            .expect("finish repair");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartPublishJob {
+                task_id: task.id,
+                expected_sha: repaired.clone(),
+            }
+        );
+
+        fixture
+            .runtime
+            .publish(fixture.task_id, &repaired, &control)
+            .await
+            .expect("publish repair");
+        assert_eq!(
+            fixture.creates.load(Ordering::SeqCst),
+            1,
+            "repair must reuse the existing pull request"
+        );
+        assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
+        let branch = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task")
+            .branch
+            .expect("branch");
+        assert_eq!(
+            git(
+                &fixture.remote_path,
+                &["rev-parse", &format!("refs/heads/{branch}")]
+            ),
+            repaired,
+            "the repaired commit must fast-forward the same branch"
+        );
+        let current = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(current.status, TaskStatus::Checked);
+        assert_eq!(current.candidate_sha.as_deref(), Some(repaired.as_str()));
+        assert_eq!(current.published_sha.as_deref(), Some(repaired.as_str()));
+        assert_eq!(current.pr_number, Some(1));
     }
 }
