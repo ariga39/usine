@@ -136,7 +136,6 @@ impl DeliveryRuntime {
                     self.engine.with(|connection| {
                         store::fail_delivery_task(connection, task_id, &truncate(error.to_string()))
                     })?;
-                    self.release_ownership(task_id);
                 }
                 Err(error)
             }
@@ -263,7 +262,6 @@ impl DeliveryRuntime {
         }
         self.engine
             .with(|connection| store::mark_task_reviewed_pr(connection, task_id))?;
-        self.release_ownership(task_id);
         Ok(())
     }
 
@@ -290,7 +288,6 @@ impl DeliveryRuntime {
             .with(|connection| store::mark_task_merged(connection, task_id))?;
         self.engine
             .with(|connection| store::clear_task_dispatches(connection, task_id))?;
-        self.release_ownership(task_id);
         Ok(())
     }
 
@@ -348,7 +345,6 @@ impl DeliveryRuntime {
                     .with(|connection| store::mark_task_merged(connection, task_id))?;
                 self.engine
                     .with(|connection| store::clear_task_dispatches(connection, task_id))?;
-                self.release_ownership(task_id);
                 Ok(())
             }
             Err(Error::Ambiguous(_)) => {
@@ -389,7 +385,6 @@ impl DeliveryRuntime {
                     self.engine.with(|connection| {
                         store::fail_delivery_task(connection, task_id, &truncate(error.to_string()))
                     })?;
-                    self.release_ownership(task_id);
                 }
                 Err(error)
             }
@@ -465,7 +460,6 @@ impl DeliveryRuntime {
                         .with(|connection| store::mark_task_merged(connection, task.id))?;
                     self.engine
                         .with(|connection| store::clear_task_dispatches(connection, task.id))?;
-                    self.release_ownership(task.id);
                     Ok(())
                 }
                 Err(error) => {
@@ -482,7 +476,6 @@ impl DeliveryRuntime {
                     })?;
                     self.engine
                         .with(|connection| store::clear_task_dispatches(connection, task.id))?;
-                    self.release_ownership(task.id);
                     Err(error)
                 }
             }
@@ -500,7 +493,6 @@ impl DeliveryRuntime {
                 .with(|connection| store::fail_delivery_task(connection, task.id, &failure))?;
             self.engine
                 .with(|connection| store::clear_task_dispatches(connection, task.id))?;
-            self.release_ownership(task.id);
             Err(Error::conflict(failure))
         } else {
             self.engine.with(|connection| {
@@ -643,7 +635,6 @@ impl DeliveryRuntime {
         if let Decision::FailTask { failure, .. } = decision {
             self.engine
                 .with(|connection| store::fail_delivery_task(connection, task.id, &failure))?;
-            self.release_ownership(task.id);
             return Err(Error::conflict(failure));
         }
         Err(Error::busy(format!(
@@ -687,7 +678,6 @@ impl DeliveryRuntime {
                 })?;
                 self.engine
                     .with(|connection| store::clear_task_dispatches(connection, task.id))?;
-                self.release_ownership(task.id);
                 continue;
             }
             if !matches!(
@@ -734,7 +724,6 @@ impl DeliveryRuntime {
                             .with(|connection| store::mark_task_merged(connection, task.id))?;
                         self.engine
                             .with(|connection| store::clear_task_dispatches(connection, task.id))?;
-                        self.release_ownership(task.id);
                     }
                     Err(error) => {
                         let failure = error.to_string();
@@ -751,7 +740,6 @@ impl DeliveryRuntime {
                         })?;
                         self.engine
                             .with(|connection| store::clear_task_dispatches(connection, task.id))?;
-                        self.release_ownership(task.id);
                     }
                 }
             } else if pull.state == "closed" {
@@ -769,7 +757,6 @@ impl DeliveryRuntime {
                     .with(|connection| store::fail_delivery_task(connection, task.id, &failure))?;
                 self.engine
                     .with(|connection| store::clear_task_dispatches(connection, task.id))?;
-                self.release_ownership(task.id);
             } else {
                 // A dispatched merge with an open PR may still merge; keep the
                 // dispatch so cancellation and another merge remain blocked.
@@ -886,7 +873,6 @@ impl DeliveryRuntime {
             self.engine.with(|connection| {
                 store::finish_notify_job(connection, job.id, CodeJobStatus::Failed, Some(&failure))
             })?;
-            self.release_ownership(task_id);
             return Err(Error::unavailable(failure));
         };
         let payload = serde_json::to_string(&job.payload)?;
@@ -906,19 +892,12 @@ impl DeliveryRuntime {
                         Some(&truncate(failure.clone())),
                     )
                 })?;
-                self.release_ownership(task_id);
                 Err(Error::unavailable(failure))
             }
             WakeRun::Cancelled => {
                 self.engine.with(|connection| {
                     store::finish_notify_job(connection, job.id, CodeJobStatus::Cancelled, None)
                 })?;
-                let dispatched = self
-                    .engine
-                    .with(|connection| store::delivery_merge_dispatched(connection, task_id))?;
-                if !dispatched {
-                    self.release_ownership(task_id);
-                }
                 Err(Error::conflict(
                     "task cancellation stopped the orchestrator wakeup",
                 ))
@@ -1126,40 +1105,20 @@ impl DeliveryRuntime {
             ))
         })?;
         self.client()?;
-        self.ensure_ownership(task_id, &repository.common_dir)?;
+        self.ensure_ownership(task_id, repository.id)?;
         Ok((task, repository.common_dir, settings))
     }
 
-    /// Require this state directory to hold the repository's delivery claim.
-    fn ensure_ownership(&self, task_id: i64, common_dir: &str) -> Result<()> {
-        let _lock = match git::lock_repository(common_dir) {
-            Ok(lock) => lock,
-            Err(Error::Conflict(_)) => {
-                return Err(Error::busy(format!(
-                    "repository {common_dir} is busy with an active CodeJob"
-                )));
-            }
-            Err(error) => return Err(error),
-        };
-        let owner = git::delivery_owner_id(self.engine.namespace(), task_id);
-        match git::delivery_owner(common_dir)? {
-            Some(existing) if existing == owner => Ok(()),
-            Some(_) => Err(Error::busy(format!(
-                "repository {common_dir} already has an active delivery Task"
+    /// Require this daemon's durable delivery Task to own the repository.
+    fn ensure_ownership(&self, task_id: i64, repository_id: i64) -> Result<()> {
+        match self
+            .engine
+            .with(|connection| store::repository_delivery_owner(connection, repository_id))?
+        {
+            Some(owner) if owner == task_id => Ok(()),
+            _ => Err(Error::busy(format!(
+                "repository {repository_id} already has a different active delivery Task"
             ))),
-            None => match git::claim_delivery_owner(common_dir, &owner) {
-                Ok(()) => Ok(()),
-                Err(Error::Conflict(_)) => Err(Error::busy(format!(
-                    "repository {common_dir} already has an active delivery Task"
-                ))),
-                Err(error) => Err(error),
-            },
-        }
-    }
-
-    fn release_ownership(&self, task_id: i64) {
-        if let Err(error) = self.engine.release_delivery_ownership(task_id) {
-            eprintln!("usine: cannot release delivery ownership for task {task_id}: {error}");
         }
     }
 }
@@ -2390,12 +2349,8 @@ mod tests {
             .engine
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
-        let repository = fixture
-            .runtime
-            .engine
-            .with(|connection| store::get_repository(connection, task.repository_id))
-            .expect("repository");
         assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert!(task.delivery_pending);
         assert!(
             fixture
                 .runtime
@@ -2405,16 +2360,16 @@ mod tests {
                 })
                 .expect("dispatch")
         );
-        assert!(
-            crate::git::delivery_owner(&repository.common_dir)
-                .expect("owner")
-                .is_some(),
-            "an unresolved dispatched merge keeps delivery ownership"
-        );
-        let other = crate::git::delivery_owner_id("another-state", task.id);
-        assert!(
-            crate::git::claim_delivery_owner(&repository.common_dir, &other).is_err(),
-            "another state directory must not acquire the repository"
+        assert_eq!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::repository_delivery_owner(connection, task.repository_id)
+                })
+                .expect("owner"),
+            Some(task.id),
+            "an unresolved dispatched merge keeps durable delivery ownership"
         );
     }
 
@@ -2457,11 +2412,6 @@ mod tests {
             .engine
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
-        let repository = fixture
-            .runtime
-            .engine
-            .with(|connection| store::get_repository(connection, task.repository_id))
-            .expect("repository");
         assert_eq!(task.status, TaskStatus::Failed);
         assert!(!task.delivery_pending);
         assert!(
@@ -2473,11 +2423,16 @@ mod tests {
                 })
                 .expect("dispatch")
         );
-        assert!(
-            crate::git::delivery_owner(&repository.common_dir)
-                .expect("owner")
-                .is_none(),
-            "a settled known merge failure releases delivery ownership"
+        assert_eq!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::repository_delivery_owner(connection, task.repository_id)
+                })
+                .expect("owner"),
+            None,
+            "a settled known merge failure releases durable delivery ownership"
         );
     }
 
@@ -2742,46 +2697,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_before_delivery_claim_releases_this_tasks_ownership() {
+    async fn cancel_releases_durable_delivery_ownership() {
         let fixture = Fixture::new(false).await;
-        let first = fixture
+        let task = fixture
             .runtime
             .engine
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
-        let repository = fixture
-            .runtime
-            .engine
-            .with(|connection| store::get_repository(connection, first.repository_id))
-            .expect("repository");
-        let second = fixture
-            .runtime
-            .engine
-            .with(|connection| {
-                admit_task(
-                    connection,
-                    first.repository_id,
-                    &first.base_sha,
-                    Vec::new(),
-                    TaskAuthorization { merge: false },
-                )
-            })
-            .expect("second task");
-        let owner = crate::git::delivery_owner_id(fixture.runtime.engine.namespace(), second.id);
-        crate::git::claim_delivery_owner(&repository.common_dir, &owner).expect("claim");
-        assert!(
-            crate::git::delivery_owner(&repository.common_dir)
-                .expect("owner")
-                .is_some()
+        assert_eq!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::repository_delivery_owner(connection, task.repository_id)
+                })
+                .expect("owner"),
+            Some(task.id)
         );
 
         let coordinator = crate::coordinator::Coordinator::new(Arc::clone(&fixture.runtime.engine));
-        let cancelled = coordinator.cancel_task(second.id).await.expect("cancel");
+        let cancelled = coordinator.cancel_task(task.id).await.expect("cancel");
         assert_eq!(cancelled.status, TaskStatus::Cancelled);
-        assert!(
-            crate::git::delivery_owner(&repository.common_dir)
-                .expect("owner")
-                .is_none()
+        assert_eq!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::repository_delivery_owner(connection, cancelled.repository_id)
+                })
+                .expect("owner"),
+            None
         );
     }
 
