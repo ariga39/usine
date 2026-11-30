@@ -32,15 +32,10 @@ pub struct ProposalRequest {
     pub acceptance: Vec<String>,
     #[serde(default)]
     pub merge: bool,
-    #[serde(default, alias = "dependencies")]
+    #[serde(default)]
     pub depends_on: Vec<String>,
     /// Original failed proposal key that this corrective Task resolves.
-    #[serde(
-        default,
-        alias = "replaces",
-        alias = "resolves_key",
-        alias = "corrects"
-    )]
+    #[serde(default)]
     pub resolves: Option<String>,
 }
 
@@ -276,4 +271,55 @@ async fn release_integrated(
 
 fn campaign_base_ref(namespace: &str, campaign_task_id: i64) -> String {
     format!("refs/usine/{namespace}/campaigns/{campaign_task_id}/base")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use serde_json::json;
+
+    use super::ProposalRequest;
+
+    fn proposal_request(value: serde_json::Value) -> Result<ProposalRequest, serde_json::Error> {
+        serde_json::from_value(value)
+    }
+
+    #[test]
+    fn proposal_accepts_canonical_dependency_and_resolution_fields() {
+        let proposal = proposal_request(json!({
+            "key": "corrective",
+            "repository_id": 1,
+            "base_sha": "0123456789abcdef0123456789abcdef01234567",
+            "depends_on": ["root"],
+            "resolves": "root",
+        }))
+        .expect("canonical proposal fields");
+        assert_eq!(proposal.depends_on, ["root"]);
+        assert_eq!(proposal.resolves.as_deref(), Some("root"));
+    }
+
+    #[test]
+    fn proposal_rejects_undocumented_aliases() {
+        for (field, value) in [
+            ("dependencies", json!(["root"])),
+            ("replaces", json!("root")),
+            ("resolves_key", json!("root")),
+            ("corrects", json!("root")),
+        ] {
+            let mut request = json!({
+                "key": "corrective",
+                "repository_id": 1,
+                "base_sha": "0123456789abcdef0123456789abcdef01234567",
+            });
+            request
+                .as_object_mut()
+                .expect("object")
+                .insert(field.to_owned(), value);
+            assert!(
+                proposal_request(request).is_err(),
+                "{field} must not be an accepted alias"
+            );
+        }
+    }
 }
