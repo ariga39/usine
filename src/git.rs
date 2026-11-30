@@ -1,6 +1,9 @@
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
+use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
@@ -8,6 +11,33 @@ use crate::error::{Error, Result};
 use crate::sandbox::{MAX_DIAGNOSTIC_BYTES, capture_bounded};
 
 const EXACT_SHA_LENGTH: usize = 40;
+
+/// Exclusive per-repository lock shared by every state directory and worktree.
+pub struct RepositoryLock {
+    _file: std::fs::File,
+}
+
+pub fn lock_repository(common_dir: &str) -> Result<RepositoryLock> {
+    let path = Path::new(common_dir).join("usine-codejob.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| Error::internal(format!("cannot open {}: {error}", path.display())))?;
+    FileExt::try_lock_exclusive(&file).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            Error::conflict(format!(
+                "repository {common_dir} already has an active CodeJob"
+            ))
+        } else {
+            Error::internal(format!("cannot lock {}: {error}", path.display()))
+        }
+    })?;
+    Ok(RepositoryLock { _file: file })
+}
 
 /// Resolve the canonical common Git directory for a path inside a worktree.
 ///

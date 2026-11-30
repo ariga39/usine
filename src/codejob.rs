@@ -75,6 +75,7 @@ impl Engine {
             )));
         }
         sandbox::probe(&self.msb).await?;
+        let _repository_lock = git::lock_repository(&repository.common_dir)?;
 
         let job = self.with(|connection| {
             store::start_code_job(

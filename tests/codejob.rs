@@ -667,6 +667,29 @@ fn mode(path: &Path) -> u32 {
         & 0o777
 }
 
+fn wait_for_job_terminal(state: &Path, job_id: i64, timeout: Duration) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let output = usine(state, &["job", "get", &job_id.to_string()])
+            .output()
+            .expect("probe code job");
+        if output.status.success() {
+            let value: Value = serde_json::from_slice(&output.stdout).expect("job JSON");
+            if value["status"] != "running" {
+                return value;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "job {job_id} did not finish: stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn wait_for_file(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
@@ -1249,6 +1272,115 @@ fn keeps_run_artifacts_private_in_an_existing_public_state_directory() {
     let result = child_json(first_run);
     assert_eq!(result["task"]["status"], "checked");
     assert_eq!(mode(&state), 0o755);
+    daemon.stop();
+}
+
+#[test]
+fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let first_state = state_path(&temporary, "state-first");
+    let second_state = state_path(&temporary, "state-second");
+    let repository_path = temporary.path().join("repository");
+    let linked = temporary.path().join("linked");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+    git(
+        &repository_path,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().expect("linked path"),
+            "HEAD",
+        ],
+    );
+
+    let first_daemon = Daemon::start(&first_state, &fake);
+    let second_daemon = Daemon::start(&second_state, &fake);
+    let first_repository = register(&first_state, &repository_path);
+    let second_repository = register(&second_state, &linked);
+    assert_eq!(
+        first_repository["common_dir"],
+        second_repository["common_dir"]
+    );
+    let first_repository_id = first_repository["id"].as_i64().expect("repository id");
+    let second_repository_id = second_repository["id"].as_i64().expect("repository id");
+    configure(&first_state, first_repository_id, "true", &[], 60);
+    configure(&second_state, second_repository_id, "true", &[], 60);
+    let first = admit(&first_state, first_repository_id, &base_sha, &["first"]);
+    let second = admit(&second_state, second_repository_id, &base_sha, &["second"]);
+
+    let first_run = spawn_task_run(&first_state, &first);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    let stderr = failure(
+        &second_state,
+        &[
+            "task",
+            "run",
+            &second["id"].as_i64().expect("task id").to_string(),
+        ],
+    );
+    assert!(stderr.contains("already has an active CodeJob"), "{stderr}");
+    assert_eq!(task_get(&second_state, &second)["status"], "admitted");
+    assert!(
+        failure(&second_state, &["job", "get", "1"]).contains("does not exist"),
+        "a rejected cross-state run must not record a CodeJob"
+    );
+
+    fs::write(fake.data.join("release"), b"").expect("release first run");
+    assert_eq!(child_json(first_run)["task"]["status"], "checked");
+    let second_result = run_task(&second_state, &second);
+    assert_eq!(second_result["task"]["status"], "checked");
+    assert_eq!(second_result["job"]["status"], "succeeded");
+
+    first_daemon.stop();
+    second_daemon.stop();
+}
+
+#[test]
+fn on_demand_run_survives_client_disconnect() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["implement"],
+    );
+
+    let mut client = spawn_task_run(&state, &task);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    client.kill().expect("disconnect client");
+    client.wait().expect("wait for client");
+    fs::write(fake.data.join("release"), b"").expect("release disconnected run");
+
+    let job = wait_for_job_terminal(&state, 1, Duration::from_secs(10));
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(task_get(&state, &task)["status"], "checked");
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    assert_eq!(
+        fake.calls(),
+        vec![
+            format!("run {implementer}"),
+            format!("rm {implementer}"),
+            format!("run {verifier}"),
+            format!("rm {verifier}"),
+        ]
+    );
+
     daemon.stop();
 }
 

@@ -277,7 +277,12 @@ async fn run_task(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
 ) -> std::result::Result<Json<RunOutcome>, Error> {
-    Ok(Json(state.engine.run(id).await?))
+    let engine = state.engine.clone();
+    let handle = tokio::spawn(async move { engine.run(id).await });
+    match handle.await {
+        Ok(result) => Ok(Json(result?)),
+        Err(error) => Err(Error::internal(format!("code job task failed: {error}"))),
+    }
 }
 
 async fn get_code_job(
