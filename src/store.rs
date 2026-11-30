@@ -3053,7 +3053,10 @@ pub fn record_code_job_candidate(
         "UPDATE code_jobs SET candidate_sha = ?1 WHERE id = ?2",
         params![candidate_sha, job_id],
     )?;
-    if !delivery_merge_dispatched(&transaction, job.task_id)? {
+    // Only an abandoned Campaign pins the Task to its dispatched merge SHA;
+    // ordinary Campaigns keep the successful repair's candidate.
+    let abandoned = task_in_abandoned_campaign(&transaction, job.task_id)?;
+    if !abandoned || !delivery_merge_dispatched(&transaction, job.task_id)? {
         transaction.execute(
             "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
             params![candidate_sha, job.task_id],
@@ -7462,13 +7465,23 @@ mod tests {
         .expect("repair decision")
         .expect("active repair");
         record_code_job_candidate(&mut connection, repair.id, STALE).expect("repair candidate");
+        finish_code_job(
+            &mut connection,
+            repair.id,
+            CodeJobStatus::Succeeded,
+            Some(STALE),
+            &[],
+            None,
+            false,
+        )
+        .expect("successful repair");
         assert_eq!(
             get_task(&connection, dispatched.id)
                 .expect("dispatched")
                 .candidate_sha
                 .as_deref(),
-            Some(CANDIDATE),
-            "an in-flight repair must not replace the dispatched merge candidate"
+            Some(STALE),
+            "an ordinary campaign must retain a successful repair candidate"
         );
         abandon_campaign(&mut connection, second.id).expect("dispatched abandonment");
         let task = get_task(&connection, dispatched.id).expect("dispatched");
