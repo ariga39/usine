@@ -138,7 +138,7 @@ impl Coordinator {
                             Some(Err(error)) => Err(error),
                             Some(Ok(prepared)) => self.execute_prepared(prepared, &run).await,
                         };
-                        self.finish_run(task_id);
+                        self.finish_run(task_id, true);
                         return result;
                     }
                 },
@@ -215,6 +215,7 @@ impl Coordinator {
     }
 
     async fn run_automatic(self: Arc<Self>, task_id: i64, run: ActiveRun) {
+        let mut defer = false;
         let prepared = tokio::select! {
             biased;
             _ = run.cancel.cancelled() => None,
@@ -226,13 +227,13 @@ impl Coordinator {
             Some(Ok(prepared)) => {
                 if let Err(error) = self.execute_prepared(prepared, &run).await {
                     if matches!(error, Error::Conflict(_)) {
-                        self.retry_later();
+                        defer = true;
                     } else {
                         eprintln!("usine: automatic CodeJob for task {task_id} failed: {error}");
                     }
                 }
             }
-            Some(Err(Error::Conflict(_))) => self.retry_later(),
+            Some(Err(Error::Conflict(_))) => defer = true,
             Some(Err(error)) if !run.cancel.is_cancelled() && !self.shutdown.is_cancelled() => {
                 let failure = error.to_string();
                 if let Err(error) = self
@@ -246,7 +247,10 @@ impl Coordinator {
             }
             Some(Err(_)) => {}
         }
-        self.finish_run(task_id);
+        self.finish_run(task_id, !defer);
+        if defer {
+            self.retry_later();
+        }
     }
 
     async fn execute_prepared(&self, prepared: PreparedRun, run: &ActiveRun) -> Result<RunOutcome> {
@@ -302,7 +306,7 @@ impl Coordinator {
             .and_then(|state| state.runs.get(&task_id).cloned())
     }
 
-    fn finish_run(&self, task_id: i64) {
+    fn finish_run(&self, task_id: i64, wake: bool) {
         let run = self
             .state
             .lock()
@@ -311,7 +315,9 @@ impl Coordinator {
         if let Some(run) = run {
             run.finished.cancel();
         }
-        self.wake();
+        if wake {
+            self.wake();
+        }
     }
 }
 
