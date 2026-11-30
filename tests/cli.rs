@@ -10,7 +10,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use usine::store::DATABASE_FILE;
+use usine::store::{self, CodeJobStatus, DATABASE_FILE, TaskStatus};
 
 const USINE: &str = env!("CARGO_BIN_EXE_usine");
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -217,6 +217,48 @@ fn init_repository(path: &Path) {
             "initial",
         ],
     );
+}
+
+fn revision(path: &Path) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git rev-parse failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn write_proposals(directory: &Path, name: &str, proposals: Value) -> PathBuf {
+    let path = directory.join(name);
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&proposals).expect("proposal JSON"),
+    )
+    .expect("proposals file");
+    path
+}
+
+fn wait_for_campaign(state: &Path, campaign_id: &str, predicate: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let campaign = run_json(state, &["campaign", "get", campaign_id]);
+        if predicate(&campaign) {
+            return campaign;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "campaign {campaign_id} did not reach the expected state:\n{}",
+                serde_json::to_string_pretty(&campaign).expect("campaign JSON")
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 #[test]
@@ -596,6 +638,9 @@ fn parses_every_normal_cli_invocation() {
         &["task", "decide", "--help"][..],
         &["job", "--help"][..],
         &["job", "get", "--help"][..],
+        &["campaign", "--help"][..],
+        &["campaign", "publish", "--help"][..],
+        &["campaign", "get", "--help"][..],
     ] {
         let output = usine(&state, arguments).output().expect("run usine");
         assert!(
@@ -655,6 +700,7 @@ fn parses_every_normal_cli_invocation() {
             "true",
         ][..],
         &["job", "get", "1"][..],
+        &["campaign", "get", "1"][..],
     ] {
         let stderr = failure(usine(&state, arguments).output().expect("run usine"));
         assert!(
@@ -898,5 +944,316 @@ fn rejects_a_decision_before_the_task_awaits_one() {
         stderr.contains("not awaiting a decision"),
         "decisions must be bound to an awaiting COMMENTED review: {stderr}"
     );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn publishes_campaign_goals_and_verifies_the_host_anchor() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let repository_id = repository["id"]
+        .as_i64()
+        .expect("repository id")
+        .to_string();
+    let anchor = revision(&repository_path);
+    let proposals = write_proposals(
+        temporary.path(),
+        "proposals.json",
+        json!([{
+            "key": "root",
+            "repository_id": repository["id"],
+            "base_sha": anchor,
+            "acceptance": ["the root task is accepted"],
+            "merge": true,
+            "depends_on": [],
+        }]),
+    );
+
+    let campaign = run_json(
+        &state,
+        &[
+            "campaign",
+            "publish",
+            "--repository",
+            &repository_id,
+            "--anchor",
+            &anchor,
+            "--goal",
+            "ship the published goal",
+            "--proposals",
+            proposals.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    assert_eq!(campaign["repository_id"], repository["id"]);
+    assert_eq!(campaign["anchor_sha"], anchor);
+    assert_eq!(campaign["goal"], "ship the published goal");
+    assert_eq!(campaign["proposals"][0]["key"], "root");
+    assert_eq!(
+        campaign["proposals"][0]["acceptance"],
+        json!(["the root task is accepted"])
+    );
+    assert_eq!(campaign["proposals"][0]["authorization"]["merge"], true);
+    let campaign_id = campaign["id"].as_i64().expect("campaign id").to_string();
+
+    let released = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["proposals"][0]["task_id"].is_number()
+    });
+    assert_eq!(released["proposals"][0]["task_status"], "admitted");
+    assert_eq!(released["goal"], "ship the published goal");
+
+    let invalid_anchor = failure(
+        usine(
+            &state,
+            &[
+                "campaign",
+                "publish",
+                "--repository",
+                &repository_id,
+                "--anchor",
+                SHA,
+                "--goal",
+                "must fail",
+                "--proposals",
+                proposals.to_str().expect("UTF-8 proposals path"),
+            ],
+        )
+        .output()
+        .expect("run usine"),
+    );
+    assert!(
+        invalid_anchor.contains("anchor_sha") && invalid_anchor.contains("does not name a commit"),
+        "{invalid_anchor}"
+    );
+
+    let invalid_base = write_proposals(
+        temporary.path(),
+        "invalid-base.json",
+        json!([{
+            "key": "root",
+            "repository_id": repository["id"],
+            "base_sha": SHA,
+        }]),
+    );
+    let invalid_base = failure(
+        usine(
+            &state,
+            &[
+                "campaign",
+                "publish",
+                "--repository",
+                &repository_id,
+                "--anchor",
+                &anchor,
+                "--goal",
+                "must fail",
+                "--proposals",
+                invalid_base.to_str().expect("UTF-8 proposals path"),
+            ],
+        )
+        .output()
+        .expect("run usine"),
+    );
+    assert!(
+        invalid_base.contains("base_sha") && invalid_base.contains("does not name a commit"),
+        "{invalid_base}"
+    );
+
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn releases_campaign_dependents_from_exact_predecessor_states() {
+    const CANDIDATE: &str = "2222222222222222222222222222222222222222";
+
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let first_path = temporary.path().join("first");
+    let second_path = temporary.path().join("second");
+    init_repository(&first_path);
+    init_repository(&second_path);
+    let first_sha = revision(&first_path);
+    let second_sha = revision(&second_path);
+
+    let daemon = Daemon::start(&state);
+    let first = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            first_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let second = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            second_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let first_id = first["id"].as_i64().expect("first repository id");
+    let second_id = second["id"].as_i64().expect("second repository id");
+    run_json(
+        &state,
+        &[
+            "repository",
+            "configure-delivery",
+            &first_id.to_string(),
+            "--owner",
+            "acme",
+            "--name",
+            "widgets",
+            "--base-branch",
+            "main",
+            "--trusted-reviewer",
+            "compte-rendu",
+            "--check",
+            "compte-rendu",
+        ],
+    );
+
+    let proposals = write_proposals(
+        temporary.path(),
+        "dag.json",
+        json!([
+            {
+                "key": "same_root",
+                "repository_id": first_id,
+                "base_sha": first_sha,
+                "merge": true,
+            },
+            {
+                "key": "same_child",
+                "repository_id": first_id,
+                "base_sha": first_sha,
+                "depends_on": ["same_root"],
+            },
+            {
+                "key": "cross_root",
+                "repository_id": first_id,
+                "base_sha": first_sha,
+            },
+            {
+                "key": "cross_child",
+                "repository_id": second_id,
+                "base_sha": second_sha,
+                "depends_on": ["cross_root"],
+            },
+        ]),
+    );
+    let campaign = run_json(
+        &state,
+        &[
+            "campaign",
+            "publish",
+            "--repository",
+            &first_id.to_string(),
+            "--anchor",
+            &first_sha,
+            "--goal",
+            "release the campaign DAG",
+            "--proposals",
+            proposals.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    let campaign_id_value = campaign["id"].as_i64().expect("campaign id");
+    let campaign_id = campaign_id_value.to_string();
+    let roots = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["proposals"].as_array().is_some_and(|proposals| {
+            proposals
+                .iter()
+                .filter(|proposal| {
+                    matches!(proposal["key"].as_str(), Some("same_root" | "cross_root"))
+                })
+                .all(|proposal| proposal["task_id"].is_number())
+        })
+    });
+    assert!(roots["proposals"][1]["task_id"].is_null());
+    assert!(roots["proposals"][3]["task_id"].is_null());
+    assert!(daemon.shutdown().success());
+
+    let mut connection = store::open(&state).expect("database");
+    let campaign = store::get_campaign(&connection, campaign_id_value).expect("campaign");
+    let root_task = |key: &str| {
+        campaign
+            .proposals
+            .iter()
+            .find(|proposal| proposal.key == key)
+            .and_then(|proposal| proposal.task_id)
+            .unwrap_or_else(|| panic!("{key} must be released"))
+    };
+    let same_root = root_task("same_root");
+    let cross_root = root_task("cross_root");
+    for (task_id, merged) in [(same_root, true), (cross_root, false)] {
+        let job = store::start_code_job(&mut connection, first_id, task_id, &first_sha, "test")
+            .expect("code job");
+        store::record_code_job_candidate(&mut connection, job.id, CANDIDATE).expect("candidate");
+        store::finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("finish code job");
+        if merged {
+            store::mark_task_merged(&mut connection, task_id).expect("merged");
+        } else {
+            store::mark_task_reviewed_pr(&mut connection, task_id).expect("reviewed PR");
+        }
+    }
+    assert_eq!(
+        store::get_task(&connection, same_root)
+            .expect("same root")
+            .status,
+        TaskStatus::Merged
+    );
+    assert_eq!(
+        store::get_task(&connection, cross_root)
+            .expect("cross root")
+            .status,
+        TaskStatus::ReviewedPr
+    );
+    drop(connection);
+
+    let daemon = Daemon::start(&state);
+    let released = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["proposals"].as_array().is_some_and(|proposals| {
+            proposals
+                .iter()
+                .filter(|proposal| {
+                    matches!(proposal["key"].as_str(), Some("same_child" | "cross_child"))
+                })
+                .all(|proposal| proposal["task_id"].is_number())
+        })
+    });
+    let proposal = |key: &str| {
+        released["proposals"]
+            .as_array()
+            .expect("proposals")
+            .iter()
+            .find(|proposal| proposal["key"] == key)
+            .unwrap_or_else(|| panic!("{key} must exist"))
+            .clone()
+    };
+    assert_eq!(proposal("same_root")["task_status"], "merged");
+    assert_eq!(proposal("cross_root")["task_status"], "reviewed_pr");
+    assert_eq!(proposal("same_child")["task_status"], "admitted");
+    assert_eq!(proposal("cross_child")["task_status"], "admitted");
+    assert_eq!(proposal("cross_child")["repository_id"], json!(second_id));
     assert!(daemon.shutdown().success());
 }
