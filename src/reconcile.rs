@@ -193,15 +193,15 @@ pub struct ReviewVerdict {
 
 /// Aggregate trusted reviews chronologically per reviewer.
 ///
-/// `COMMENTED` never clears an earlier `CHANGES_REQUESTED`; only a later
-/// `APPROVED` or `DISMISSED` from that reviewer does. Bystanders and reviews on
-/// other commits are ignored.
+/// A `DISMISSED` record removes only that specific review; it does not erase
+/// unrelated earlier votes. `COMMENTED` never clears an earlier
+/// `CHANGES_REQUESTED`; only a later effective `APPROVED` does. Bystanders and
+/// reviews on other commits are ignored.
 pub fn review_verdict<'a>(
     reviews: impl Iterator<Item = &'a ReviewFact>,
     trusted_reviewers: &[String],
 ) -> ReviewVerdict {
-    let mut by_reviewer: std::collections::HashMap<String, Option<bool>> =
-        std::collections::HashMap::new();
+    let mut by_reviewer: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut ordered = reviews.collect::<Vec<_>>();
     ordered.sort_by_key(|review| review.review_id);
     for review in ordered {
@@ -214,26 +214,28 @@ pub fn review_verdict<'a>(
         let reviewer = review.author.to_ascii_lowercase();
         match review.state.as_str() {
             "APPROVED" => {
-                by_reviewer.insert(reviewer, Some(true));
+                by_reviewer.insert(reviewer, true);
             }
             "CHANGES_REQUESTED" => {
-                by_reviewer.insert(reviewer, Some(false));
+                by_reviewer.insert(reviewer, false);
             }
-            "DISMISSED" => {
-                by_reviewer.insert(reviewer, None);
-            }
+            // This specific review is no longer effective. Other records from
+            // the same reviewer remain as they were.
+            "DISMISSED" => {}
             // A later COMMENTED review cannot shadow a prior decision.
             _ => {}
         }
     }
-    let (approved, changes_requested) = by_reviewer.values().fold(
-        (false, false),
-        |(approved, changes), decision| match decision {
-            Some(true) => (true, changes),
-            Some(false) => (approved, true),
-            None => (approved, changes),
-        },
-    );
+    let (approved, changes_requested) =
+        by_reviewer
+            .values()
+            .fold((false, false), |(approved, changes), approved_vote| {
+                if *approved_vote {
+                    (true, changes)
+                } else {
+                    (approved, true)
+                }
+            });
     ReviewVerdict {
         approved,
         changes_requested,
@@ -448,6 +450,84 @@ mod tests {
             ReviewVerdict {
                 approved: false,
                 changes_requested: true
+            }
+        );
+    }
+
+    #[test]
+    fn dismissed_later_approval_does_not_erase_unresolved_changes_requested() {
+        let reviews = [
+            review(1, CANDIDATE, "CHANGES_REQUESTED", "reviewer-a"),
+            review(2, CANDIDATE, "DISMISSED", "reviewer-a"),
+            review(3, CANDIDATE, "APPROVED", "reviewer-b"),
+        ];
+        assert_eq!(
+            review_verdict(
+                reviews.iter(),
+                &["reviewer-a".to_owned(), "reviewer-b".to_owned()]
+            ),
+            ReviewVerdict {
+                approved: true,
+                changes_requested: true
+            }
+        );
+    }
+
+    #[test]
+    fn dismissed_changes_requested_review_stops_blocking() {
+        let reviews = [
+            review(1, CANDIDATE, "DISMISSED", "reviewer-a"),
+            review(2, CANDIDATE, "APPROVED", "reviewer-b"),
+        ];
+        assert_eq!(
+            review_verdict(
+                reviews.iter(),
+                &["reviewer-a".to_owned(), "reviewer-b".to_owned()]
+            ),
+            ReviewVerdict {
+                approved: true,
+                changes_requested: false
+            }
+        );
+    }
+
+    #[test]
+    fn dismissed_later_approval_still_blocks_delivery_decision() {
+        let mut snapshot = approved_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery
+            .task
+            .delivery
+            .as_mut()
+            .expect("settings")
+            .trusted_reviewers = vec!["reviewer-a".to_owned(), "reviewer-b".to_owned()];
+        delivery.reviews = vec![
+            review(1, CANDIDATE, "CHANGES_REQUESTED", "reviewer-a"),
+            review(2, CANDIDATE, "DISMISSED", "reviewer-a"),
+            review(3, CANDIDATE, "APPROVED", "reviewer-b"),
+        ];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn dismissed_changes_requested_allows_the_remaining_approval() {
+        let mut snapshot = approved_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery
+            .task
+            .delivery
+            .as_mut()
+            .expect("settings")
+            .trusted_reviewers = vec!["reviewer-a".to_owned(), "reviewer-b".to_owned()];
+        delivery.reviews = vec![
+            review(1, CANDIDATE, "DISMISSED", "reviewer-a"),
+            review(2, CANDIDATE, "APPROVED", "reviewer-b"),
+        ];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned()
             }
         );
     }
