@@ -105,9 +105,24 @@ impl Engine {
             let _repository_lock = match git::lock_repository(&repository.common_dir) {
                 Ok(lock) => lock,
                 Err(Error::Conflict(_)) => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    eprintln!(
+                        "usine: cannot recover repository {}: {error}",
+                        repository.id
+                    );
+                    continue;
+                }
             };
-            let marker = git::cleanup_pending_owner(&repository.common_dir)?;
+            let marker = match git::cleanup_pending_owner(&repository.common_dir) {
+                Ok(marker) => marker,
+                Err(error) => {
+                    eprintln!(
+                        "usine: cannot recover repository {}: {error}",
+                        repository.id
+                    );
+                    continue;
+                }
+            };
             if let Some(owner) = marker.as_deref() {
                 if owner != self.namespace {
                     continue;
@@ -130,7 +145,15 @@ impl Engine {
                 }
             }
             if cleaned {
-                git::clear_cleanup_pending(&repository.common_dir, &self.namespace)?;
+                if let Err(error) =
+                    git::clear_cleanup_pending(&repository.common_dir, &self.namespace)
+                {
+                    eprintln!(
+                        "usine: cannot recover repository {}: {error}",
+                        repository.id
+                    );
+                    continue;
+                }
                 for job in pending {
                     self.with(|connection| store::clear_cleanup_pending(connection, job.id))?;
                 }
