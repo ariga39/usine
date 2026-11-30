@@ -390,15 +390,26 @@ impl Engine {
         }
         let task_id = prepared.task.id;
         let job = match &prepared.repair {
-            Some(feedback) => self.with(|connection| {
-                store::start_repair_code_job(
-                    connection,
-                    prepared.repository.id,
-                    prepared.task.id,
-                    feedback,
-                    &self.namespace,
-                )
-            }),
+            Some(feedback) => {
+                let started = self.with(|connection| {
+                    store::start_repair_code_job(
+                        connection,
+                        prepared.repository.id,
+                        prepared.task.id,
+                        feedback,
+                        &self.namespace,
+                    )
+                })?;
+                match started {
+                    Some(job) => job,
+                    None => {
+                        return Err(Error::conflict(format!(
+                            "repair request for task {task_id} is no longer effective; \
+                             discarded before creating a CodeJob"
+                        )));
+                    }
+                }
+            }
             None => self.with(|connection| {
                 store::start_code_job(
                     connection,
@@ -407,8 +418,8 @@ impl Engine {
                     &prepared.source_sha,
                     &self.namespace,
                 )
-            }),
-        }?;
+            })?,
+        };
         git::mark_cleanup_pending(&prepared.repository.common_dir, &self.namespace)?;
 
         let completion = match self.execute_job(&prepared, &job, control).await {
@@ -1623,6 +1634,18 @@ mod tests {
         let repository = store::register_repository(&mut connection, &common_dir).expect("repo");
         store::set_repository_configuration(&mut connection, repository.id, &configuration())
             .expect("configuration");
+        store::set_delivery_settings(
+            &mut connection,
+            repository.id,
+            &store::DeliverySettings {
+                owner: "owner".to_owned(),
+                name: "repository".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: Vec::new(),
+            },
+        )
+        .expect("delivery settings");
         let task = store::admit_task(
             &mut connection,
             repository.id,
@@ -1631,13 +1654,44 @@ mod tests {
             TaskAuthorization { merge: false },
         )
         .expect("task");
+        let delivery = store::get_delivery_settings(&connection, repository.id)
+            .expect("delivery settings")
+            .expect("bound delivery");
+        let delivery = serde_json::to_string(&delivery).expect("delivery json");
         connection
             .execute(
                 "UPDATE tasks SET status = 'checked', candidate_sha = ?1, published_sha = ?1, \
-                 branch = 'usine/test/task-1', delivery_pending = 1 WHERE id = ?2",
-                rusqlite::params![reviewed, task.id],
+                 branch = 'usine/test/task-1', delivery_pending = 1, delivery = ?2 WHERE id = ?3",
+                rusqlite::params![reviewed, delivery, task.id],
             )
             .expect("checked task");
+        store::record_pull_request(
+            &mut connection,
+            task.id,
+            &store::PullRequestFact {
+                number: 12,
+                url: "https://example.invalid/pull/12".to_owned(),
+                state: "open".to_owned(),
+                head_sha: reviewed.clone(),
+                head_ref: "usine/test/task-1".to_owned(),
+                base_branch: "main".to_owned(),
+                merged: false,
+            },
+        )
+        .expect("pull request");
+        store::upsert_review(
+            &mut connection,
+            task.id,
+            &store::ReviewFact {
+                review_id: 5,
+                sha: reviewed.clone(),
+                state: "CHANGES_REQUESTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "fix".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+            },
+        )
+        .expect("triggering review");
         let feedback = RepairFeedback {
             review_id: 5,
             reviewed_sha: reviewed.clone(),
@@ -1652,7 +1706,8 @@ mod tests {
             &feedback,
             "namespace",
         )
-        .expect("repair job");
+        .expect("repair job")
+        .expect("repair started");
         let engine = Engine::new(
             state_dir,
             Arc::new(Mutex::new(connection)),
