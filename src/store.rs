@@ -6013,6 +6013,49 @@ mod tests {
     }
 
     #[test]
+    fn a_satisfied_verdict_without_settled_evidence_never_accepts() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-unsettled").expect("repo");
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![proposal("root", repository.id, Vec::new())],
+            ),
+        )
+        .expect("campaign");
+        let campaign = checkpoint_campaign(&mut connection, campaign.id).expect("checkpoint");
+        let crate::reconcile::CampaignDecision::StartAssessment { trigger, .. } =
+            crate::reconcile::decide_campaign(&campaign)
+        else {
+            panic!("checkpoint must request an assessment");
+        };
+        let job = start_campaign_notify_job(&mut connection, campaign.id)
+            .expect("notify")
+            .expect("checkpoint wakeup");
+        finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup succeeded");
+        let campaign = record_campaign_assessment(
+            &mut connection,
+            campaign.id,
+            Some(&trigger),
+            CampaignVerdict::Satisfied,
+            "the orchestrator claims success",
+        )
+        .expect("assessment recorded");
+        assert_eq!(campaign.status, CampaignStatus::Published);
+        assert!(
+            campaign
+                .assessment
+                .as_ref()
+                .is_some_and(|done| !done.accepted),
+            "the verdict cannot substitute for missing exact-SHA evidence"
+        );
+    }
+
+    #[test]
     fn corrective_proposals_stay_inside_the_original_goal_scope_and_authority() {
         let temporary = TempDir::new().expect("temp");
         let mut connection = open(temporary.path()).expect("database");
