@@ -113,7 +113,7 @@ pub fn campaign_frontier_settled(campaign: &Campaign) -> bool {
         released += 1;
         if !proposal
             .task_status
-            .is_some_and(|status| settlement_status(status))
+            .is_some_and(|status| settlement_status(status, proposal.delivery_configured))
         {
             return false;
         }
@@ -121,15 +121,15 @@ pub fn campaign_frontier_settled(campaign: &Campaign) -> bool {
     released > 0
 }
 
-fn settlement_status(status: TaskStatus) -> bool {
-    matches!(
-        status,
+fn settlement_status(status: TaskStatus, delivery_configured: bool) -> bool {
+    match status {
+        TaskStatus::Checked => !delivery_configured,
         TaskStatus::Merged
-            | TaskStatus::ReviewedPr
-            | TaskStatus::Checked
-            | TaskStatus::Failed
-            | TaskStatus::Cancelled
-    )
+        | TaskStatus::ReviewedPr
+        | TaskStatus::Failed
+        | TaskStatus::Cancelled => true,
+        TaskStatus::Admitted | TaskStatus::AwaitingDecision => false,
+    }
 }
 
 /// Deterministic acceptance over the exact evidence delivered to the orchestrator.

@@ -1740,3 +1740,168 @@ fn wakes_campaign_assessment_once_and_accepts_matching_exact_sha_evidence() {
     assert_eq!(accepted["assessment"]["accepted"], json!(true));
     assert!(daemon.shutdown().success());
 }
+
+#[test]
+fn records_gaps_and_admits_scoped_corrective_proposals_through_the_cli() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base = revision(&repository_path);
+    let payload_path = temporary.path().join("gaps-payload.json");
+    let wake_command = format!("cat > {}", payload_path.display());
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    run_json(
+        &state,
+        &[
+            "repository",
+            "configure-delivery",
+            &repository_id.to_string(),
+            "--owner",
+            "acme",
+            "--name",
+            "widgets",
+            "--base-branch",
+            "main",
+            "--trusted-reviewer",
+            "compte-rendu",
+            "--wake-command",
+            &wake_command,
+        ],
+    );
+    let proposals = write_proposals(
+        temporary.path(),
+        "gaps.json",
+        json!([{
+            "key": "root",
+            "repository_id": repository_id,
+            "base_sha": base,
+        }]),
+    );
+    let campaign = run_json(
+        &state,
+        &[
+            "campaign",
+            "publish",
+            "--repository",
+            &repository_id.to_string(),
+            "--anchor",
+            &base,
+            "--goal",
+            "repair an incomplete Goal",
+            "--proposals",
+            proposals.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    let campaign_id_value = campaign["id"].as_i64().expect("campaign id");
+    let campaign_id = campaign_id_value.to_string();
+    let released = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["proposals"][0]["task_id"].is_number()
+    });
+    let task_id = released["proposals"][0]["task_id"]
+        .as_i64()
+        .expect("task id");
+    assert!(daemon.shutdown().success());
+
+    {
+        let mut connection = store::open(&state).expect("database");
+        let job = store::start_code_job(&mut connection, repository_id, task_id, &base, "test")
+            .expect("code job");
+        store::finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Failed,
+            None,
+            &[],
+            Some("implementer failed"),
+            false,
+        )
+        .expect("failed code job");
+    }
+
+    let daemon = Daemon::start(&state);
+    let assessed = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["notifications"]
+            .as_array()
+            .is_some_and(|notifications| {
+                notifications
+                    .iter()
+                    .any(|notification| notification["status"] == "succeeded")
+            })
+    });
+    let trigger = assessed["notifications"][0]["trigger"]
+        .as_str()
+        .expect("assessment trigger");
+    let gaps = run_json(
+        &state,
+        &[
+            "campaign",
+            "assess",
+            &campaign_id,
+            "--trigger",
+            trigger,
+            "--verdict",
+            "gaps",
+            "--summary",
+            "the failed Task leaves a correctable gap",
+        ],
+    );
+    assert_eq!(gaps["status"], json!("published"));
+    assert_eq!(gaps["assessment"]["verdict"], json!("gaps"));
+    assert_eq!(gaps["assessment"]["accepted"], json!(false));
+
+    let corrective = write_proposals(
+        temporary.path(),
+        "corrective.json",
+        json!([{
+            "key": "corrective",
+            "repository_id": repository_id,
+            "base_sha": base,
+            "acceptance": ["the corrective Task repairs the failed root"],
+        }]),
+    );
+    let proposed = run_json(
+        &state,
+        &[
+            "campaign",
+            "propose",
+            &campaign_id,
+            "--proposals",
+            corrective.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    assert_eq!(proposed["proposals"][1]["key"], json!("corrective"));
+    assert_eq!(proposed["proposals"][1]["corrective"], json!(true));
+    let admitted = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["proposals"][1]["task_id"].is_number()
+    });
+    let corrective_task_id = admitted["proposals"][1]["task_id"]
+        .as_i64()
+        .expect("corrective task id")
+        .to_string();
+    let task = run_json(&state, &["task", "get", &corrective_task_id]);
+    assert_eq!(task["status"], json!("admitted"));
+    assert_eq!(task["base_sha"], json!(base));
+    assert_eq!(
+        task["acceptance"],
+        json!(["the corrective Task repairs the failed root"])
+    );
+    assert_initially_preserved(&admitted);
+    assert!(daemon.shutdown().success());
+}
+
+fn assert_initially_preserved(campaign: &Value) {
+    assert_eq!(campaign["proposals"][0]["key"], json!("root"));
+    assert_eq!(campaign["proposals"][0]["base_sha"], campaign["anchor_sha"]);
+    assert_eq!(campaign["proposals"][0]["corrective"], json!(false));
+}
