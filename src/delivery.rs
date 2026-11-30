@@ -2343,6 +2343,11 @@ mod tests {
             "bystander and stale comments must be excluded"
         );
         assert_eq!(job.source_sha, fixture.candidate);
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::Idle,
+            "the same review must not start a second repair CodeJob"
+        );
         fixture
             .runtime
             .engine
