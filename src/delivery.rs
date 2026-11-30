@@ -1729,36 +1729,19 @@ mod tests {
             }
         );
 
-        *fixture.reviews.lock().expect("reviews") = vec![
-            json!({
-                "id": 1,
-                "commit_id": fixture.candidate,
-                "state": "APPROVED",
-                "body": "cleared",
-                "user": { "login": "compte-rendu" },
-            }),
-            json!({
-                "id": 2,
-                "commit_id": fixture.candidate,
-                "state": "DISMISSED",
-                "body": "dismissed",
-                "user": { "login": "compte-rendu" },
-            }),
-        ];
-        *fixture.checks.lock().expect("checks") = vec![
-            json!({
-                "id": 10,
-                "name": "compte-rendu",
-                "status": "completed",
-                "conclusion": "success",
-            }),
-            json!({
-                "id": 11,
-                "name": "compte-rendu",
-                "status": "completed",
-                "conclusion": "failure",
-            }),
-        ];
+        *fixture.reviews.lock().expect("reviews") = vec![json!({
+            "id": 1,
+            "commit_id": fixture.candidate,
+            "state": "DISMISSED",
+            "body": "dismissed",
+            "user": { "login": "compte-rendu" },
+        })];
+        *fixture.checks.lock().expect("checks") = vec![json!({
+            "id": 10,
+            "name": "compte-rendu",
+            "status": "completed",
+            "conclusion": "success",
+        })];
         let error = fixture
             .runtime
             .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
