@@ -359,12 +359,15 @@ impl DeliveryRuntime {
                 let dispatched = self
                     .engine
                     .with(|connection| store::delivery_merge_dispatched(connection, task_id))?;
-                let (status, record_failure) = if control.shutdown.is_cancelled() {
+                let (status, record_failure) = if dispatched {
+                    // A dispatched merge only returns here on a known
+                    // non-ambiguous GitHub failure, even if abandonment asked
+                    // us to cancel while that response was in flight.
+                    (CodeJobStatus::Failed, true)
+                } else if control.shutdown.is_cancelled() {
                     (CodeJobStatus::Interrupted, false)
                 } else if control.cancel.is_cancelled() {
                     (CodeJobStatus::Cancelled, false)
-                } else if dispatched {
-                    (CodeJobStatus::Failed, true)
                 } else {
                     stop_status(control)
                 };
@@ -910,7 +913,12 @@ impl DeliveryRuntime {
                 self.engine.with(|connection| {
                     store::finish_notify_job(connection, job.id, CodeJobStatus::Cancelled, None)
                 })?;
-                self.release_ownership(task_id);
+                let dispatched = self
+                    .engine
+                    .with(|connection| store::delivery_merge_dispatched(connection, task_id))?;
+                if !dispatched {
+                    self.release_ownership(task_id);
+                }
                 Err(Error::conflict(
                     "task cancellation stopped the orchestrator wakeup",
                 ))
@@ -1481,6 +1489,9 @@ mod tests {
         hold_pull_search: Arc<AtomicBool>,
         pull_search_started: Arc<Notify>,
         pull_search_release: Arc<Notify>,
+        hold_merge_response: Arc<AtomicBool>,
+        merge_response_started: Arc<Notify>,
+        merge_response_release: Arc<Notify>,
     }
 
     async fn list_pulls(State(state): State<FakeGitHub>) -> Json<Value> {
@@ -1554,6 +1565,14 @@ mod tests {
         Json(body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
         state.merges.lock().expect("merges").push(body);
+        if state.hold_merge_response.load(Ordering::SeqCst) {
+            state.merge_response_started.notify_one();
+            state.merge_response_release.notified().await;
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "message": "merge rejected" })),
+            );
+        }
         if state.merge_5xx_after_success.load(Ordering::SeqCst) {
             if let Some(pull) = state.pulls.lock().expect("pulls").first_mut() {
                 pull["state"] = json!("closed");
@@ -1638,6 +1657,9 @@ mod tests {
         hold_pull_search: Arc<AtomicBool>,
         pull_search_started: Arc<Notify>,
         pull_search_release: Arc<Notify>,
+        hold_merge_response: Arc<AtomicBool>,
+        merge_response_started: Arc<Notify>,
+        merge_response_release: Arc<Notify>,
         runtime: DeliveryRuntime,
         task_id: i64,
         candidate: String,
@@ -1736,6 +1758,9 @@ mod tests {
                 hold_pull_search: Arc::new(AtomicBool::new(false)),
                 pull_search_started: Arc::new(Notify::new()),
                 pull_search_release: Arc::new(Notify::new()),
+                hold_merge_response: Arc::new(AtomicBool::new(false)),
+                merge_response_started: Arc::new(Notify::new()),
+                merge_response_release: Arc::new(Notify::new()),
             };
             let router = Router::new()
                 .route("/repos/o/r/pulls", get(list_pulls).post(create_pull))
@@ -1777,6 +1802,9 @@ mod tests {
                 hold_pull_search: fake.hold_pull_search,
                 pull_search_started: fake.pull_search_started,
                 pull_search_release: fake.pull_search_release,
+                hold_merge_response: fake.hold_merge_response,
+                merge_response_started: fake.merge_response_started,
+                merge_response_release: fake.merge_response_release,
                 runtime,
                 task_id: task.id,
                 candidate,
@@ -1925,6 +1953,37 @@ mod tests {
                 "status": "completed",
                 "conclusion": "success",
             })];
+        }
+
+        fn attach_to_campaign(&self) -> i64 {
+            self.runtime
+                .engine
+                .with(|connection| {
+                    let task = store::get_task(connection, self.task_id)?;
+                    let campaign = store::publish_campaign(
+                        connection,
+                        &store::NewCampaign {
+                            repository_id: task.repository_id,
+                            anchor_sha: task.base_sha.clone(),
+                            goal: "exercise delivery ownership".to_owned(),
+                            proposals: vec![store::NewCampaignTask {
+                                key: "only".to_owned(),
+                                repository_id: task.repository_id,
+                                base_sha: task.base_sha.clone(),
+                                acceptance: Vec::new(),
+                                authorization: TaskAuthorization { merge: true },
+                                dependencies: Vec::new(),
+                                resolves: None,
+                            }],
+                        },
+                    )?;
+                    connection.execute(
+                        "UPDATE campaign_tasks SET task_id = ?1 WHERE campaign_id = ?2",
+                        rusqlite::params![task.id, campaign.id],
+                    )?;
+                    Ok(campaign.id)
+                })
+                .expect("campaign")
         }
 
         fn configure_wake(&self, command: Option<String>) {
@@ -2275,6 +2334,150 @@ mod tests {
                 .expect("task")
                 .status,
             TaskStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_wakeup_keeps_ownership_for_an_unresolved_dispatched_merge() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture.merge_5xx.store(true, Ordering::SeqCst);
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("ambiguous merge");
+        fixture.comment(1, "COMMENTED", "please review this boundary");
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe commented");
+        assert!(matches!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartNotifyJob { .. }
+        ));
+        let marker = fixture.repository_path.with_file_name("wakeup-started");
+        fixture.configure_wake(Some(format!(
+            ": > {}; sleep 60",
+            marker.to_str().expect("utf8")
+        )));
+        let notify = fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control);
+        tokio::pin!(notify);
+        while !marker.exists() {
+            tokio::select! {
+                result = &mut notify => panic!("wakeup ended before cancellation: {result:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+        control.cancel.cancel();
+        let error = notify
+            .await
+            .expect_err("cancelled wakeup must fail")
+            .to_string();
+        assert!(error.contains("cancellation"), "{error}");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let repository = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_repository(connection, task.repository_id))
+            .expect("repository");
+        assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch")
+        );
+        assert!(
+            crate::git::delivery_owner(&repository.common_dir)
+                .expect("owner")
+                .is_some(),
+            "an unresolved dispatched merge keeps delivery ownership"
+        );
+        let other = crate::git::delivery_owner_id("another-state", task.id);
+        assert!(
+            crate::git::claim_delivery_owner(&repository.common_dir, &other).is_err(),
+            "another state directory must not acquire the repository"
+        );
+    }
+
+    #[tokio::test]
+    async fn known_merge_rejection_after_abandonment_settles_and_releases_ownership() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        let campaign_id = fixture.attach_to_campaign();
+        fixture.hold_merge_response.store(true, Ordering::SeqCst);
+        let merge = fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control);
+        tokio::pin!(merge);
+        tokio::select! {
+            result = &mut merge => panic!("merge ended before its response: {result:?}"),
+            _ = fixture.merge_response_started.notified() => {}
+        }
+
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::abandon_campaign(connection, campaign_id))
+            .expect("abandon campaign");
+        control.cancel.cancel();
+        fixture.merge_response_release.notify_one();
+        let error = merge
+            .await
+            .expect_err("known merge rejection must fail")
+            .to_string();
+        assert!(error.contains("409"), "{error}");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let repository = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_repository(connection, task.repository_id))
+            .expect("repository");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(!task.delivery_pending);
+        assert!(
+            !fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch")
+        );
+        assert!(
+            crate::git::delivery_owner(&repository.common_dir)
+                .expect("owner")
+                .is_none(),
+            "a settled known merge failure releases delivery ownership"
         );
     }
 
