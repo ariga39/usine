@@ -886,6 +886,10 @@ pub fn set_delivery_settings(
 /// The returned snapshots are owned domain data; reconciliation itself stays a
 /// pure decision over them.
 pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<RepositorySnapshot>> {
+    // One read snapshot keeps the Task, PR head, reviews, comments, and checks
+    // mutually coherent while a publication or observation commits.
+    let transaction = connection.unchecked_transaction()?;
+    let connection = &transaction;
     let mut statement = connection.prepare("SELECT id FROM repositories ORDER BY id")?;
     let ids = statement
         .query_map([], |row| row.get::<_, i64>(0))?
@@ -940,6 +944,7 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
             delivery_task,
         });
     }
+    transaction.commit()?;
     Ok(snapshots)
 }
 
@@ -1481,7 +1486,17 @@ pub fn record_pull_request(
     pr: &PullRequestFact,
 ) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute(
+    record_pull_request_in(&transaction, task_id, pr)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn record_pull_request_in(
+    connection: &Connection,
+    task_id: i64,
+    pr: &PullRequestFact,
+) -> Result<()> {
+    connection.execute(
         "INSERT INTO pull_requests \
              (task_id, number, url, state, head_sha, head_ref, base_branch, merged) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
@@ -1504,11 +1519,10 @@ pub fn record_pull_request(
             i64::from(pr.merged)
         ],
     )?;
-    transaction.execute(
+    connection.execute(
         "UPDATE tasks SET pr_number = ?1, pr_url = ?2 WHERE id = ?3",
         params![pr.number, pr.url, task_id],
     )?;
-    transaction.commit()?;
     Ok(())
 }
 
@@ -1557,17 +1571,30 @@ pub fn replace_observations(
     checks: &[CheckFact],
 ) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute("DELETE FROM github_reviews WHERE task_id = ?1", [task_id])?;
-    transaction.execute(
+    replace_observations_in(&transaction, task_id, head_sha, reviews, comments, checks)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn replace_observations_in(
+    connection: &Connection,
+    task_id: i64,
+    head_sha: &str,
+    reviews: &[ReviewFact],
+    comments: &[ReviewCommentFact],
+    checks: &[CheckFact],
+) -> Result<()> {
+    connection.execute("DELETE FROM github_reviews WHERE task_id = ?1", [task_id])?;
+    connection.execute(
         "DELETE FROM github_review_comments WHERE task_id = ?1",
         [task_id],
     )?;
-    transaction.execute(
+    connection.execute(
         "DELETE FROM github_check_runs WHERE task_id = ?1 AND sha = ?2",
         params![task_id, head_sha],
     )?;
     for review in reviews {
-        transaction.execute(
+        connection.execute(
             "INSERT INTO github_reviews \
                  (task_id, review_id, sha, state, author, body, submitted_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1583,7 +1610,7 @@ pub fn replace_observations(
         )?;
     }
     for comment in comments {
-        transaction.execute(
+        connection.execute(
             "INSERT OR REPLACE INTO github_review_comments \
                  (task_id, comment_id, review_id, sha, author, path, line, body) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1600,7 +1627,7 @@ pub fn replace_observations(
         )?;
     }
     for check in checks {
-        transaction.execute(
+        connection.execute(
             "INSERT OR REPLACE INTO github_check_runs \
                  (task_id, sha, name, run_id, status, conclusion) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1614,8 +1641,39 @@ pub fn replace_observations(
             ],
         )?;
     }
-    transaction.commit()?;
     Ok(())
+}
+
+/// Commit one complete GitHub observation only against the publication it saw.
+///
+/// A poll that started before a repair publication carries the old published
+/// SHA. When it finishes after the push, the task's published SHA has moved, so
+/// the whole observation is discarded instead of overwriting the newer PR head
+/// and review facts. A genuine external divergence observed after publication
+/// still commits and fails closed during reconciliation.
+#[allow(clippy::too_many_arguments)]
+pub fn record_observation(
+    connection: &mut Connection,
+    task_id: i64,
+    expected_published_sha: Option<&str>,
+    head_sha: &str,
+    reviews: &[ReviewFact],
+    comments: &[ReviewCommentFact],
+    checks: &[CheckFact],
+    pr: &PullRequestFact,
+) -> Result<bool> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.status != TaskStatus::Checked
+        || !task.delivery_pending
+        || task.published_sha.as_deref() != expected_published_sha
+    {
+        return Ok(false);
+    }
+    replace_observations_in(&transaction, task_id, head_sha, reviews, comments, checks)?;
+    record_pull_request_in(&transaction, task_id, pr)?;
+    transaction.commit()?;
+    Ok(true)
 }
 
 /// Collect only the triggering review's body and inline comments.
@@ -1658,10 +1716,11 @@ pub fn repair_feedback(
     }
     let mut statement = connection.prepare(
         "SELECT path, line, body FROM github_review_comments \
-         WHERE task_id = ?1 AND review_id = ?2 AND sha = ?3 ORDER BY comment_id",
+         WHERE task_id = ?1 AND review_id = ?2 AND sha = ?3 AND author = ?4 COLLATE NOCASE \
+         ORDER BY comment_id",
     )?;
     let rows = statement
-        .query_map(params![task_id, review_id, sha], |row| {
+        .query_map(params![task_id, review_id, sha, author], |row| {
             Ok(RepairComment {
                 path: row.get(0)?,
                 line: row.get(1)?,
@@ -1735,11 +1794,12 @@ pub struct DeliveryObservation {
     pub task_id: i64,
     pub settings: DeliverySettings,
     pub pr_number: i64,
+    pub published_sha: Option<String>,
 }
 
 pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObservation>> {
     let mut statement = connection.prepare(
-        "SELECT t.id, t.repository_id, p.number, t.delivery \
+        "SELECT t.id, t.repository_id, p.number, t.delivery, t.published_sha \
          FROM tasks t \
          JOIN repository_delivery d ON d.repository_id = t.repository_id \
          JOIN pull_requests p ON p.task_id = t.id \
@@ -1752,12 +1812,13 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let mut observations = Vec::with_capacity(rows.len());
-    for (task_id, repository_id, pr_number, delivery) in rows {
+    for (task_id, repository_id, pr_number, delivery, published_sha) in rows {
         let Some(delivery) = delivery else {
             continue;
         };
@@ -1767,6 +1828,7 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
             task_id,
             settings,
             pr_number,
+            published_sha,
         });
     }
     Ok(observations)
@@ -2683,12 +2745,32 @@ mod tests {
         sha: &str,
         body: &str,
     ) {
+        comment_by(
+            connection,
+            task_id,
+            comment_id,
+            review_id,
+            sha,
+            "compte-rendu",
+            body,
+        );
+    }
+
+    fn comment_by(
+        connection: &mut rusqlite::Connection,
+        task_id: i64,
+        comment_id: i64,
+        review_id: i64,
+        sha: &str,
+        author: &str,
+        body: &str,
+    ) {
         connection
             .execute(
                 "INSERT INTO github_review_comments \
                      (task_id, comment_id, review_id, sha, author, path, line, body) \
-                 VALUES (?1, ?2, ?3, ?4, 'compte-rendu', 'src/lib.rs', 7, ?5)",
-                rusqlite::params![task_id, comment_id, review_id, sha, body],
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'src/lib.rs', 7, ?6)",
+                rusqlite::params![task_id, comment_id, review_id, sha, author, body],
             )
             .expect("comment");
     }
@@ -2747,6 +2829,15 @@ mod tests {
             5,
             STALE,
             "comment on an older head",
+        );
+        comment_by(
+            &mut connection,
+            task_id,
+            103,
+            5,
+            CANDIDATE,
+            "bystander",
+            "same review id and commit, different author",
         );
 
         let feedback = repair_feedback(
