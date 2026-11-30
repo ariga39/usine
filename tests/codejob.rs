@@ -1770,6 +1770,22 @@ fn propagates_bundle_export_failure_before_launching_a_vm() {
     daemon.stop();
 }
 
+fn assert_cleanup_blocks_task_run(state: &Path, task: &Value) {
+    let id = task["id"].as_i64().expect("task id").to_string();
+    for _ in 0..40 {
+        let stderr = failure(state, &["task", "run", &id]);
+        if stderr.contains("uncleaned CodeJob VM") {
+            return;
+        }
+        if stderr.contains("already has an active CodeJob") {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        panic!("task run was not blocked by pending cleanup: {stderr}");
+    }
+    panic!("task run never observed the pending cleanup block");
+}
+
 fn wait_for_run_count(fake: &Fake, count: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
@@ -2064,6 +2080,8 @@ fn cleanup_failure_halts_subsequent_runs_on_the_repository() {
         "an uncleaned VM must halt later work on that repository"
     );
     assert!(failure(&state, &["job", "get", "2"]).contains("does not exist"));
+    assert_cleanup_blocks_task_run(&state, &blocked);
+    assert_eq!(task_get(&state, &blocked)["status"], "admitted");
     daemon.stop();
 }
 
@@ -2228,4 +2246,88 @@ fn restart_recovery_removes_only_its_recorded_vms_and_resumes_work() {
 
     first_daemon.stop();
     second_daemon.stop();
+}
+
+#[test]
+fn cleanup_pending_blocks_other_state_directories_until_owner_recovers() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold_cleanup_fails");
+    let owner_state = state_path(&temporary, "state-owner");
+    let other_state = state_path(&temporary, "state-other");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let owner_daemon = Daemon::start(&owner_state, &fake);
+    let repository = register(&owner_state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&owner_state, repository_id, "true", &[], 60);
+    let owner_task = admit(&owner_state, repository_id, &base_sha, &["owner"]);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    let owner_task_id = owner_task["id"].as_i64().expect("task id").to_string();
+    assert_eq!(
+        run_json(&owner_state, &["task", "cancel", &owner_task_id])["status"],
+        "cancelled"
+    );
+    let owner_job = job_get(&owner_state, &json!({ "id": 1 }));
+    assert_eq!(owner_job["cleanup_pending"], true, "{owner_job}");
+
+    let owner_blocked = admit(&owner_state, repository_id, &base_sha, &["owner blocked"]);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(task_get(&owner_state, &owner_blocked)["status"], "admitted");
+    assert!(failure(&owner_state, &["job", "get", "2"]).contains("does not exist"));
+    assert_cleanup_blocks_task_run(&owner_state, &owner_blocked);
+
+    let other_daemon = Daemon::start(&other_state, &fake);
+    let other_repository = register(&other_state, &repository_path);
+    let other_repository_id = other_repository["id"].as_i64().expect("repository id");
+    configure(&other_state, other_repository_id, "true", &[], 60);
+    let other_task = admit(
+        &other_state,
+        other_repository_id,
+        &base_sha,
+        &["other state"],
+    );
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        task_get(&other_state, &other_task)["status"],
+        "admitted",
+        "the shared repository must not start another state's queued task"
+    );
+    assert!(failure(&other_state, &["job", "get", "1"]).contains("does not exist"));
+    assert_cleanup_blocks_task_run(&other_state, &other_task);
+
+    owner_daemon.stop();
+    fake.scenario("commit");
+    let owner_daemon = Daemon::start(&owner_state, &fake);
+    let owner_blocked = wait_for_task_status(
+        &owner_state,
+        &owner_blocked,
+        "checked",
+        Duration::from_secs(20),
+    );
+    assert_eq!(owner_blocked["status"], "checked");
+    let recovered_job = job_get(&owner_state, &json!({ "id": 1 }));
+    assert_eq!(recovered_job["status"], "cancelled");
+    assert_eq!(recovered_job["cleanup_pending"], false, "{recovered_job}");
+    assert_eq!(
+        job_get(&owner_state, &json!({ "id": 2 }))["status"],
+        "succeeded"
+    );
+
+    let other_task = wait_for_task_status(
+        &other_state,
+        &other_task,
+        "checked",
+        Duration::from_secs(20),
+    );
+    assert_eq!(other_task["status"], "checked");
+    assert_eq!(
+        job_get(&other_state, &json!({ "id": 1 }))["status"],
+        "succeeded"
+    );
+
+    owner_daemon.stop();
+    other_daemon.stop();
 }

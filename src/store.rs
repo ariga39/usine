@@ -375,6 +375,26 @@ pub fn get_repository(connection: &Connection, id: i64) -> Result<Repository> {
         .ok_or_else(|| Error::not_found(format!("repository {id} does not exist")))
 }
 
+pub fn list_repositories(connection: &Connection) -> Result<Vec<Repository>> {
+    let mut statement =
+        connection.prepare("SELECT id, common_dir FROM repositories ORDER BY id")?;
+    let repositories = statement
+        .query_map([], repository_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(repositories)
+}
+
+/// Return whether this state directory still owns an uncleaned VM.
+pub fn repository_cleanup_pending(connection: &Connection, repository_id: i64) -> Result<bool> {
+    let pending: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM code_jobs \
+         WHERE repository_id = ?1 AND cleanup_pending = 1)",
+        [repository_id],
+        |row| row.get(0),
+    )?;
+    Ok(pending != 0)
+}
+
 fn repository_row(row: &Row<'_>) -> rusqlite::Result<Repository> {
     Ok(Repository {
         id: row.get(0)?,
@@ -779,8 +799,9 @@ pub fn finish_code_job(
     Ok(job)
 }
 
-/// Mark every running job as interrupted and return jobs whose VMs still need
-/// exact-name removal. Only this state directory's jobs are visible here.
+/// Mark every running job as interrupted and return all jobs whose VMs still
+/// need exact-name removal, including failed or cancelled jobs from an earlier
+/// daemon instance. Only this state directory's jobs are visible here.
 pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<CodeJob>> {
     let finished_at_ms = now_ms()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -793,10 +814,10 @@ pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<
         "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                 implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
                 created_at_ms, finished_at_ms \
-         FROM code_jobs WHERE status = ?1 AND cleanup_pending = 1 ORDER BY id",
+         FROM code_jobs WHERE cleanup_pending = 1 ORDER BY id",
     )?;
     let jobs = statement
-        .query_map([INTERRUPTED], stored_code_job_row)?
+        .query_map([], stored_code_job_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let jobs = jobs
