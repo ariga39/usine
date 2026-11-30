@@ -791,9 +791,13 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
         drop(statement);
 
         let delivery = get_delivery_settings(connection, repository_id)?;
-        let delivery_task = match get_checked_task(connection, repository_id)? {
-            Some(task) => Some(load_delivery_task(connection, task)?),
-            None => None,
+        let delivery_task = if delivery.is_some() {
+            match get_checked_task(connection, repository_id)? {
+                Some(task) => Some(load_delivery_task(connection, task)?),
+                None => None,
+            }
+        } else {
+            None
         };
         snapshots.push(RepositorySnapshot {
             repository_id,
