@@ -15,14 +15,15 @@ use serde::Deserialize;
 use tokio::net::{UnixListener, UnixSocket};
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::campaign;
 use crate::codejob::{Engine, RunOutcome};
 use crate::coordinator::Coordinator;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::sandbox;
 use crate::store::{
-    self, CodeJob, DeliverySettings, Repository, RepositoryConfiguration, Task, TaskAuthorization,
-    TaskDecision,
+    self, Campaign, CodeJob, DeliverySettings, Repository, RepositoryConfiguration, Task,
+    TaskAuthorization, TaskDecision,
 };
 
 pub const LOCK_FILE: &str = "usine.lock";
@@ -217,6 +218,8 @@ fn router(state: AppState) -> Router {
         .route("/tasks/{id}/run", post(run_task))
         .route("/tasks/{id}/decide", post(decide_task))
         .route("/jobs/{id}", get(get_code_job))
+        .route("/campaigns", post(publish_campaign))
+        .route("/campaigns/{id}", get(get_campaign))
         .with_state(state)
 }
 
@@ -354,6 +357,24 @@ async fn get_code_job(
 ) -> std::result::Result<Json<CodeJob>, Error> {
     Ok(Json(
         state.with(|connection| store::get_code_job(connection, id))?,
+    ))
+}
+
+async fn publish_campaign(
+    State(state): State<AppState>,
+    Json(input): Json<campaign::PublicationRequest>,
+) -> std::result::Result<Json<Campaign>, Error> {
+    let campaign = campaign::publish(&state.engine, input).await?;
+    state.coordinator.wake();
+    Ok(Json(campaign))
+}
+
+async fn get_campaign(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<Campaign>, Error> {
+    Ok(Json(
+        state.with(|connection| store::get_campaign(connection, id))?,
     ))
 }
 

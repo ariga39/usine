@@ -43,6 +43,11 @@ pub enum Command {
         #[command(subcommand)]
         command: JobCommand,
     },
+    /// Publish and inspect immutable Campaign Goals.
+    Campaign {
+        #[command(subcommand)]
+        command: CampaignCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -181,6 +186,34 @@ pub enum JobCommand {
     Get {
         /// Durable CodeJob identifier.
         job_id: i64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CampaignCommand {
+    /// Publish one immutable Goal and its Task proposals.
+    ///
+    /// The proposals file contains a JSON array. Each entry names `key`,
+    /// `repository_id`, `base_sha`, optional `acceptance` items, optional
+    /// `merge` authority, and optional `depends_on` proposal keys.
+    Publish {
+        /// Durable repository identifier that anchors the Goal.
+        #[arg(long)]
+        repository: i64,
+        /// Full lowercase commit in the anchoring repository.
+        #[arg(long)]
+        anchor: String,
+        /// Immutable Goal statement.
+        #[arg(long)]
+        goal: String,
+        /// JSON array of Task proposals.
+        #[arg(long, value_name = "PATH")]
+        proposals: PathBuf,
+    },
+    /// Show one published Campaign and its current proposal states.
+    Get {
+        /// Durable Campaign identifier.
+        campaign_id: i64,
     },
 }
 
@@ -329,6 +362,47 @@ async fn execute(cli: &Cli) -> Result<()> {
         },
         Command::Job { command } => match command {
             JobCommand::Get { job_id } => (Method::GET, format!("/jobs/{job_id}"), None),
+        },
+        Command::Campaign { command } => match command {
+            CampaignCommand::Publish {
+                repository,
+                anchor,
+                goal,
+                proposals,
+            } => {
+                let proposals_path = proposals;
+                let text = fs::read_to_string(proposals_path.as_path()).map_err(|error| {
+                    Error::invalid(format!(
+                        "cannot read proposals file {}: {error}",
+                        proposals_path.display()
+                    ))
+                })?;
+                let proposals: Value = serde_json::from_str(&text).map_err(|error| {
+                    Error::invalid(format!(
+                        "proposals file {} must contain a JSON array: {error}",
+                        proposals_path.display()
+                    ))
+                })?;
+                if !proposals.is_array() {
+                    return Err(Error::invalid(format!(
+                        "proposals file {} must contain a JSON array",
+                        proposals_path.display()
+                    )));
+                }
+                (
+                    Method::POST,
+                    "/campaigns".to_owned(),
+                    Some(json!({
+                        "repository_id": repository,
+                        "anchor_sha": anchor,
+                        "goal": goal,
+                        "proposals": proposals,
+                    })),
+                )
+            }
+            CampaignCommand::Get { campaign_id } => {
+                (Method::GET, format!("/campaigns/{campaign_id}"), None)
+            }
         },
     };
 
