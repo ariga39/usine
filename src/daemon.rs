@@ -223,6 +223,7 @@ fn router(state: AppState) -> Router {
         .route("/campaigns/{id}/checkpoint", post(checkpoint_campaign))
         .route("/campaigns/{id}/assess", post(assess_campaign))
         .route("/campaigns/{id}/proposals", post(propose_campaign))
+        .route("/campaigns/{id}/abandon", post(abandon_campaign))
         .with_state(state)
 }
 
@@ -440,6 +441,13 @@ async fn propose_campaign(
     let campaign = campaign::propose(&state.engine, id, proposals).await?;
     state.coordinator.wake();
     Ok(Json(campaign))
+}
+
+async fn abandon_campaign(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<Campaign>, Error> {
+    Ok(Json(state.coordinator.abandon_campaign(id).await?))
 }
 
 impl IntoResponse for Error {

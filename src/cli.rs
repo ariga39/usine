@@ -242,6 +242,11 @@ pub enum CampaignCommand {
         #[arg(long, value_name = "PATH")]
         proposals: PathBuf,
     },
+    /// Abandon one published Campaign, cancelling its active Tasks.
+    Abandon {
+        /// Durable Campaign identifier.
+        campaign_id: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -475,6 +480,11 @@ async fn execute(cli: &Cli) -> Result<()> {
                 Some(json!({
                     "proposals": read_proposals_array(proposals)?,
                 })),
+            ),
+            CampaignCommand::Abandon { campaign_id } => (
+                Method::POST,
+                format!("/campaigns/{campaign_id}/abandon"),
+                None,
             ),
         },
     };

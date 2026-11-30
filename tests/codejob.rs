@@ -2261,6 +2261,131 @@ fn cancels_active_implementation_and_advances_the_queue() {
 }
 
 #[test]
+fn abandoning_a_campaign_removes_its_active_vm_and_blocks_dependent_work() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let proposals = write_proposals(
+        temporary.path(),
+        "abandon.json",
+        json!([
+            {
+                "key": "root",
+                "repository_id": repository_id,
+                "base_sha": base_sha,
+            },
+            {
+                "key": "child",
+                "repository_id": repository_id,
+                "base_sha": base_sha,
+                "depends_on": ["root"],
+            },
+            {
+                "key": "other",
+                "repository_id": repository_id,
+                "base_sha": base_sha,
+            },
+        ]),
+    );
+    let campaign = run_json(
+        &state,
+        &[
+            "campaign",
+            "publish",
+            "--repository",
+            &repository_id.to_string(),
+            "--anchor",
+            &base_sha,
+            "--goal",
+            "abandon an active campaign",
+            "--proposals",
+            proposals.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    let campaign_id = campaign["id"].as_i64().expect("campaign id");
+    let root = wait_for_campaign_proposal(
+        &state,
+        campaign_id,
+        "root",
+        |proposal| proposal["task_id"].is_number(),
+        Duration::from_secs(10),
+    );
+    let root_task = root["task_id"].as_i64().expect("root task id");
+    let other = wait_for_campaign_proposal(
+        &state,
+        campaign_id,
+        "other",
+        |proposal| proposal["task_id"].is_number(),
+        Duration::from_secs(10),
+    );
+    let other_task = other["task_id"].as_i64().expect("other task id");
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    let job = job_get(&state, &json!({ "id": 1 }));
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+
+    let abandoned = run_json(&state, &["campaign", "abandon", &campaign_id.to_string()]);
+    assert_eq!(abandoned["status"], json!("abandoned"));
+    assert_eq!(abandoned["proposals"][0]["task_status"], json!("cancelled"));
+    assert!(
+        abandoned["proposals"][1]["task_id"].is_null(),
+        "abandonment must not release dependent work"
+    );
+    assert_eq!(abandoned["proposals"][2]["task_status"], json!("cancelled"));
+    let job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(job["status"], json!("cancelled"), "{job}");
+    assert_eq!(job["cleanup_pending"], json!(false), "{job}");
+    assert_eq!(
+        fake.calls(),
+        vec![format!("run {implementer}"), format!("rm {implementer}")],
+        "abandonment must remove only the active implementer VM"
+    );
+    assert!(
+        !fake.log_text().contains(&format!("run {verifier}")),
+        "verification must not start after abandonment"
+    );
+
+    let run = failure(&state, &["task", "run", &root_task.to_string()]);
+    assert!(run.contains("cancelled"), "{run}");
+    let checkpoint = failure(
+        &state,
+        &["campaign", "checkpoint", &campaign_id.to_string()],
+    );
+    assert!(checkpoint.contains("abandoned"), "{checkpoint}");
+    assert_eq!(
+        task_get(&state, &json!({ "id": root_task }))["status"],
+        json!("cancelled")
+    );
+    assert_eq!(
+        task_get(&state, &json!({ "id": other_task }))["status"],
+        json!("cancelled"),
+        "queued campaign work must not start after abandonment"
+    );
+
+    assert!(daemon.shutdown().success());
+    let calls = fake.calls();
+    let daemon = Daemon::start(&state, &fake);
+    let persisted = campaign_get(&state, campaign_id);
+    assert_eq!(persisted["status"], json!("abandoned"));
+    assert!(persisted["proposals"][1]["task_id"].is_null());
+    assert_eq!(
+        fake.calls(),
+        calls,
+        "a restarted daemon must not resume abandoned campaign work"
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
 fn cancels_active_verification_and_advances_the_queue() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());

@@ -352,6 +352,9 @@ pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
 /// the decision is level-triggered over durable Task status.
 /// Whether this exact proposal is ready to release, independent of its rank.
 pub fn campaign_task_ready(campaign: &Campaign, campaign_task_id: i64) -> bool {
+    if campaign.status != CampaignStatus::Published {
+        return false;
+    }
     campaign
         .proposals
         .iter()

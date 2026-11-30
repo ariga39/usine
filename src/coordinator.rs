@@ -165,6 +165,33 @@ impl Coordinator {
             .with(|connection| store::get_task(connection, task_id))
     }
 
+    /// Abandon one Campaign and stop every active member Task before returning.
+    ///
+    /// Abandonment is committed before any VM cleanup starts, so a waiting CLI
+    /// call observes the terminal status immediately and no new work can begin.
+    /// The call then cancels each active run and waits for its exact VM removal.
+    pub async fn abandon_campaign(&self, campaign_id: i64) -> Result<crate::store::Campaign> {
+        let campaign = self
+            .engine
+            .with(|connection| store::abandon_campaign(connection, campaign_id))?;
+        for task_id in campaign
+            .proposals
+            .iter()
+            .filter(|proposal| proposal.task_status == Some(TaskStatus::Cancelled))
+            .filter_map(|proposal| proposal.task_id)
+        {
+            if let Some(run) = self.active_run(task_id) {
+                run.cancel.cancel();
+                run.finished.cancelled().await;
+            }
+            if let Err(error) = self.engine.release_delivery_ownership(task_id) {
+                eprintln!("usine: cannot release delivery ownership for task {task_id}: {error}");
+            }
+        }
+        self.wake();
+        Ok(campaign)
+    }
+
     /// Run one Task for `usine task run`, waiting for an active automatic run
     /// or executing it immediately when the reconciler has not claimed it.
     pub async fn run_task(&self, task_id: i64) -> Result<RunOutcome> {
