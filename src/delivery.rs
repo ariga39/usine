@@ -180,34 +180,48 @@ impl DeliveryRuntime {
             .await?
         {
             Some(pull) => pull,
-            None => match client
-                .create_pull_request(
-                    &settings.owner,
-                    &settings.name,
-                    branch,
-                    &settings.base_branch,
-                    &format!("Usine task {}", task.id),
-                )
-                .await
-            {
-                Ok(pull) => pull,
-                Err(error) => {
-                    // A concurrent retry may have created the pull request
-                    // between our listing and creation; converge on it.
-                    match client
-                        .find_open_pull_request(
-                            &settings.owner,
-                            &settings.name,
-                            branch,
-                            &settings.base_branch,
-                        )
-                        .await?
-                    {
-                        Some(pull) => pull,
-                        None => return Err(error),
+            None => {
+                if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
+                    return Err(interrupted_error(control));
+                }
+                let abandoned = self
+                    .engine
+                    .with(|connection| store::task_in_abandoned_campaign(connection, task.id))?;
+                if abandoned {
+                    return Err(Error::conflict(format!(
+                        "task {} was abandoned before publication",
+                        task.id
+                    )));
+                }
+                match client
+                    .create_pull_request(
+                        &settings.owner,
+                        &settings.name,
+                        branch,
+                        &settings.base_branch,
+                        &format!("Usine task {}", task.id),
+                    )
+                    .await
+                {
+                    Ok(pull) => pull,
+                    Err(error) => {
+                        // A concurrent retry may have created the pull request
+                        // between our listing and creation; converge on it.
+                        match client
+                            .find_open_pull_request(
+                                &settings.owner,
+                                &settings.name,
+                                branch,
+                                &settings.base_branch,
+                            )
+                            .await?
+                        {
+                            Some(pull) => pull,
+                            None => return Err(error),
+                        }
                     }
                 }
-            },
+            }
         };
         // The successful non-force push moved the task branch to the expected
         // commit, so the same open pull request now heads that exact commit.
@@ -1441,6 +1455,7 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use tokio::net::TcpListener;
+    use tokio::sync::Notify;
 
     use super::{DeliveryRuntime, WakeRun, run_wake_command};
     use crate::codejob::{Engine, RunControl};
@@ -1463,9 +1478,16 @@ mod tests {
         merge_5xx_after_success: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
         merges: Arc<Mutex<Vec<Value>>>,
+        hold_pull_search: Arc<AtomicBool>,
+        pull_search_started: Arc<Notify>,
+        pull_search_release: Arc<Notify>,
     }
 
     async fn list_pulls(State(state): State<FakeGitHub>) -> Json<Value> {
+        if state.hold_pull_search.load(Ordering::SeqCst) {
+            state.pull_search_started.notify_one();
+            state.pull_search_release.notified().await;
+        }
         Json(Value::Array(state.pulls.lock().expect("pulls").clone()))
     }
 
@@ -1613,6 +1635,9 @@ mod tests {
         merge_5xx_after_success: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
         merges: Arc<Mutex<Vec<Value>>>,
+        hold_pull_search: Arc<AtomicBool>,
+        pull_search_started: Arc<Notify>,
+        pull_search_release: Arc<Notify>,
         runtime: DeliveryRuntime,
         task_id: i64,
         candidate: String,
@@ -1708,6 +1733,9 @@ mod tests {
                 merge_5xx_after_success: Arc::new(AtomicBool::new(false)),
                 creates: Arc::new(AtomicUsize::new(0)),
                 merges: Arc::new(Mutex::new(Vec::new())),
+                hold_pull_search: Arc::new(AtomicBool::new(false)),
+                pull_search_started: Arc::new(Notify::new()),
+                pull_search_release: Arc::new(Notify::new()),
             };
             let router = Router::new()
                 .route("/repos/o/r/pulls", get(list_pulls).post(create_pull))
@@ -1746,6 +1774,9 @@ mod tests {
                 merge_5xx_after_success: fake.merge_5xx_after_success,
                 creates: fake.creates,
                 merges: fake.merges,
+                hold_pull_search: fake.hold_pull_search,
+                pull_search_started: fake.pull_search_started,
+                pull_search_release: fake.pull_search_release,
                 runtime,
                 task_id: task.id,
                 candidate,
@@ -2163,6 +2194,87 @@ mod tests {
                 })
                 .expect("dispatch"),
             "verified merge clears the dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn abandonment_during_pull_request_search_prevents_creation() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let campaign = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                let campaign = store::publish_campaign(
+                    connection,
+                    &store::NewCampaign {
+                        repository_id: task.repository_id,
+                        anchor_sha: task.base_sha.clone(),
+                        goal: "abandon during publication".to_owned(),
+                        proposals: vec![store::NewCampaignTask {
+                            key: "only".to_owned(),
+                            repository_id: task.repository_id,
+                            base_sha: task.base_sha.clone(),
+                            acceptance: Vec::new(),
+                            authorization: TaskAuthorization { merge: false },
+                            dependencies: Vec::new(),
+                            resolves: None,
+                        }],
+                    },
+                )?;
+                connection.execute(
+                    "UPDATE campaign_tasks SET task_id = ?1 WHERE campaign_id = ?2",
+                    rusqlite::params![task.id, campaign.id],
+                )?;
+                Ok(campaign)
+            })
+            .expect("campaign");
+
+        fixture.hold_pull_search.store(true, Ordering::SeqCst);
+        let publish = fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control);
+        tokio::pin!(publish);
+        tokio::select! {
+            result = &mut publish => {
+                panic!("publication finished before the remote pull request search: {result:?}")
+            }
+            _ = fixture.pull_search_started.notified() => {}
+        }
+
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::abandon_campaign(connection, campaign.id))
+            .expect("abandon campaign");
+        fixture.pull_search_release.notify_one();
+        let error = publish
+            .await
+            .expect_err("abandoned publication must stop")
+            .to_string();
+        assert!(error.contains("abandoned"), "{error}");
+        assert_eq!(
+            fixture.creates.load(Ordering::SeqCst),
+            0,
+            "abandonment must prevent creating a pull request"
+        );
+        assert!(
+            fixture.remote.lock().expect("pulls").is_empty(),
+            "no pull request may be recorded after abandonment"
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| store::get_task(connection, fixture.task_id))
+                .expect("task")
+                .status,
+            TaskStatus::Cancelled
         );
     }
 
