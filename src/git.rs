@@ -555,8 +555,8 @@ pub async fn delete_ref(common_dir: &str, reference: &str) -> Result<()> {
     update_ref(common_dir, reference, None).await
 }
 
-/// Return whether `ancestor` is a strict ancestor of `descendant`.
-pub async fn is_strict_ancestor(
+/// Return whether `ancestor` is an ancestor of `descendant`, including equality.
+pub async fn is_ancestor(
     common_dir: &str,
     ancestor: &str,
     descendant: &str,
@@ -575,12 +575,26 @@ pub async fn is_strict_ancestor(
         ControlledGit::Finished(output) => output,
     };
     match output.status.code() {
-        Some(0) => Ok(Some(ancestor != descendant)),
+        Some(0) => Ok(Some(true)),
         Some(1) => Ok(Some(false)),
         _ => Err(Error::internal(format!(
             "cannot inspect candidate ancestry: {}",
             controlled_stderr(&output)
         ))),
+    }
+}
+
+/// Return whether `ancestor` is a strict ancestor of `descendant`.
+pub async fn is_strict_ancestor(
+    common_dir: &str,
+    ancestor: &str,
+    descendant: &str,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<bool>> {
+    match is_ancestor(common_dir, ancestor, descendant, cancel, shutdown).await? {
+        Some(true) => Ok(Some(ancestor != descendant)),
+        result => Ok(result),
     }
 }
 
@@ -741,6 +755,95 @@ pub async fn push_candidate(
     }
 }
 
+/// Fetch one remote branch into a private local ref without writing `FETCH_HEAD`.
+///
+/// The token reaches Git only through a process environment configuration
+/// header, never through argv or the repository's Git configuration. The
+/// private destination ref is namespaced by the caller.
+pub async fn fetch_branch(
+    common_dir: &str,
+    remote_url: &str,
+    branch: &str,
+    destination: &str,
+    token: Option<&str>,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<()>> {
+    if cancel.is_cancelled() || shutdown.is_cancelled() {
+        return Ok(None);
+    }
+    let refspec = format!("+refs/heads/{branch}:{destination}");
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(common_dir)
+        .args([
+            "fetch",
+            "--no-write-fetch-head",
+            "--no-tags",
+            "--no-recurse-submodules",
+            remote_url,
+            &refspec,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(token) = token.filter(|token| !token.is_empty()) {
+        use base64::Engine;
+        let credentials =
+            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+        let header_key = format!("http.{remote_url}.extraHeader");
+        command
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", header_key)
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Basic {credentials}"),
+            );
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| Error::internal(format!("cannot run git fetch: {error}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::internal("git fetch has no captured stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::internal("git fetch has no captured stderr"))?;
+    let captured = async move {
+        let (stdout, stderr, status) = tokio::join!(
+            capture_bounded(stdout, MAX_DIAGNOSTIC_BYTES),
+            capture_bounded(stderr, MAX_DIAGNOSTIC_BYTES),
+            child.wait(),
+        );
+        let (_stdout, _) =
+            stdout.map_err(|error| Error::internal(format!("cannot run git fetch: {error}")))?;
+        let (stderr, _) =
+            stderr.map_err(|error| Error::internal(format!("cannot run git fetch: {error}")))?;
+        let status =
+            status.map_err(|error| Error::internal(format!("cannot run git fetch: {error}")))?;
+        Ok::<_, Error>((status, stderr))
+    };
+    tokio::pin!(captured);
+    let (status, stderr) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(None),
+        _ = shutdown.cancelled() => return Ok(None),
+        result = &mut captured => result?,
+    };
+    if status.success() {
+        return Ok(Some(()));
+    }
+    let message = String::from_utf8_lossy(&stderr).trim().to_owned();
+    Err(Error::unavailable(format!(
+        "cannot fetch authorized branch {branch} from {remote_url}: {message}"
+    )))
+}
+
 async fn git(common_dir: &str, arguments: &[&str]) -> Result<Output> {
     Command::new("git")
         .arg("-C")
@@ -781,7 +884,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
-    use super::push_candidate;
+    use super::{fetch_branch, push_candidate, rev_parse};
 
     fn git(path: &Path, arguments: &[&str]) -> String {
         let output = Command::new("git")
@@ -893,5 +996,55 @@ mod tests {
             .expect("push")
             .expect("push completed");
         }
+    }
+
+    #[tokio::test]
+    async fn fetches_an_authorized_branch_without_writing_fetch_head() {
+        let temporary = TempDir::new().expect("temp");
+        let remote = temporary.path().join("remote.git");
+        std::fs::create_dir_all(&remote).expect("remote directory");
+        git(&remote, &["init", "-q", "--bare"]);
+        let repository = temporary.path().join("repository");
+        let first = init_repository(&repository);
+        push_candidate(
+            repository.to_str().expect("path"),
+            remote.to_str().expect("path"),
+            &first,
+            "main",
+            None,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("push")
+        .expect("push completed");
+
+        let fetch_head = repository.join(".git").join("FETCH_HEAD");
+        std::fs::write(&fetch_head, b"preserve me\n").expect("fetch head");
+        fetch_branch(
+            repository.to_str().expect("path"),
+            remote.to_str().expect("path"),
+            "main",
+            "refs/usine/test/fetched",
+            None,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("fetch")
+        .expect("fetch completed");
+        assert_eq!(
+            std::fs::read(&fetch_head).expect("fetch head remains"),
+            b"preserve me\n"
+        );
+        assert_eq!(
+            rev_parse(
+                repository.to_str().expect("path"),
+                "refs/usine/test/fetched"
+            )
+            .await
+            .expect("fetched ref"),
+            first
+        );
     }
 }

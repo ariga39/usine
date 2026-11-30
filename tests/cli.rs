@@ -10,7 +10,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use usine::store::{self, CodeJobStatus, DATABASE_FILE, TaskStatus};
+use usine::store::{self, CodeJobStatus, DATABASE_FILE, DeliverySettings, TaskStatus};
 
 const USINE: &str = env!("CARGO_BIN_EXE_usine");
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -200,6 +200,17 @@ fn git(path: &Path, arguments: &[&str]) {
     );
 }
 
+fn git_succeeds(path: &Path, arguments: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(arguments)
+        .output()
+        .expect("run git")
+        .status
+        .success()
+}
+
 fn init_repository(path: &Path) {
     fs::create_dir_all(path).expect("repository directory");
     git(path, &["init", "-q"]);
@@ -256,6 +267,20 @@ fn wait_for_campaign(state: &Path, campaign_id: &str, predicate: impl Fn(&Value)
                 "campaign {campaign_id} did not reach the expected state:\n{}",
                 serde_json::to_string_pretty(&campaign).expect("campaign JSON")
             );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_log(daemon: &Daemon, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = daemon.log_text();
+        if log.contains(needle) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("daemon log did not contain {needle:?}:\n{log}");
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -1084,16 +1109,74 @@ fn publishes_campaign_goals_and_verifies_the_host_anchor() {
 
 #[test]
 fn releases_campaign_dependents_from_exact_predecessor_states() {
-    const CANDIDATE: &str = "2222222222222222222222222222222222222222";
-
     let temporary = TempDir::new().expect("temp directory");
     let state = state_directory(&temporary);
     let first_path = temporary.path().join("first");
     let second_path = temporary.path().join("second");
+    let first_remote = temporary.path().join("first.git");
     init_repository(&first_path);
     init_repository(&second_path);
-    let first_sha = revision(&first_path);
+    let first_base = revision(&first_path);
     let second_sha = revision(&second_path);
+    fs::create_dir_all(&first_remote).expect("remote directory");
+    git(&first_remote, &["init", "-q", "--bare"]);
+    let first_remote_text = first_remote.to_str().expect("UTF-8 remote path");
+    git(&first_path, &["remote", "add", "origin", first_remote_text]);
+    git(
+        &first_path,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    git(&first_path, &["checkout", "-q", "-b", "predecessor"]);
+    fs::write(first_path.join("predecessor.txt"), "predecessor work\n").expect("predecessor file");
+    git(&first_path, &["add", "."]);
+    git(
+        &first_path,
+        &[
+            "-c",
+            "user.name=Usine Test",
+            "-c",
+            "user.email=usine@example.invalid",
+            "commit",
+            "-qm",
+            "predecessor work",
+        ],
+    );
+    let candidate = revision(&first_path);
+    git(&first_path, &["checkout", "-q", "-"]);
+    git(
+        &first_path,
+        &[
+            "-c",
+            "user.name=Usine Test",
+            "-c",
+            "user.email=usine@example.invalid",
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge predecessor",
+            "predecessor",
+        ],
+    );
+    let integrated = revision(&first_path);
+    git(
+        &first_path,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    git(
+        &first_path,
+        &[
+            "config",
+            &format!("url.{first_remote_text}.insteadOf"),
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+    assert!(
+        !git_succeeds(
+            &first_path,
+            &["cat-file", "-e", &format!("{first_base}:predecessor.txt")]
+        ),
+        "the publication base must not contain the predecessor file"
+    );
 
     let daemon = Daemon::start(&state);
     let first = run_json(
@@ -1140,19 +1223,20 @@ fn releases_campaign_dependents_from_exact_predecessor_states() {
             {
                 "key": "same_root",
                 "repository_id": first_id,
-                "base_sha": first_sha,
+                "base_sha": first_base,
                 "merge": true,
             },
             {
                 "key": "same_child",
                 "repository_id": first_id,
-                "base_sha": first_sha,
+                "base_sha": first_base,
+                "merge": true,
                 "depends_on": ["same_root"],
             },
             {
                 "key": "cross_root",
                 "repository_id": first_id,
-                "base_sha": first_sha,
+                "base_sha": first_base,
             },
             {
                 "key": "cross_child",
@@ -1170,7 +1254,7 @@ fn releases_campaign_dependents_from_exact_predecessor_states() {
             "--repository",
             &first_id.to_string(),
             "--anchor",
-            &first_sha,
+            &first_base,
             "--goal",
             "release the campaign DAG",
             "--proposals",
@@ -1206,14 +1290,14 @@ fn releases_campaign_dependents_from_exact_predecessor_states() {
     let same_root = root_task("same_root");
     let cross_root = root_task("cross_root");
     for (task_id, merged) in [(same_root, true), (cross_root, false)] {
-        let job = store::start_code_job(&mut connection, first_id, task_id, &first_sha, "test")
+        let job = store::start_code_job(&mut connection, first_id, task_id, &first_base, "test")
             .expect("code job");
-        store::record_code_job_candidate(&mut connection, job.id, CANDIDATE).expect("candidate");
+        store::record_code_job_candidate(&mut connection, job.id, &candidate).expect("candidate");
         store::finish_code_job(
             &mut connection,
             job.id,
             CodeJobStatus::Succeeded,
-            Some(CANDIDATE),
+            Some(&candidate),
             &[],
             None,
             false,
@@ -1264,5 +1348,207 @@ fn releases_campaign_dependents_from_exact_predecessor_states() {
     assert_eq!(proposal("same_child")["task_status"], "admitted");
     assert_eq!(proposal("cross_child")["task_status"], "admitted");
     assert_eq!(proposal("cross_child")["repository_id"], json!(second_id));
+    assert_eq!(
+        proposal("same_child")["base_sha"],
+        first_base,
+        "the immutable proposal keeps its publication base"
+    );
+    let same_child_id = proposal("same_child")["task_id"]
+        .as_i64()
+        .expect("same child task id")
+        .to_string();
+    let same_child = run_json(&state, &["task", "get", &same_child_id]);
+    assert_eq!(
+        same_child["base_sha"], integrated,
+        "the admitted Task starts from the integrated authorized base"
+    );
+    assert_eq!(
+        same_child["authorization"]["merge"], true,
+        "the released Task keeps the proposal's merge authority"
+    );
+    assert!(
+        git_succeeds(
+            &first_path,
+            &["cat-file", "-e", &format!("{integrated}:predecessor.txt")]
+        ),
+        "the integrated base must contain the predecessor file"
+    );
+    let cross_child_id = proposal("cross_child")["task_id"]
+        .as_i64()
+        .expect("cross child task id")
+        .to_string();
+    let cross_child = run_json(&state, &["task", "get", &cross_child_id]);
+    assert_eq!(
+        cross_child["base_sha"], second_sha,
+        "cross-repository predecessors do not change the dependent base"
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn refuses_campaign_release_without_a_verified_authorized_base() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    let remote_path = temporary.path().join("remote.git");
+    init_repository(&repository_path);
+    let base = revision(&repository_path);
+    fs::create_dir_all(&remote_path).expect("remote directory");
+    git(&remote_path, &["init", "-q", "--bare"]);
+    let remote_text = remote_path.to_str().expect("UTF-8 remote path");
+    git(&repository_path, &["remote", "add", "origin", remote_text]);
+    git(
+        &repository_path,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    git(
+        &repository_path,
+        &[
+            "config",
+            &format!("url.{remote_text}.insteadOf"),
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    let settings = DeliverySettings {
+        owner: "acme".to_owned(),
+        name: "widgets".to_owned(),
+        base_branch: "main".to_owned(),
+        trusted_reviewers: vec!["compte-rendu".to_owned()],
+        checks: vec!["compte-rendu".to_owned()],
+        wake_command: None,
+    };
+    {
+        let mut connection = store::open(&state).expect("database");
+        store::set_delivery_settings(&mut connection, repository_id, &settings)
+            .expect("delivery settings");
+    }
+    let proposals = write_proposals(
+        temporary.path(),
+        "unverified.json",
+        json!([
+            {
+                "key": "root",
+                "repository_id": repository_id,
+                "base_sha": base,
+                "merge": true,
+            },
+            {
+                "key": "child",
+                "repository_id": repository_id,
+                "base_sha": base,
+                "depends_on": ["root"],
+            },
+        ]),
+    );
+    let campaign = run_json(
+        &state,
+        &[
+            "campaign",
+            "publish",
+            "--repository",
+            &repository_id.to_string(),
+            "--anchor",
+            &base,
+            "--goal",
+            "refuse an unverified integrated base",
+            "--proposals",
+            proposals.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    let campaign_id_value = campaign["id"].as_i64().expect("campaign id");
+    let campaign_id = campaign_id_value.to_string();
+    let roots = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["proposals"][0]["task_id"].is_number()
+    });
+    let root_task = roots["proposals"][0]["task_id"]
+        .as_i64()
+        .expect("root task id");
+    assert!(daemon.shutdown().success());
+
+    git(&repository_path, &["checkout", "-q", "-b", "unverified"]);
+    fs::write(
+        repository_path.join("unverified.txt"),
+        "not merged on the authorized branch\n",
+    )
+    .expect("unverified file");
+    git(&repository_path, &["add", "."]);
+    git(
+        &repository_path,
+        &[
+            "-c",
+            "user.name=Usine Test",
+            "-c",
+            "user.email=usine@example.invalid",
+            "commit",
+            "-qm",
+            "unverified candidate",
+        ],
+    );
+    let unverified = revision(&repository_path);
+    assert!(!git_succeeds(
+        &repository_path,
+        &["cat-file", "-e", &format!("{base}:unverified.txt")]
+    ));
+    {
+        let mut connection = store::open(&state).expect("database");
+        let job = store::start_code_job(&mut connection, repository_id, root_task, &base, "test")
+            .expect("code job");
+        store::record_code_job_candidate(&mut connection, job.id, &unverified).expect("candidate");
+        store::finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(&unverified),
+            &[],
+            None,
+            false,
+        )
+        .expect("finish code job");
+        store::mark_task_merged(&mut connection, root_task).expect("merged");
+    }
+
+    let daemon = Daemon::start(&state);
+    wait_for_log(&daemon, "does not contain merged predecessor");
+    let campaign = run_json(&state, &["campaign", "get", &campaign_id]);
+    assert!(
+        campaign["proposals"][1]["task_id"].is_null(),
+        "an unverified authorized base must not admit the dependent"
+    );
+    assert!(
+        campaign["proposals"][1]["base_sha"] == base,
+        "the immutable proposal base is preserved"
+    );
+    assert!(daemon.shutdown().success());
+
+    let mut connection = store::open(&state).expect("database");
+    store::set_delivery_settings(
+        &mut connection,
+        repository_id,
+        &DeliverySettings {
+            base_branch: "missing".to_owned(),
+            ..settings
+        },
+    )
+    .expect("missing delivery branch");
+    drop(connection);
+
+    let daemon = Daemon::start(&state);
+    wait_for_log(&daemon, "cannot fetch authorized branch missing");
+    let campaign = run_json(&state, &["campaign", "get", &campaign_id]);
+    assert!(
+        campaign["proposals"][1]["task_id"].is_null(),
+        "a missing authorized branch must not admit the dependent"
+    );
     assert!(daemon.shutdown().success());
 }

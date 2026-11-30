@@ -6,6 +6,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::campaign;
 use crate::codejob::{CodeJobRequest, Engine, PreparedRun, RunControl, RunOutcome};
 use crate::delivery::DeliveryRuntime;
 use crate::error::{Error, Result};
@@ -265,11 +266,12 @@ impl Coordinator {
                 return Ok(());
             }
             if let Some(campaign_task_id) = reconcile::decide_campaign(&campaign) {
-                let released = self.engine.with(|connection| {
-                    store::release_campaign_task(connection, campaign_task_id)
-                })?;
-                if released.is_some() {
-                    self.wake();
+                match campaign::release(&self.engine, campaign_task_id, &self.shutdown).await {
+                    Ok(Some(_)) => self.wake(),
+                    Ok(None) => {}
+                    Err(error) => {
+                        eprintln!("usine: cannot release campaign task {campaign_task_id}: {error}")
+                    }
                 }
             }
         }
