@@ -33,6 +33,7 @@ const TASK_BRANCH_PREFIX: &str = "usine";
 const MAX_REPAIR_COMMENTS: usize = 50;
 const MAX_REPAIR_COMMENT_LENGTH: usize = 4096;
 const MAX_REPAIR_FEEDBACK_LENGTH: usize = 32 * 1024;
+const MAX_CAMPAIGN_ASSESSMENT_SUMMARY: usize = 32 * 1024;
 const MAX_NOTIFY_CHECK_OUTPUT: usize = 4096;
 const MAX_NOTIFY_LOCAL_CHECKS: usize = 50;
 
@@ -427,6 +428,7 @@ pub struct CampaignTask {
     pub task_candidate_sha: Option<String>,
     pub task_failure: Option<String>,
     pub delivery_configured: bool,
+    pub required_checks: Vec<String>,
     pub delivery: Option<CampaignDeliveryEvidence>,
     pub checks: Vec<CheckEvidence>,
     pub head_checks: Vec<NotifyHeadCheck>,
@@ -3374,7 +3376,11 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
         task_failure,
     ) in rows
     {
-        let delivery_configured = get_delivery_settings(connection, repository_id)?.is_some();
+        let delivery_settings = get_delivery_settings(connection, repository_id)?;
+        let delivery_configured = delivery_settings.is_some();
+        let required_checks = delivery_settings
+            .map(|settings| settings.checks)
+            .unwrap_or_default();
         let mut delivery = None;
         let mut checks = Vec::new();
         let mut head_checks = Vec::new();
@@ -3468,6 +3474,7 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
             task_candidate_sha,
             task_failure,
             delivery_configured,
+            required_checks,
             delivery,
             checks,
             head_checks,
@@ -4107,6 +4114,7 @@ pub fn record_campaign_assessment(
     }
     let accepted = verdict == CampaignVerdict::Satisfied
         && crate::reconcile::campaign_evidence_satisfied(&campaign);
+    let summary = truncate_text(summary.to_owned(), MAX_CAMPAIGN_ASSESSMENT_SUMMARY);
     if let Err(error) = transaction.execute(
         "INSERT INTO campaign_assessments \
              (campaign_id, trigger, evidence_hash, verdict, summary, accepted, created_at_ms) \
