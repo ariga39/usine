@@ -272,7 +272,11 @@ impl Engine {
                 reviewed_sha,
                 review_id,
             } => {
-                if task.status != crate::store::TaskStatus::Checked || !task.delivery_pending {
+                if !matches!(
+                    task.status,
+                    crate::store::TaskStatus::Checked | crate::store::TaskStatus::AwaitingDecision
+                ) || !task.delivery_pending
+                {
                     return Err(Error::conflict(format!(
                         "task {task_id} is {} without pending delivery and cannot be repaired",
                         task.status.as_str()
