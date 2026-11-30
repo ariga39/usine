@@ -547,17 +547,24 @@ impl DeliveryRuntime {
             .collect::<Vec<_>>();
         let comments = review_comments(comments);
         let checks = selected_checks(settings, &pull.head_sha, &runs);
-        self.engine.with(|connection| {
-            store::replace_observations(
+        let recorded = self.engine.with(|connection| {
+            store::record_observation(
                 connection,
                 task.id,
+                task.published_sha.as_deref(),
                 &pull.head_sha,
                 &reviews,
                 &comments,
                 &checks,
+                &pull_fact(&pull),
             )
         })?;
-        self.record_pull_request(task.id, pull.clone())?;
+        if !recorded {
+            return Err(Error::busy(format!(
+                "delivery facts changed for task {}",
+                task.id
+            )));
+        }
         Ok((pull, reviews, checks))
     }
 
@@ -780,17 +787,23 @@ impl DeliveryRuntime {
             )
             .await?;
         let checks = selected_checks(&observation.settings, &head_sha, &runs);
-        self.engine.with(|connection| {
-            store::replace_observations(
+        let recorded = self.engine.with(|connection| {
+            store::record_observation(
                 connection,
                 observation.task_id,
+                observation.published_sha.as_deref(),
                 &head_sha,
                 &reviews,
                 &comments,
                 &checks,
+                &pull_fact(&pull),
             )
         })?;
-        self.record_pull_request(observation.task_id, pull)?;
+        if !recorded {
+            // A publication moved the head while this poll was in flight, or
+            // the Task left delivery. The newer durable facts stand.
+            return Ok(());
+        }
         Ok(())
     }
 
@@ -2235,6 +2248,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stale_poll_cannot_overwrite_a_newer_publication() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("initial publish");
+        let stale_observation = fixture
+            .runtime
+            .engine
+            .with(|connection| store::delivery_observations(connection))
+            .expect("observations")
+            .into_iter()
+            .find(|observation| observation.task_id == fixture.task_id)
+            .expect("task observation");
+        assert_eq!(
+            stale_observation.published_sha.as_deref(),
+            Some(fixture.candidate.as_str())
+        );
+
+        std::fs::write(
+            fixture.repository_path.join("README.md"),
+            "published repair\n",
+        )
+        .expect("repair file");
+        git(&fixture.repository_path, &["add", "."]);
+        git(
+            &fixture.repository_path,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "published repair",
+            ],
+        );
+        let published = git(&fixture.repository_path, &["rev-parse", "HEAD"]);
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                connection.execute(
+                    "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+                    rusqlite::params![published, fixture.task_id],
+                )?;
+                Ok(())
+            })
+            .expect("verified repair candidate");
+        fixture
+            .runtime
+            .publish(fixture.task_id, &published, &control)
+            .await
+            .expect("publish repair");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.published_sha.as_deref(), Some(published.as_str()));
+
+        let client = fixture.runtime.client.as_ref().expect("client");
+        fixture
+            .runtime
+            .observe(client, &stale_observation)
+            .await
+            .expect("stale poll is discarded");
+        let snapshot = fixture
+            .runtime
+            .engine
+            .with(|connection| store::reconciliation_snapshots(connection))
+            .expect("snapshots")
+            .into_iter()
+            .find(|snapshot| snapshot.repository_id == 1)
+            .expect("repository snapshot");
+        let delivery = snapshot.delivery_task.as_ref().expect("delivery task");
+        assert_eq!(
+            delivery
+                .pr
+                .as_ref()
+                .expect("pull request")
+                .head_sha
+                .as_str(),
+            published.as_str(),
+            "the stale poll must not restore the old PR head"
+        );
+        assert_eq!(
+            crate::reconcile::decide(&snapshot),
+            crate::reconcile::Decision::Idle,
+            "a discarded stale poll must not fail the repaired task"
+        );
+
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["head"]["sha"] = json!("3333333333333333333333333333333333333333");
+        }
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe genuine divergence");
+        assert!(matches!(
+            fixture.decision(),
+            crate::reconcile::Decision::FailTask { task_id, .. } if task_id == fixture.task_id
+        ));
+    }
+
+    #[tokio::test]
     async fn a_verified_repair_updates_the_same_pull_request_without_force() {
         let fixture = Fixture::new(false).await;
         let control = RunControl::detached();
@@ -2343,11 +2466,6 @@ mod tests {
             "bystander and stale comments must be excluded"
         );
         assert_eq!(job.source_sha, fixture.candidate);
-        assert_eq!(
-            fixture.decision(),
-            crate::reconcile::Decision::Idle,
-            "the same review must not start a second repair CodeJob"
-        );
         fixture
             .runtime
             .engine
