@@ -423,7 +423,11 @@ fn acceptance_index(index: usize) -> String {
 }
 
 async fn create_directory(path: &Path) -> Result<()> {
-    tokio::fs::create_dir_all(path)
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    builder.mode(0o700);
+    builder
+        .create(path)
         .await
         .map_err(|error| Error::internal(format!("cannot create {}: {error}", path.display())))
 }

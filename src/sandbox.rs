@@ -14,7 +14,7 @@ const EXCHANGE_GUEST_DIR: &str = "/usine/exchange";
 const WORK_GUEST_DIR: &str = "/usine/work";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOVAL_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_DIAGNOSTIC_BYTES: usize = 8192;
+pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 8192;
 
 /// Resolve the `msb` executable, allowing an explicit local override.
 pub fn executable() -> String {
@@ -171,7 +171,7 @@ pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
     }
 }
 
-async fn capture_bounded<R>(reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)>
+pub(crate) async fn capture_bounded<R>(reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
