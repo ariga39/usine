@@ -151,13 +151,26 @@ pub fn campaign_evidence_satisfied(campaign: &Campaign) -> bool {
     if campaign.proposals.is_empty() {
         return false;
     }
-    campaign
+    let required_satisfied = campaign
         .proposals
         .iter()
         .filter(|proposal| !proposal.corrective || proposal.resolves.is_none())
         .all(|proposal| {
-            proposal_satisfied(proposal)
-                || (!proposal.corrective && resolved_by_satisfied_corrective(campaign, proposal))
+            proposal_satisfied(proposal) || resolved_by_satisfied_corrective(campaign, proposal)
+        });
+    if !required_satisfied {
+        return false;
+    }
+    campaign
+        .proposals
+        .iter()
+        .filter(|proposal| proposal.corrective && proposal.resolves.is_some())
+        .all(|attempt| {
+            proposal_satisfied(attempt)
+                || matches!(
+                    attempt.task_status,
+                    Some(TaskStatus::Failed | TaskStatus::Cancelled)
+                )
         })
 }
 
@@ -342,25 +355,23 @@ fn proposal_ready(campaign: &Campaign, proposal: &crate::store::CampaignTask) ->
     true
 }
 
-/// Every delivered proposal that can stand in for one dependency key.
+/// Every delivered proposal that can stand in for one required dependency key.
 ///
-/// A failed original stays in the immutable history. Its verified corrective
-/// attempts stand in only after delivery, and only when they satisfy the
-/// dependent's own rule: a same-repository predecessor must be merged while a
-/// cross-repository predecessor may be `reviewed_pr`.
+/// A failed or cancelled required proposal stays in the immutable history. Its
+/// verified replacement attempts stand in only after delivery, and only when
+/// they satisfy the dependent's own rule: a same-repository predecessor must be
+/// merged while a cross-repository predecessor may be `reviewed_pr`.
 pub(crate) fn campaign_effective_predecessors<'a>(
     campaign: &'a Campaign,
     key: &str,
     dependent_repository_id: i64,
 ) -> Vec<&'a crate::store::CampaignTask> {
-    let Some(original) = campaign
-        .proposals
-        .iter()
-        .find(|candidate| !candidate.corrective && candidate.key == key)
-    else {
+    let Some(required) = campaign.proposals.iter().find(|candidate| {
+        candidate.key == key && (!candidate.corrective || candidate.resolves.is_none())
+    }) else {
         return Vec::new();
     };
-    std::iter::once(original)
+    std::iter::once(required)
         .chain(
             campaign.proposals.iter().filter(|candidate| {
                 candidate.corrective && candidate.resolves.as_deref() == Some(key)
