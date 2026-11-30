@@ -194,12 +194,18 @@ pub(crate) fn decide_delivery(
         };
     }
 
-    // A decision is bound to its exact `(sha, review_id)` and only applies
-    // while that trusted review remains an effective `COMMENTED` fact. A newer
-    // unresolved `CHANGES_REQUESTED` was handled above and therefore always
-    // takes precedence over an earlier `merge` decision.
-    if let Some(decision) =
-        applicable_decision(snapshot, &candidate_sha, &settings.trusted_reviewers)
+    // A decision is bound to its exact `(sha, review_id)` and only applies to
+    // the newest trusted `COMMENTED` review on the head. A newer unresolved
+    // `CHANGES_REQUESTED` was handled above and therefore always takes
+    // precedence over an earlier `merge` decision.
+    let Some(trigger) = latest_commented(reviews.iter().copied(), &settings.trusted_reviewers)
+    else {
+        return Decision::Idle;
+    };
+    if let Some(decision) = snapshot
+        .decisions
+        .iter()
+        .find(|decision| decision.sha == trigger.sha && decision.review_id == trigger.review_id)
     {
         return match decision.decision {
             TaskDecision::Repair => {
@@ -235,11 +241,6 @@ pub(crate) fn decide_delivery(
             }
         };
     }
-
-    let Some(trigger) = latest_commented(reviews.iter().copied(), &settings.trusted_reviewers)
-    else {
-        return Decision::Idle;
-    };
     match snapshot.notification(&trigger.sha, trigger.review_id) {
         None => Decision::StartNotifyJob {
             task_id,
@@ -259,32 +260,6 @@ pub(crate) fn decide_delivery(
             _ => Decision::Idle,
         },
     }
-}
-
-/// Select the latest recorded decision that still binds the exact head.
-fn applicable_decision<'a>(
-    snapshot: &'a DeliveryTaskSnapshot,
-    sha: &str,
-    trusted_reviewers: &[String],
-) -> Option<&'a crate::store::DecisionFact> {
-    snapshot
-        .decisions
-        .iter()
-        .filter(|decision| decision.sha == sha)
-        .filter(|decision| {
-            snapshot.reviews_for(sha).any(|review| {
-                review.review_id == decision.review_id
-                    && review.state == "COMMENTED"
-                    && trusted_reviewers
-                        .iter()
-                        .any(|trusted| trusted.eq_ignore_ascii_case(&review.author))
-            })
-        })
-        .max_by(|left, right| {
-            left.created_at_ms
-                .cmp(&right.created_at_ms)
-                .then_with(|| left.review_id.cmp(&right.review_id))
-        })
 }
 
 /// Select the newest trusted submitted `COMMENTED` review on the head.
@@ -1347,6 +1322,52 @@ mod tests {
                 review_id: 6,
             },
             "a newer unresolved CHANGES_REQUESTED must block the merge decision"
+        );
+    }
+
+    #[test]
+    fn a_newer_commented_review_requires_its_own_wakeup_and_decision() {
+        let mut snapshot = commented_snapshot();
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.decisions = vec![decision(5, crate::store::TaskDecision::Merge)];
+            delivery.notifications = vec![crate::store::NotifyAttempt {
+                sha: CANDIDATE.to_owned(),
+                review_id: 5,
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+            delivery.checks = vec![check(CANDIDATE, "completed", Some("success"))];
+            delivery.reviews.push(review_at(
+                6,
+                CANDIDATE,
+                "COMMENTED",
+                "compte-rendu",
+                Some("2026-01-02T00:00:00Z"),
+            ));
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                review_id: 6,
+            },
+            "a decision for an older review cannot clear a newer COMMENTED review"
+        );
+        snapshot
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .notifications
+            .push(crate::store::NotifyAttempt {
+                sha: CANDIDATE.to_owned(),
+                review_id: 6,
+                status: crate::store::CodeJobStatus::Succeeded,
+            });
+        assert_eq!(
+            decide(&snapshot),
+            Decision::Idle,
+            "the newer review still needs its own decision"
         );
     }
 
