@@ -170,9 +170,14 @@ pub fn selected_checks_pass(
     sha: &str,
 ) -> bool {
     settings.checks.iter().all(|name| {
-        snapshot
-            .checks_for(sha)
-            .any(|check| check.name == *name && check_passed(check))
+        let mut found = false;
+        for check in snapshot.checks_for(sha).filter(|check| check.name == *name) {
+            found = true;
+            if !check_passed(check) {
+                return false;
+            }
+        }
+        found
     })
 }
 
@@ -203,7 +208,11 @@ pub fn review_verdict<'a>(
 ) -> ReviewVerdict {
     let mut by_reviewer: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut ordered = reviews.collect::<Vec<_>>();
-    ordered.sort_by_key(|review| review.review_id);
+    ordered.sort_by(|left, right| {
+        left.submitted_at
+            .cmp(&right.submitted_at)
+            .then_with(|| left.review_id.cmp(&right.review_id))
+    });
     for review in ordered {
         if !trusted_reviewers
             .iter()
@@ -311,20 +320,41 @@ mod tests {
     }
 
     fn review(id: i64, sha: &str, state: &str, author: &str) -> ReviewFact {
+        review_at(
+            id,
+            sha,
+            state,
+            author,
+            Some(&format!("2026-01-01T00:00:{id:02}Z")),
+        )
+    }
+
+    fn review_at(
+        id: i64,
+        sha: &str,
+        state: &str,
+        author: &str,
+        submitted_at: Option<&str>,
+    ) -> ReviewFact {
         ReviewFact {
             review_id: id,
             sha: sha.to_owned(),
             state: state.to_owned(),
             author: author.to_owned(),
             body: String::new(),
+            submitted_at: submitted_at.map(str::to_owned),
         }
     }
 
     fn check(sha: &str, status: &str, conclusion: Option<&str>) -> CheckFact {
+        check_run(1, sha, status, conclusion)
+    }
+
+    fn check_run(run_id: i64, sha: &str, status: &str, conclusion: Option<&str>) -> CheckFact {
         CheckFact {
             sha: sha.to_owned(),
             name: "compte-rendu".to_owned(),
-            run_id: 1,
+            run_id,
             status: status.to_owned(),
             conclusion: conclusion.map(str::to_owned),
         }
@@ -481,6 +511,60 @@ mod tests {
         assert!(
             !review_verdict(human_only.iter(), &["Compte-Rendu[BOT]".to_owned()]).approved,
             "a similarly named human must not satisfy the bot login"
+        );
+    }
+
+    #[test]
+    fn draft_review_submitted_later_wins_over_its_older_id() {
+        let reviews = [
+            review_at(
+                1,
+                CANDIDATE,
+                "CHANGES_REQUESTED",
+                "reviewer-a",
+                Some("2026-01-01T00:00:02Z"),
+            ),
+            review_at(
+                2,
+                CANDIDATE,
+                "APPROVED",
+                "reviewer-a",
+                Some("2026-01-01T00:00:01Z"),
+            ),
+        ];
+        assert_eq!(
+            review_verdict(reviews.iter(), &["reviewer-a".to_owned()]),
+            ReviewVerdict {
+                approved: false,
+                changes_requested: true
+            }
+        );
+    }
+
+    #[test]
+    fn equal_submission_times_use_review_id_as_tie_breaker() {
+        let reviews = [
+            review_at(
+                1,
+                CANDIDATE,
+                "APPROVED",
+                "reviewer-a",
+                Some("2026-01-01T00:00:01Z"),
+            ),
+            review_at(
+                2,
+                CANDIDATE,
+                "CHANGES_REQUESTED",
+                "reviewer-a",
+                Some("2026-01-01T00:00:01Z"),
+            ),
+        ];
+        assert_eq!(
+            review_verdict(reviews.iter(), &["reviewer-a".to_owned()]),
+            ReviewVerdict {
+                approved: false,
+                changes_requested: true
+            }
         );
     }
 
@@ -674,6 +758,16 @@ mod tests {
             decide(&snapshot),
             Decision::FailTask { task_id: 7, .. }
         ));
+    }
+
+    #[test]
+    fn newer_success_does_not_hide_a_current_same_name_failure() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run(10, CANDIDATE, "completed", Some("failure")),
+            check_run(11, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(decide(&snapshot), Decision::Idle);
     }
 
     #[test]

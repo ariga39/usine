@@ -105,23 +105,24 @@ CREATE TABLE IF NOT EXISTS pull_requests (
 );
 
 CREATE TABLE IF NOT EXISTS github_reviews (
-    task_id   INTEGER NOT NULL REFERENCES tasks(id),
-    review_id INTEGER NOT NULL,
-    sha       TEXT NOT NULL,
-    state     TEXT NOT NULL,
-    author    TEXT NOT NULL,
-    body      TEXT NOT NULL,
+    task_id      INTEGER NOT NULL REFERENCES tasks(id),
+    review_id    INTEGER NOT NULL,
+    sha          TEXT NOT NULL,
+    state        TEXT NOT NULL,
+    author       TEXT NOT NULL,
+    body         TEXT NOT NULL,
+    submitted_at TEXT,
     PRIMARY KEY (task_id, review_id)
 );
 
-CREATE TABLE IF NOT EXISTS github_checks (
+CREATE TABLE IF NOT EXISTS github_check_runs (
     task_id    INTEGER NOT NULL REFERENCES tasks(id),
     sha        TEXT NOT NULL,
     name       TEXT NOT NULL,
     run_id     INTEGER NOT NULL,
     status     TEXT NOT NULL,
     conclusion TEXT,
-    PRIMARY KEY (task_id, sha, name)
+    PRIMARY KEY (task_id, sha, name, run_id)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_running_per_repository
@@ -429,6 +430,7 @@ pub struct ReviewFact {
     pub state: String,
     pub author: String,
     pub body: String,
+    pub submitted_at: Option<String>,
 }
 
 /// Durable GitHub observation for one selected CI check.
@@ -565,6 +567,7 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
         "dispatched",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_column(&connection, "github_reviews", "submitted_at", "TEXT")?;
     connection
         .execute(
             "INSERT OR IGNORE INTO database_identity (id, namespace) \
@@ -898,7 +901,7 @@ fn load_delivery_task(connection: &Connection, task: Task) -> Result<DeliveryTas
         )
         .optional()?;
     let mut statement = connection.prepare(
-        "SELECT review_id, sha, state, author, body \
+        "SELECT review_id, sha, state, author, body, submitted_at \
          FROM github_reviews WHERE task_id = ?1 ORDER BY review_id",
     )?;
     let reviews = statement
@@ -909,13 +912,14 @@ fn load_delivery_task(connection: &Connection, task: Task) -> Result<DeliveryTas
                 state: row.get(2)?,
                 author: row.get(3)?,
                 body: row.get(4)?,
+                submitted_at: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let mut statement = connection.prepare(
         "SELECT sha, name, run_id, status, conclusion \
-         FROM github_checks WHERE task_id = ?1 ORDER BY name",
+         FROM github_check_runs WHERE task_id = ?1 ORDER BY name, run_id",
     )?;
     let checks = statement
         .query_map([task.id], |row| {
@@ -1397,41 +1401,23 @@ pub fn record_task_published(connection: &mut Connection, task_id: i64, sha: &st
 
 pub fn upsert_review(connection: &mut Connection, task_id: i64, review: &ReviewFact) -> Result<()> {
     connection.execute(
-        "INSERT INTO github_reviews (task_id, review_id, sha, state, author, body) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+        "INSERT INTO github_reviews \
+             (task_id, review_id, sha, state, author, body, submitted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
          ON CONFLICT(task_id, review_id) DO UPDATE SET \
              sha = excluded.sha, \
              state = excluded.state, \
              author = excluded.author, \
-             body = excluded.body",
+             body = excluded.body, \
+             submitted_at = excluded.submitted_at",
         params![
             task_id,
             review.review_id,
             review.sha,
             review.state,
             review.author,
-            review.body
-        ],
-    )?;
-    Ok(())
-}
-
-pub fn upsert_check(connection: &mut Connection, task_id: i64, check: &CheckFact) -> Result<()> {
-    connection.execute(
-        "INSERT INTO github_checks (task_id, sha, name, run_id, status, conclusion) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-         ON CONFLICT(task_id, sha, name) DO UPDATE SET \
-             run_id = excluded.run_id, \
-             status = excluded.status, \
-             conclusion = excluded.conclusion \
-         WHERE excluded.run_id >= github_checks.run_id",
-        params![
-            task_id,
-            check.sha,
-            check.name,
-            check.run_id,
-            check.status,
-            check.conclusion
+            review.body,
+            review.submitted_at
         ],
     )?;
     Ok(())
@@ -1451,26 +1437,29 @@ pub fn replace_observations(
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute("DELETE FROM github_reviews WHERE task_id = ?1", [task_id])?;
     transaction.execute(
-        "DELETE FROM github_checks WHERE task_id = ?1 AND sha = ?2",
+        "DELETE FROM github_check_runs WHERE task_id = ?1 AND sha = ?2",
         params![task_id, head_sha],
     )?;
     for review in reviews {
         transaction.execute(
-            "INSERT INTO github_reviews (task_id, review_id, sha, state, author, body) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO github_reviews \
+                 (task_id, review_id, sha, state, author, body, submitted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 task_id,
                 review.review_id,
                 review.sha,
                 review.state,
                 review.author,
-                review.body
+                review.body,
+                review.submitted_at
             ],
         )?;
     }
     for check in checks {
         transaction.execute(
-            "INSERT INTO github_checks (task_id, sha, name, run_id, status, conclusion) \
+            "INSERT OR REPLACE INTO github_check_runs \
+                 (task_id, sha, name, run_id, status, conclusion) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 task_id,
@@ -2231,6 +2220,7 @@ mod tests {
                 state: "PENDING".to_owned(),
                 author: "compte-rendu".to_owned(),
                 body: String::new(),
+                submitted_at: None,
             },
         )
         .expect("pending review");
@@ -2239,6 +2229,7 @@ mod tests {
             .expect("task");
         let snapshot = load_delivery_task(&connection, checked).expect("snapshot");
         assert_eq!(snapshot.reviews[0].state, "PENDING");
+        assert!(snapshot.reviews[0].submitted_at.is_none());
 
         upsert_review(
             &mut connection,
@@ -2249,6 +2240,7 @@ mod tests {
                 state: "APPROVED".to_owned(),
                 author: "compte-rendu".to_owned(),
                 body: "cleared".to_owned(),
+                submitted_at: Some("2026-01-02T03:04:05Z".to_owned()),
             },
         )
         .expect("submitted review");
@@ -2258,6 +2250,10 @@ mod tests {
         let snapshot = load_delivery_task(&connection, checked).expect("snapshot");
         assert_eq!(snapshot.reviews.len(), 1);
         assert_eq!(snapshot.reviews[0].state, "APPROVED");
+        assert_eq!(
+            snapshot.reviews[0].submitted_at.as_deref(),
+            Some("2026-01-02T03:04:05Z")
+        );
 
         let reloaded = get_task(&connection, task.id).expect("task");
         assert!(reloaded.authorization.merge);

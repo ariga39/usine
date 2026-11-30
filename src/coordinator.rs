@@ -136,6 +136,15 @@ impl Coordinator {
                 if let Some(run) = self.active_run(task_id) {
                     run.finished.cancelled().await;
                 }
+                let task = self
+                    .engine
+                    .with(|connection| store::get_task(connection, task_id))?;
+                if task.status.is_terminal() {
+                    return Ok(task);
+                }
+                return Err(Error::conflict(format!(
+                    "task {task_id} has a dispatched merge still awaiting observation"
+                )));
             }
             Err(error) => return Err(error),
         }

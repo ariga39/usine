@@ -526,6 +526,7 @@ impl DeliveryRuntime {
                 state: review.state,
                 author: review.author,
                 body: truncate(review.body),
+                submitted_at: review.submitted_at,
             })
             .collect::<Vec<_>>();
         let checks = selected_checks(settings, &pull.head_sha, &runs);
@@ -734,6 +735,7 @@ impl DeliveryRuntime {
                 state: review.state,
                 author: review.author,
                 body: truncate(review.body),
+                submitted_at: review.submitted_at,
             })
             .collect::<Vec<_>>();
         let runs = client
@@ -845,22 +847,22 @@ fn selected_checks(
     head_sha: &str,
     runs: &[crate::github::CheckObservation],
 ) -> Vec<CheckFact> {
-    settings
-        .checks
-        .iter()
-        .filter_map(|name| {
-            runs.iter()
-                .filter(|run| run.name == *name)
-                .max_by_key(|run| run.id)
-                .map(|run| CheckFact {
+    let mut selected = std::collections::BTreeMap::new();
+    for name in &settings.checks {
+        for run in runs.iter().filter(|run| run.name == *name) {
+            selected.insert(
+                run.id,
+                CheckFact {
                     sha: head_sha.to_owned(),
                     name: run.name.clone(),
                     run_id: run.id,
                     status: run.status.clone(),
                     conclusion: run.conclusion.clone(),
-                })
-        })
-        .collect()
+                },
+            );
+        }
+    }
+    selected.into_values().collect()
 }
 
 fn verify_open_pull(
@@ -1729,6 +1731,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_dispatched_open_merge_returns_conflict() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let job = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::start_delivery_job(
+                    connection,
+                    task.repository_id,
+                    task.id,
+                    crate::store::DeliveryJobKind::Merge,
+                    &fixture.candidate,
+                    Some(1),
+                )
+            })
+            .expect("merge job");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::dispatch_delivery_job(connection, job.id))
+            .expect("dispatch");
+        let coordinator = crate::coordinator::Coordinator::new(Arc::clone(&fixture.runtime.engine));
+        let error = coordinator
+            .cancel_task(fixture.task_id)
+            .await
+            .expect_err("unobserved dispatched merge cannot be cancelled");
+        assert!(matches!(error, crate::error::Error::Conflict(_)));
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+    }
+
+    #[tokio::test]
+    async fn cancel_after_observed_merge_returns_the_terminal_result() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let job = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::start_delivery_job(
+                    connection,
+                    task.repository_id,
+                    task.id,
+                    crate::store::DeliveryJobKind::Merge,
+                    &fixture.candidate,
+                    Some(1),
+                )
+            })
+            .expect("merge job");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::dispatch_delivery_job(connection, job.id))
+            .expect("dispatch");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::mark_task_merged(connection, fixture.task_id))
+            .expect("merged");
+        let coordinator = crate::coordinator::Coordinator::new(Arc::clone(&fixture.runtime.engine));
+        let observed = coordinator
+            .cancel_task(fixture.task_id)
+            .await
+            .expect("observed terminal result");
+        assert_eq!(observed.status, TaskStatus::Merged);
+    }
+
+    #[tokio::test]
     async fn cancel_before_delivery_claim_releases_this_tasks_ownership() {
         let fixture = Fixture::new(false).await;
         let first = fixture
@@ -1867,12 +1963,20 @@ mod tests {
             .observe_all()
             .await
             .expect("observe approved");
-        *fixture.checks.lock().expect("checks") = vec![json!({
-            "id": 11,
-            "name": "compte-rendu",
-            "status": "completed",
-            "conclusion": "failure",
-        })];
+        *fixture.checks.lock().expect("checks") = vec![
+            json!({
+                "id": 10,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "failure",
+            }),
+            json!({
+                "id": 11,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "success",
+            }),
+        ];
         let error = fixture
             .runtime
             .merge(fixture.task_id, &fixture.candidate, 1, &control)
