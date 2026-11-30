@@ -18,6 +18,20 @@ use crate::store::{
 const MAX_FAILURE_LENGTH: usize = 8192;
 const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_WAKE_DIAGNOSTIC_BYTES: usize = 8192;
+const GITHUB_BASE: &str = "https://github.com";
+
+/// Canonical host URL for a repository's GitHub delivery target.
+pub(crate) fn github_remote_url(settings: &DeliverySettings) -> String {
+    format!("{GITHUB_BASE}/{}/{}.git", settings.owner, settings.name)
+}
+
+/// Host delivery token, held only in daemon memory for Git and REST calls.
+pub(crate) fn github_token() -> Option<String> {
+    std::env::var("USINE_GITHUB_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+}
 
 /// Host-only delivery executor for publication, observation, and merge.
 pub struct DeliveryRuntime {
@@ -31,7 +45,7 @@ impl DeliveryRuntime {
         Ok(Self {
             engine,
             client: GitHubClient::from_environment()?,
-            push_base: "https://github.com".to_owned(),
+            push_base: GITHUB_BASE.to_owned(),
         })
     }
 
@@ -49,7 +63,7 @@ impl DeliveryRuntime {
         Self {
             engine,
             client: None,
-            push_base: "https://github.com".to_owned(),
+            push_base: GITHUB_BASE.to_owned(),
         }
     }
 
@@ -70,10 +84,7 @@ impl DeliveryRuntime {
     }
 
     fn token(&self) -> Option<String> {
-        std::env::var("USINE_GITHUB_TOKEN")
-            .ok()
-            .map(|token| token.trim().to_owned())
-            .filter(|token| !token.is_empty())
+        github_token()
     }
 
     /// Push the exact candidate without force and create or reuse its pull request.

@@ -1,9 +1,13 @@
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::codejob::Engine;
+use crate::delivery::{github_remote_url, github_token};
 use crate::error::{Error, Result};
 use crate::git;
-use crate::store::{self, Campaign, NewCampaign, NewCampaignTask, TaskAuthorization};
+use crate::store::{
+    self, Campaign, CampaignRelease, NewCampaign, NewCampaignTask, Task, TaskAuthorization,
+};
 
 /// One immutable Campaign publication received from the local API.
 #[derive(Debug, Deserialize)]
@@ -84,4 +88,128 @@ pub async fn publish(engine: &Engine, request: PublicationRequest) -> Result<Cam
     }
 
     engine.with(|connection| store::publish_campaign(connection, &campaign))
+}
+
+/// Release one ready Campaign proposal.
+///
+/// A proposal with same-repository predecessors resolves the authorized remote
+/// branch into a private host ref, verifies every merged predecessor candidate
+/// is contained in that exact commit, and admits the Task from that integrated
+/// base. The immutable proposal keeps its publication base and authority.
+pub async fn release(
+    engine: &Engine,
+    campaign_task_id: i64,
+    shutdown: &CancellationToken,
+) -> Result<Option<Task>> {
+    let Some(release) =
+        engine.with(|connection| store::campaign_release(connection, campaign_task_id))?
+    else {
+        return Ok(None);
+    };
+    if release.same_repository_candidates.is_empty() {
+        return engine
+            .with(|connection| store::release_campaign_task(connection, campaign_task_id));
+    }
+    let settings = release.delivery.as_ref().ok_or_else(|| {
+        Error::unavailable(format!(
+            "campaign task {} follows same-repository predecessors but repository {} \
+             has no authorized delivery branch",
+            release.key, release.repository_id
+        ))
+    })?;
+    let remote_url = github_remote_url(settings);
+    release_integrated(
+        engine,
+        release,
+        &remote_url,
+        github_token().as_deref(),
+        shutdown,
+    )
+    .await
+}
+
+/// Fetch and verify the integrated base behind one resolved release.
+async fn release_integrated(
+    engine: &Engine,
+    release: CampaignRelease,
+    remote_url: &str,
+    token: Option<&str>,
+    shutdown: &CancellationToken,
+) -> Result<Option<Task>> {
+    let settings = release.delivery.as_ref().ok_or_else(|| {
+        Error::unavailable(format!(
+            "campaign task {} has no authorized delivery branch",
+            release.key
+        ))
+    })?;
+    let repository =
+        engine.with(|connection| store::get_repository(connection, release.repository_id))?;
+    let destination = campaign_base_ref(engine.namespace(), release.campaign_task_id);
+    let fetched = git::fetch_branch(
+        &repository.common_dir,
+        remote_url,
+        &settings.base_branch,
+        &destination,
+        token,
+        shutdown,
+        shutdown,
+    )
+    .await?;
+    if fetched.is_none() {
+        return Ok(None);
+    }
+    let integrated = git::rev_parse(&repository.common_dir, &destination).await?;
+    if !git::is_commit(&repository.common_dir, &integrated).await? {
+        return Err(Error::invalid(format!(
+            "authorized branch {} for campaign task {} did not resolve to a commit",
+            settings.base_branch, release.key
+        )));
+    }
+    match git::is_ancestor(
+        &repository.common_dir,
+        &release.base_sha,
+        &integrated,
+        shutdown,
+        shutdown,
+    )
+    .await?
+    {
+        Some(true) => {}
+        Some(false) => {
+            return Err(Error::invalid(format!(
+                "authorized base {integrated} for campaign task {} does not contain the \
+                 immutable proposal base {}",
+                release.key, release.base_sha
+            )));
+        }
+        None => return Ok(None),
+    }
+    for candidate in &release.same_repository_candidates {
+        match git::is_ancestor(
+            &repository.common_dir,
+            candidate,
+            &integrated,
+            shutdown,
+            shutdown,
+        )
+        .await?
+        {
+            Some(true) => {}
+            Some(false) => {
+                return Err(Error::invalid(format!(
+                    "authorized base {integrated} for campaign task {} does not contain \
+                     merged predecessor {candidate}",
+                    release.key
+                )));
+            }
+            None => return Ok(None),
+        }
+    }
+    engine.with(|connection| {
+        store::release_campaign_task_at(connection, release.campaign_task_id, Some(&integrated))
+    })
+}
+
+fn campaign_base_ref(namespace: &str, campaign_task_id: i64) -> String {
+    format!("refs/usine/{namespace}/campaigns/{campaign_task_id}/base")
 }

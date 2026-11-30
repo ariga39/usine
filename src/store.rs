@@ -326,6 +326,23 @@ pub struct Campaign {
     pub proposals: Vec<CampaignTask>,
 }
 
+/// Host facts needed to release one ready Task proposal.
+///
+/// The proposal's `base_sha` remains the immutable publication base. When a
+/// dependent follows same-repository predecessors, `same_repository_candidates`
+/// names the exact merged commits its admitted Task base must contain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CampaignRelease {
+    pub campaign_task_id: i64,
+    pub key: String,
+    pub repository_id: i64,
+    pub base_sha: String,
+    pub acceptance: Vec<String>,
+    pub authorization: TaskAuthorization,
+    pub delivery: Option<DeliverySettings>,
+    pub same_repository_candidates: Vec<String>,
+}
+
 /// Stable task branch namespaced by state directory and Task identifier.
 pub fn task_branch(namespace: &str, task_id: i64) -> String {
     format!("{TASK_BRANCH_PREFIX}/{namespace}/task-{task_id}")
@@ -3217,18 +3234,16 @@ pub fn campaign_snapshots(connection: &Connection) -> Result<Vec<Campaign>> {
     Ok(campaigns)
 }
 
-/// Release one ready Task proposal into a normal queued Task.
+/// Load the exact host facts needed to release one ready Campaign proposal.
 ///
-/// The transaction re-evaluates the pure Campaign decision over current durable
-/// facts so a dependency that moved after the reconcile snapshot cannot release
-/// a downstream Task early. `campaign_tasks.task_id` is the at-most-once
-/// authority for one released Task per proposal.
-pub fn release_campaign_task(
-    connection: &mut Connection,
+/// Returns `None` while the proposal is not the next ready release or has
+/// already been admitted. Same-repository dependencies contribute their merged
+/// candidate SHAs; cross-repository dependencies deliberately contribute none.
+pub fn campaign_release(
+    connection: &Connection,
     campaign_task_id: i64,
-) -> Result<Option<Task>> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let campaign_id = transaction
+) -> Result<Option<CampaignRelease>> {
+    let campaign_id = connection
         .query_row(
             "SELECT campaign_id FROM campaign_tasks WHERE id = ?1",
             [campaign_task_id],
@@ -3238,9 +3253,8 @@ pub fn release_campaign_task(
         .ok_or_else(|| {
             Error::not_found(format!("campaign task {campaign_task_id} does not exist"))
         })?;
-    let campaign = load_campaign(&transaction, campaign_id)?;
+    let campaign = load_campaign(connection, campaign_id)?;
     if crate::reconcile::decide_campaign(&campaign) != Some(campaign_task_id) {
-        transaction.commit()?;
         return Ok(None);
     }
     let proposal = campaign
@@ -3253,15 +3267,106 @@ pub fn release_campaign_task(
             ))
         })?;
     if proposal.task_id.is_some() {
-        transaction.commit()?;
         return Ok(None);
     }
+    let mut same_repository_candidates = Vec::new();
+    for dependency in &proposal.dependencies {
+        let predecessor = campaign
+            .proposals
+            .iter()
+            .find(|candidate| &candidate.key == dependency)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "proposal {} lost its dependency {dependency}",
+                    proposal.key
+                ))
+            })?;
+        if predecessor.repository_id != proposal.repository_id {
+            continue;
+        }
+        let task_id = predecessor.task_id.ok_or_else(|| {
+            Error::internal(format!(
+                "same-repository predecessor {} is not released",
+                predecessor.key
+            ))
+        })?;
+        let candidate_sha = connection
+            .query_row(
+                "SELECT candidate_sha FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "merged same-repository predecessor {} has no candidate SHA",
+                    predecessor.key
+                ))
+            })?;
+        same_repository_candidates.push(candidate_sha);
+    }
+    same_repository_candidates.sort();
+    same_repository_candidates.dedup();
+    Ok(Some(CampaignRelease {
+        campaign_task_id,
+        key: proposal.key.clone(),
+        repository_id: proposal.repository_id,
+        base_sha: proposal.base_sha.clone(),
+        acceptance: proposal.acceptance.clone(),
+        authorization: proposal.authorization,
+        delivery: get_delivery_settings(connection, proposal.repository_id)?,
+        same_repository_candidates,
+    }))
+}
+
+/// Release one ready Task proposal into a normal queued Task.
+///
+/// The transaction re-evaluates the pure Campaign decision over current durable
+/// facts so a dependency that moved after the reconcile snapshot cannot release
+/// a downstream Task early. `campaign_tasks.task_id` is the at-most-once
+/// authority for one released Task per proposal.
+pub fn release_campaign_task(
+    connection: &mut Connection,
+    campaign_task_id: i64,
+) -> Result<Option<Task>> {
+    release_campaign_task_at(connection, campaign_task_id, None)
+}
+
+/// Release one ready proposal at an exact already-verified integrated base.
+///
+/// The immutable proposal keeps its publication `base_sha`; only the admitted
+/// Task records the host base that contains same-repository predecessor merges.
+pub(crate) fn release_campaign_task_at(
+    connection: &mut Connection,
+    campaign_task_id: i64,
+    integrated_base: Option<&str>,
+) -> Result<Option<Task>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(release) = campaign_release(&transaction, campaign_task_id)? else {
+        transaction.commit()?;
+        return Ok(None);
+    };
+    let base_sha = match (
+        integrated_base,
+        release.same_repository_candidates.is_empty(),
+    ) {
+        (Some(base_sha), _) => base_sha,
+        (None, true) => release.base_sha.as_str(),
+        (None, false) => {
+            return Err(Error::invalid(format!(
+                "campaign task {} requires an integrated base containing same-repository \
+                 predecessor merges",
+                release.key
+            )));
+        }
+    };
     let task = admit_task_in(
         &transaction,
-        proposal.repository_id,
-        &proposal.base_sha,
-        proposal.acceptance.clone(),
-        proposal.authorization,
+        release.repository_id,
+        base_sha,
+        release.acceptance,
+        release.authorization,
     )?;
     transaction.execute(
         "UPDATE campaign_tasks SET task_id = ?1 WHERE id = ?2 AND task_id IS NULL",
@@ -4672,16 +4777,34 @@ mod tests {
 
         let campaign = get_campaign(&connection, campaign.id).expect("campaign");
         assert_eq!(campaign.proposals[0].task_status, Some(TaskStatus::Merged));
+        let release = super::campaign_release(&connection, campaign.proposals[1].id)
+            .expect("release facts")
+            .expect("dependent is ready");
+        assert_eq!(release.base_sha, SHA);
+        assert_eq!(release.same_repository_candidates, vec![CANDIDATE]);
         assert_eq!(
             crate::reconcile::decide_campaign(&campaign),
             Some(campaign.proposals[1].id)
         );
-        let after = release_campaign_task(&mut connection, campaign.proposals[1].id)
-            .expect("release dependent")
-            .expect("dependent released");
+        assert!(matches!(
+            release_campaign_task(&mut connection, campaign.proposals[1].id),
+            Err(crate::error::Error::Invalid(_))
+        ));
+        let after = super::release_campaign_task_at(
+            &mut connection,
+            campaign.proposals[1].id,
+            Some(CANDIDATE),
+        )
+        .expect("release dependent")
+        .expect("dependent released");
         assert_eq!(after.status, TaskStatus::Admitted);
+        assert_eq!(after.base_sha, CANDIDATE);
         assert_eq!(after.acceptance, vec!["after is accepted".to_owned()]);
         let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert_eq!(
+            campaign.proposals[1].base_sha, SHA,
+            "the immutable proposal keeps its publication base"
+        );
         assert_eq!(
             campaign.proposals[1].task_status,
             Some(TaskStatus::Admitted)
@@ -4751,6 +4874,10 @@ mod tests {
             .expect("dependent released");
         assert_eq!(after.repository_id, second.id);
         assert_eq!(after.status, TaskStatus::Admitted);
+        assert_eq!(
+            after.base_sha, SHA,
+            "cross-repository predecessors do not change the dependent base"
+        );
     }
 
     #[test]
