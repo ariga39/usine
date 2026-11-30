@@ -375,15 +375,6 @@ pub fn get_repository(connection: &Connection, id: i64) -> Result<Repository> {
         .ok_or_else(|| Error::not_found(format!("repository {id} does not exist")))
 }
 
-pub fn list_repositories(connection: &Connection) -> Result<Vec<Repository>> {
-    let mut statement =
-        connection.prepare("SELECT id, common_dir FROM repositories ORDER BY id")?;
-    let repositories = statement
-        .query_map([], repository_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(repositories)
-}
-
 /// Return whether this state directory still owns an uncleaned VM.
 pub fn repository_cleanup_pending(connection: &Connection, repository_id: i64) -> Result<bool> {
     let pending: i64 = connection.query_row(

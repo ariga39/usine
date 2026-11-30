@@ -80,17 +80,22 @@ impl Engine {
     /// Retry exact VM removal for jobs left pending by a prior daemon instance.
     ///
     /// Running jobs are first made durably `interrupted`. Failed or cancelled
-    /// jobs keep their terminal status. Under the shared repository lock, this
-    /// state directory retries only its own recorded VM names and clears the
-    /// shared marker after confirmed removal or absence. Another state
-    /// directory's marker is left untouched.
+    /// jobs keep their terminal status. Only repositories with pending jobs are
+    /// touched. Under the shared repository lock, this state directory retries
+    /// only its own recorded VM names and clears the shared marker after
+    /// confirmed removal or absence. Another state directory's marker is left
+    /// untouched.
     pub async fn recover_interrupted_jobs(&self) -> Result<()> {
         let jobs = self.with(store::mark_running_jobs_interrupted)?;
-        let repositories = self.with(|connection| store::list_repositories(connection))?;
-        for repository in repositories {
+        let mut repository_ids = jobs.iter().map(|job| job.repository_id).collect::<Vec<_>>();
+        repository_ids.sort_unstable();
+        repository_ids.dedup();
+        for repository_id in repository_ids {
+            let repository =
+                self.with(|connection| store::get_repository(connection, repository_id))?;
             let pending = jobs
                 .iter()
-                .filter(|job| job.repository_id == repository.id)
+                .filter(|job| job.repository_id == repository_id)
                 .collect::<Vec<_>>();
             let _repository_lock = match git::lock_repository(&repository.common_dir) {
                 Ok(lock) => lock,
@@ -102,12 +107,6 @@ impl Engine {
                 if owner != self.namespace {
                     continue;
                 }
-            }
-            if pending.is_empty() {
-                if marker.as_deref() == Some(self.namespace.as_str()) {
-                    git::clear_cleanup_pending(&repository.common_dir, &self.namespace)?;
-                }
-                continue;
             }
 
             let mut cleaned = true;
@@ -126,10 +125,10 @@ impl Engine {
                 }
             }
             if cleaned {
+                git::clear_cleanup_pending(&repository.common_dir, &self.namespace)?;
                 for job in pending {
                     self.with(|connection| store::clear_cleanup_pending(connection, job.id))?;
                 }
-                git::clear_cleanup_pending(&repository.common_dir, &self.namespace)?;
             } else if let Err(error) =
                 git::mark_cleanup_pending(&repository.common_dir, &self.namespace)
             {
@@ -201,6 +200,7 @@ impl Engine {
                 &self.namespace,
             )
         })?;
+        git::mark_cleanup_pending(&prepared.repository.common_dir, &self.namespace)?;
 
         let completion = match self.execute_job(&prepared, &job, control).await {
             Ok(completion) => completion,
@@ -208,6 +208,8 @@ impl Engine {
         };
         if completion.cleanup_pending {
             git::mark_cleanup_pending(&prepared.repository.common_dir, &self.namespace)?;
+        } else {
+            git::clear_cleanup_pending(&prepared.repository.common_dir, &self.namespace)?;
         }
         let job = self.with(|connection| {
             store::finish_code_job(
