@@ -1,4 +1,9 @@
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 
 use crate::codejob::{Engine, RunControl};
 use crate::error::{Error, Result};
@@ -11,6 +16,8 @@ use crate::store::{
 };
 
 const MAX_FAILURE_LENGTH: usize = 8192;
+const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_WAKE_DIAGNOSTIC_BYTES: usize = 8192;
 
 /// Host-only delivery executor for publication, observation, and merge.
 pub struct DeliveryRuntime {
@@ -584,6 +591,9 @@ impl DeliveryRuntime {
         checks: &[CheckFact],
         expected: &Decision,
     ) -> Result<()> {
+        let (decisions, notifications) = self
+            .engine
+            .with(|connection| store::delivery_control_facts(connection, task.id))?;
         let snapshot = DeliveryTaskSnapshot {
             task: task.clone(),
             pr: Some(pull_fact(pull)),
@@ -591,6 +601,8 @@ impl DeliveryRuntime {
             review_comments: Vec::new(),
             checks: checks.to_vec(),
             repairs: Vec::new(),
+            decisions,
+            notifications,
         };
         let decision = reconcile::decide_delivery(settings, &snapshot);
         if &decision == expected {
@@ -613,6 +625,8 @@ impl DeliveryRuntime {
         let jobs = self
             .engine
             .with(store::mark_running_delivery_jobs_interrupted)?;
+        self.engine
+            .with(store::mark_running_notify_jobs_interrupted)?;
         let Some(client) = self.client.as_ref() else {
             return Ok(());
         };
@@ -644,7 +658,10 @@ impl DeliveryRuntime {
                 self.release_ownership(task.id);
                 continue;
             }
-            if !matches!(task.status, TaskStatus::Checked | TaskStatus::Cancelled) {
+            if !matches!(
+                task.status,
+                TaskStatus::Checked | TaskStatus::AwaitingDecision | TaskStatus::Cancelled
+            ) {
                 continue;
             }
             let Some(settings) = task.delivery.clone() else {
@@ -748,6 +765,82 @@ impl DeliveryRuntime {
         Ok(())
     }
 
+    /// Wake the responsible orchestrator exactly once for one `COMMENTED` review.
+    ///
+    /// The bounded payload is written to the configured host command's stdin.
+    /// A missing command, a non-zero exit, or a timeout fails the Task closed
+    /// instead of silently waiting for human intervention.
+    pub async fn notify(
+        &self,
+        task_id: i64,
+        sha: &str,
+        review_id: i64,
+        control: &RunControl,
+    ) -> Result<()> {
+        let task = self
+            .engine
+            .with(|connection| store::get_task(connection, task_id))?;
+        let Some(job) = self.engine.with(|connection| {
+            store::start_notify_job(connection, task.repository_id, task_id, sha, review_id)
+        })?
+        else {
+            return Ok(());
+        };
+        let Some(command) = task
+            .delivery
+            .as_ref()
+            .and_then(|settings| settings.wake_command.clone())
+        else {
+            let failure = "responsible orchestrator wakeup is not configured; \
+                 set a wake command in the repository delivery settings"
+                .to_owned();
+            self.engine.with(|connection| {
+                store::finish_notify_job(connection, job.id, CodeJobStatus::Failed, Some(&failure))
+            })?;
+            self.release_ownership(task_id);
+            return Err(Error::unavailable(failure));
+        };
+        let payload = serde_json::to_string(&job.payload)?;
+        match run_wake_command(&command, &payload, task_id, sha, review_id, control).await {
+            WakeRun::Succeeded => {
+                self.engine.with(|connection| {
+                    store::finish_notify_job(connection, job.id, CodeJobStatus::Succeeded, None)
+                })?;
+                Ok(())
+            }
+            WakeRun::Failed(failure) => {
+                self.engine.with(|connection| {
+                    store::finish_notify_job(
+                        connection,
+                        job.id,
+                        CodeJobStatus::Failed,
+                        Some(&truncate(failure.clone())),
+                    )
+                })?;
+                self.release_ownership(task_id);
+                Err(Error::unavailable(failure))
+            }
+            WakeRun::Cancelled => {
+                self.engine.with(|connection| {
+                    store::finish_notify_job(connection, job.id, CodeJobStatus::Cancelled, None)
+                })?;
+                self.release_ownership(task_id);
+                Err(Error::conflict(
+                    "task cancellation stopped the orchestrator wakeup",
+                ))
+            }
+            WakeRun::Interrupted => {
+                self.engine.with(|connection| {
+                    store::finish_notify_job(connection, job.id, CodeJobStatus::Interrupted, None)
+                })?;
+                Err(Error::conflict(
+                    "daemon shutdown interrupted the orchestrator wakeup; the Task remains \
+                     awaiting a decision",
+                ))
+            }
+        }
+    }
+
     async fn observe(
         &self,
         client: &GitHubClient,
@@ -827,7 +920,11 @@ impl DeliveryRuntime {
         let task = self
             .engine
             .with(|connection| store::get_task(connection, task_id))?;
-        if task.status != TaskStatus::Checked || !task.delivery_pending {
+        if !matches!(
+            task.status,
+            TaskStatus::Checked | TaskStatus::AwaitingDecision
+        ) || !task.delivery_pending
+        {
             return Err(Error::conflict(format!(
                 "task {task_id} is {} without pending delivery and cannot start delivery",
                 task.status.as_str()
@@ -882,6 +979,100 @@ impl DeliveryRuntime {
         if let Err(error) = self.engine.release_delivery_ownership(task_id) {
             eprintln!("usine: cannot release delivery ownership for task {task_id}: {error}");
         }
+    }
+}
+
+enum WakeRun {
+    Succeeded,
+    Failed(String),
+    Cancelled,
+    Interrupted,
+}
+
+/// Run one configured host wake command with the bounded payload on stdin.
+async fn run_wake_command(
+    command: &str,
+    payload: &str,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+    control: &RunControl,
+) -> WakeRun {
+    if control.cancel.is_cancelled() {
+        return WakeRun::Cancelled;
+    }
+    if control.shutdown.is_cancelled() {
+        return WakeRun::Interrupted;
+    }
+    let mut child = match Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .env("USINE_TASK_ID", task_id.to_string())
+        .env("USINE_NOTIFY_SHA", sha)
+        .env("USINE_NOTIFY_REVIEW_ID", review_id.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return WakeRun::Failed(format!(
+                "cannot start responsible orchestrator wakeup: {error}"
+            ));
+        }
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return WakeRun::Failed("orchestrator wakeup has no stdin".to_owned());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return WakeRun::Failed("orchestrator wakeup has no captured stderr".to_owned());
+    };
+    let payload = payload.to_owned();
+    let execution = async move {
+        let write = async move {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        };
+        let (_, stderr, status) = tokio::join!(
+            write,
+            crate::sandbox::capture_bounded(stderr, MAX_WAKE_DIAGNOSTIC_BYTES),
+            child.wait(),
+        );
+        match (stderr, status) {
+            (Ok((stderr, truncated)), Ok(status)) => {
+                let mut stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
+                if truncated {
+                    stderr.push('…');
+                }
+                if status.success() {
+                    WakeRun::Succeeded
+                } else {
+                    WakeRun::Failed(format!(
+                        "responsible orchestrator wakeup exited with {}: {stderr}",
+                        status
+                            .code()
+                            .map_or_else(|| "a signal".to_owned(), |code| code.to_string())
+                    ))
+                }
+            }
+            (Err(error), _) | (_, Err(error)) => {
+                WakeRun::Failed(format!("responsible orchestrator wakeup failed: {error}"))
+            }
+        }
+    };
+    tokio::pin!(execution);
+    tokio::select! {
+        biased;
+        _ = control.cancel.cancelled() => WakeRun::Cancelled,
+        _ = control.shutdown.cancelled() => WakeRun::Interrupted,
+        result = tokio::time::timeout(WAKE_TIMEOUT, &mut execution) => match result {
+            Ok(result) => result,
+            Err(_) => WakeRun::Failed(
+                "responsible orchestrator wakeup exceeded its maximum duration".to_owned(),
+            ),
+        },
     }
 }
 
@@ -1263,6 +1454,7 @@ mod tests {
                     base_branch: "main".to_owned(),
                     trusted_reviewers: vec!["compte-rendu".to_owned()],
                     checks: vec!["compte-rendu".to_owned()],
+                    wake_command: None,
                 },
             )
             .expect("settings");
@@ -1479,6 +1671,40 @@ mod tests {
                 .find(|snapshot| snapshot.repository_id == 1)
                 .expect("repository snapshot");
             crate::reconcile::decide(&snapshot)
+        }
+
+        fn comment(&self, review_id: i64, state: &str, body: &str) {
+            *self.reviews.lock().expect("reviews") = vec![json!({
+                "id": review_id,
+                "commit_id": self.candidate,
+                "state": state,
+                "body": body,
+                "submitted_at": "2026-01-02T03:04:05Z",
+                "user": { "login": "compte-rendu" },
+            })];
+            *self.checks.lock().expect("checks") = vec![json!({
+                "id": 10,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "success",
+            })];
+        }
+
+        fn configure_wake(&self, command: Option<String>) {
+            self.runtime
+                .engine
+                .with(|connection| {
+                    let task = store::get_task(connection, self.task_id)?;
+                    let mut settings = task.delivery.clone().expect("delivery settings");
+                    settings.wake_command = command;
+                    let settings = serde_json::to_string(&settings)?;
+                    connection.execute(
+                        "UPDATE tasks SET delivery = ?1 WHERE id = ?2",
+                        rusqlite::params![settings, self.task_id],
+                    )?;
+                    Ok::<(), crate::error::Error>(())
+                })
+                .expect("wake command");
         }
     }
 
@@ -2131,6 +2357,7 @@ mod tests {
                         base_branch: "release".to_owned(),
                         trusted_reviewers: vec!["someone-else".to_owned()],
                         checks: vec!["other".to_owned()],
+                        wake_command: None,
                     },
                 )
             })
@@ -2548,6 +2775,7 @@ mod tests {
                     &fixture.candidate,
                     5,
                     &settings.trusted_reviewers,
+                    false,
                 )?
                 .expect("repair feedback");
                 let job = store::start_repair_code_job(
@@ -2630,5 +2858,346 @@ mod tests {
         assert_eq!(current.candidate_sha.as_deref(), Some(repaired.as_str()));
         assert_eq!(current.published_sha.as_deref(), Some(repaired.as_str()));
         assert_eq!(current.pr_number, Some(1));
+    }
+
+    async fn commented_delivery(merge: bool) -> Fixture {
+        let fixture = Fixture::new(merge).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.comment(1, "COMMENTED", "please review this boundary");
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe commented");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartNotifyJob {
+                task_id: fixture.task_id,
+                sha: fixture.candidate.clone(),
+                review_id: 1,
+            }
+        );
+        fixture
+    }
+
+    #[tokio::test]
+    async fn commented_wakeup_runs_the_configured_command_once_with_bounded_facts() {
+        let fixture = commented_delivery(false).await;
+        let payload_path = fixture
+            .repository_path
+            .with_file_name("orchestrator-payload.json");
+        fixture.configure_wake(Some(format!(
+            "cat > {}",
+            payload_path.to_str().expect("utf8")
+        )));
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("notify");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert!(task.delivery_pending);
+        let payload: Value =
+            serde_json::from_str(&std::fs::read_to_string(&payload_path).expect("wakeup payload"))
+                .expect("payload json");
+        assert_eq!(payload["task_id"], fixture.task_id);
+        assert_eq!(payload["sha"], fixture.candidate);
+        assert_eq!(payload["review"]["review_id"], 1);
+        assert_eq!(payload["review_state"], "COMMENTED");
+        assert_eq!(payload["head_sha"], fixture.candidate);
+        assert_eq!(payload["head_checks"][0]["name"], "compte-rendu");
+
+        fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("deduplicated notify");
+        let jobs = fixture
+            .runtime
+            .engine
+            .with(|connection| store::list_notify_jobs(connection, fixture.task_id))
+            .expect("notify jobs");
+        assert_eq!(jobs.len(), 1, "one wakeup per (sha, review_id)");
+        assert_eq!(jobs[0].status, CodeJobStatus::Succeeded);
+        let snapshot = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::load_delivery_task(connection, store::get_task(connection, fixture.task_id)?)
+            })
+            .expect("snapshot");
+        assert_eq!(snapshot.reviews[0].state, "COMMENTED");
+        assert_eq!(fixture.decision(), crate::reconcile::Decision::Idle);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_or_failing_wakeup_fails_the_task_closed() {
+        for command in [None, Some("exit 9".to_owned())] {
+            let fixture = commented_delivery(false).await;
+            fixture.configure_wake(command);
+            let control = RunControl::detached();
+            let error = fixture
+                .runtime
+                .notify(fixture.task_id, &fixture.candidate, 1, &control)
+                .await
+                .expect_err("wakeup must fail closed");
+            assert!(
+                error.to_string().contains("wakeup"),
+                "unexpected wakeup error: {error}"
+            );
+            let task = fixture
+                .runtime
+                .engine
+                .with(|connection| store::get_task(connection, fixture.task_id))
+                .expect("task");
+            assert_eq!(task.status, TaskStatus::Failed);
+            assert!(!task.delivery_pending);
+            assert!(
+                task.failure
+                    .as_deref()
+                    .is_some_and(|failure| failure.contains("wakeup")),
+                "the failure must remain durable"
+            );
+            let jobs = fixture
+                .runtime
+                .engine
+                .with(|connection| store::list_notify_jobs(connection, fixture.task_id))
+                .expect("notify jobs");
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].status, CodeJobStatus::Failed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merge_decision_merges_the_expected_head_without_an_approved_review() {
+        let fixture = commented_delivery(true).await;
+        fixture.configure_wake(Some("true".to_owned()));
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("notify");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::record_decision(
+                    connection,
+                    fixture.task_id,
+                    &fixture.candidate,
+                    1,
+                    store::TaskDecision::Merge,
+                )
+            })
+            .expect("merge decision");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartMergeJob {
+                task_id: fixture.task_id,
+                expected_sha: fixture.candidate.clone(),
+                pr_number: 1,
+            }
+        );
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("decision merge");
+        assert_eq!(fixture.merges.lock().expect("merges").len(), 1);
+        assert_eq!(
+            fixture.merges.lock().expect("merges")[0]["sha"],
+            fixture.candidate
+        );
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+        let snapshot = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::load_delivery_task(connection, store::get_task(connection, fixture.task_id)?)
+            })
+            .expect("snapshot");
+        assert_eq!(snapshot.reviews[0].state, "COMMENTED");
+    }
+
+    #[tokio::test]
+    async fn a_merge_decision_without_authority_releases_reviewed_pr() {
+        let fixture = commented_delivery(false).await;
+        fixture.configure_wake(Some("true".to_owned()));
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("notify");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::record_decision(
+                    connection,
+                    fixture.task_id,
+                    &fixture.candidate,
+                    1,
+                    store::TaskDecision::Merge,
+                )
+            })
+            .expect("merge decision");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::FinishReviewedPr {
+                task_id: fixture.task_id,
+                expected_sha: fixture.candidate.clone(),
+            }
+        );
+        fixture
+            .runtime
+            .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("reviewed decision");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::ReviewedPr);
+        assert_eq!(fixture.merges.lock().expect("merges").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_repair_decision_routes_to_a_commented_review_repair() {
+        let fixture = commented_delivery(false).await;
+        fixture.configure_wake(Some("true".to_owned()));
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("notify");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::record_decision(
+                    connection,
+                    fixture.task_id,
+                    &fixture.candidate,
+                    1,
+                    store::TaskDecision::Repair,
+                )
+            })
+            .expect("repair decision");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartRepairCodeJob {
+                task_id: fixture.task_id,
+                reviewed_sha: fixture.candidate.clone(),
+                review_id: 1,
+            }
+        );
+        let (task, feedback, job) = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                let task = store::get_task(connection, fixture.task_id)?;
+                let settings = task.delivery.clone().expect("settings");
+                let feedback = store::repair_feedback(
+                    connection,
+                    task.id,
+                    &fixture.candidate,
+                    1,
+                    &settings.trusted_reviewers,
+                    true,
+                )?
+                .expect("commented feedback");
+                let job = store::start_repair_code_job(
+                    connection,
+                    task.repository_id,
+                    task.id,
+                    &feedback,
+                    "test-namespace",
+                )?
+                .expect("repair job");
+                Ok::<_, crate::error::Error>((task, feedback, job))
+            })
+            .expect("repair");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert_eq!(feedback.body, "please review this boundary");
+        assert_eq!(job.source_sha, fixture.candidate);
+        assert_eq!(job.repair_review_id, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_newer_changes_requested_overrides_a_recorded_merge_decision() {
+        let fixture = commented_delivery(true).await;
+        fixture.configure_wake(Some("true".to_owned()));
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("notify");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::record_decision(
+                    connection,
+                    fixture.task_id,
+                    &fixture.candidate,
+                    1,
+                    store::TaskDecision::Merge,
+                )
+            })
+            .expect("merge decision");
+        *fixture.reviews.lock().expect("reviews") = vec![
+            json!({
+                "id": 1,
+                "commit_id": fixture.candidate,
+                "state": "COMMENTED",
+                "body": "noted",
+                "submitted_at": "2026-01-02T03:04:05Z",
+                "user": { "login": "compte-rendu" },
+            }),
+            json!({
+                "id": 2,
+                "commit_id": fixture.candidate,
+                "state": "CHANGES_REQUESTED",
+                "body": "blocking issue",
+                "submitted_at": "2026-01-03T03:04:05Z",
+                "user": { "login": "compte-rendu" },
+            }),
+        ];
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe newer changes requested");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartRepairCodeJob {
+                task_id: fixture.task_id,
+                reviewed_sha: fixture.candidate.clone(),
+                review_id: 2,
+            }
+        );
+        assert_eq!(fixture.merges.lock().expect("merges").len(), 0);
     }
 }

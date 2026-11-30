@@ -223,6 +223,11 @@ impl Coordinator {
                         _ => Err(Error::conflict(detail)),
                     };
                 }
+                TaskStatus::AwaitingDecision => {
+                    return Err(Error::conflict(format!(
+                        "task {task_id} is awaiting a COMMENTED-review decision"
+                    )));
+                }
                 TaskStatus::ReviewedPr | TaskStatus::Merged => {
                     return Err(Error::conflict(format!(
                         "task {task_id} is {} and has no runnable CodeJob",
@@ -277,6 +282,13 @@ impl Coordinator {
                             review_id,
                         },
                     );
+                }
+                Decision::StartNotifyJob {
+                    task_id,
+                    sha,
+                    review_id,
+                } => {
+                    self.start_notify(snapshot.repository_id, task_id, sha, review_id);
                 }
                 Decision::StartPublishJob {
                     task_id,
@@ -340,6 +352,35 @@ impl Coordinator {
             }
         }
         Ok(())
+    }
+
+    fn start_notify(
+        self: &Arc<Self>,
+        repository_id: i64,
+        task_id: i64,
+        sha: String,
+        review_id: i64,
+    ) {
+        let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
+            return;
+        };
+        let coordinator = Arc::clone(self);
+        self.tracker.spawn(async move {
+            let control = RunControl {
+                cancel: run.cancel.clone(),
+                shutdown: coordinator.shutdown.clone(),
+            };
+            if let Err(error) = coordinator
+                .delivery
+                .notify(task_id, &sha, review_id, &control)
+                .await
+            {
+                eprintln!(
+                    "usine: orchestrator wakeup for task {task_id} review {review_id} failed: {error}"
+                );
+            }
+            coordinator.finish_run(task_id, true);
+        });
     }
 
     fn start_delivery(self: &Arc<Self>, repository_id: i64, task_id: i64, action: DeliveryAction) {

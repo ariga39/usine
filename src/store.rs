@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 
 const ADMITTED: &str = "admitted";
+const AWAITING_DECISION: &str = "awaiting_decision";
 const CANCELLED: &str = "cancelled";
 const CHECKED: &str = "checked";
 const FAILED: &str = "failed";
@@ -27,6 +28,8 @@ const TASK_BRANCH_PREFIX: &str = "usine";
 const MAX_REPAIR_COMMENTS: usize = 50;
 const MAX_REPAIR_COMMENT_LENGTH: usize = 4096;
 const MAX_REPAIR_FEEDBACK_LENGTH: usize = 32 * 1024;
+const MAX_NOTIFY_CHECK_OUTPUT: usize = 4096;
+const MAX_NOTIFY_LOCAL_CHECKS: usize = 50;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -63,7 +66,8 @@ CREATE TABLE IF NOT EXISTS repository_delivery (
     name              TEXT NOT NULL,
     base_branch       TEXT NOT NULL,
     trusted_reviewers TEXT NOT NULL,
-    checks            TEXT NOT NULL
+    checks            TEXT NOT NULL,
+    wake_command      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS code_jobs (
@@ -94,6 +98,28 @@ CREATE TABLE IF NOT EXISTS delivery_jobs (
     dispatched     INTEGER NOT NULL DEFAULT 0,
     created_at_ms  INTEGER NOT NULL,
     finished_at_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS notify_jobs (
+    id             INTEGER PRIMARY KEY,
+    repository_id  INTEGER NOT NULL REFERENCES repositories(id),
+    task_id        INTEGER NOT NULL REFERENCES tasks(id),
+    sha            TEXT NOT NULL,
+    review_id      INTEGER NOT NULL,
+    status         TEXT NOT NULL,
+    payload        TEXT NOT NULL,
+    failure        TEXT,
+    created_at_ms  INTEGER NOT NULL,
+    finished_at_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS task_decisions (
+    task_id       INTEGER NOT NULL REFERENCES tasks(id),
+    sha           TEXT NOT NULL,
+    review_id     INTEGER NOT NULL,
+    decision      TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (task_id, sha, review_id)
 );
 
 CREATE TABLE IF NOT EXISTS pull_requests (
@@ -145,6 +171,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_running_per_repository
 
 CREATE UNIQUE INDEX IF NOT EXISTS delivery_jobs_one_running_per_repository
     ON delivery_jobs(repository_id) WHERE status = 'running';
+
+CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_per_review
+    ON notify_jobs(task_id, sha, review_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_repository
+    ON notify_jobs(repository_id) WHERE status = 'running';
 "#;
 
 #[derive(Debug, Serialize)]
@@ -157,6 +189,7 @@ pub struct Repository {
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Admitted,
+    AwaitingDecision,
     Cancelled,
     Checked,
     Failed,
@@ -168,6 +201,7 @@ impl TaskStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Admitted => ADMITTED,
+            Self::AwaitingDecision => AWAITING_DECISION,
             Self::Cancelled => CANCELLED,
             Self::Checked => CHECKED,
             Self::Failed => FAILED,
@@ -179,6 +213,7 @@ impl TaskStatus {
     fn parse(value: &str) -> Result<Self> {
         match value {
             ADMITTED => Ok(Self::Admitted),
+            AWAITING_DECISION => Ok(Self::AwaitingDecision),
             CANCELLED => Ok(Self::Cancelled),
             CHECKED => Ok(Self::Checked),
             FAILED => Ok(Self::Failed),
@@ -235,6 +270,10 @@ pub struct DeliverySettings {
     pub base_branch: String,
     pub trusted_reviewers: Vec<String>,
     pub checks: Vec<String>,
+    /// Host command that wakes the responsible AI orchestrator for a
+    /// `COMMENTED`-only review. The bounded payload is written to its stdin.
+    #[serde(default)]
+    pub wake_command: Option<String>,
 }
 
 impl DeliverySettings {
@@ -247,6 +286,9 @@ impl DeliverySettings {
         }
         for check in &self.checks {
             validate_text("checks", check)?;
+        }
+        if let Some(command) = &self.wake_command {
+            validate_text("wake_command", command)?;
         }
         Ok(())
     }
@@ -488,6 +530,95 @@ pub struct RepairAttempt {
     pub status: CodeJobStatus,
 }
 
+/// The orchestrator's answer for one exact `(sha, review_id)` review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskDecision {
+    Repair,
+    Merge,
+}
+
+impl TaskDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Repair => "repair",
+            Self::Merge => "merge",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "repair" => Ok(Self::Repair),
+            "merge" => Ok(Self::Merge),
+            other => Err(Error::internal(format!(
+                "unsupported task decision {other} in the database"
+            ))),
+        }
+    }
+}
+
+/// One recorded decision bound to an exact reviewed commit and review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionFact {
+    pub sha: String,
+    pub review_id: i64,
+    pub decision: TaskDecision,
+    pub created_at_ms: i64,
+}
+
+/// One durable attempt to wake the responsible orchestrator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyAttempt {
+    pub sha: String,
+    pub review_id: i64,
+    pub status: CodeJobStatus,
+}
+
+/// One bounded head check included in an orchestrator wakeup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyHeadCheck {
+    pub name: String,
+    pub run_id: i64,
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+/// The bounded facts delivered to the responsible orchestrator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyPayload {
+    pub task_id: i64,
+    pub repository_id: i64,
+    pub sha: String,
+    pub review_id: i64,
+    pub base_sha: String,
+    pub branch: Option<String>,
+    pub pr_number: Option<i64>,
+    pub pr_url: Option<String>,
+    pub head_sha: Option<String>,
+    pub base_branch: String,
+    pub merge_authorized: bool,
+    pub acceptance: Vec<String>,
+    pub review_state: String,
+    pub review: RepairFeedback,
+    pub local_checks: Vec<CheckEvidence>,
+    pub head_checks: Vec<NotifyHeadCheck>,
+}
+
+/// One single-shot, deduplicated `NotifyJob`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotifyJob {
+    pub id: i64,
+    pub repository_id: i64,
+    pub task_id: i64,
+    pub sha: String,
+    pub review_id: i64,
+    pub status: CodeJobStatus,
+    pub payload: NotifyPayload,
+    pub failure: Option<String>,
+    pub created_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
 /// Durable GitHub observation for one selected CI check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckFact {
@@ -519,6 +650,8 @@ pub struct DeliveryTaskSnapshot {
     pub review_comments: Vec<ReviewCommentFact>,
     pub checks: Vec<CheckFact>,
     pub repairs: Vec<RepairAttempt>,
+    pub decisions: Vec<DecisionFact>,
+    pub notifications: Vec<NotifyAttempt>,
 }
 
 impl DeliveryTaskSnapshot {
@@ -534,6 +667,12 @@ impl DeliveryTaskSnapshot {
         self.repairs
             .iter()
             .find(|repair| repair.source_sha == sha && repair.review_id == review_id)
+    }
+
+    pub fn notification(&self, sha: &str, review_id: i64) -> Option<&NotifyAttempt> {
+        self.notifications
+            .iter()
+            .find(|notify| notify.sha == sha && notify.review_id == review_id)
     }
 }
 
@@ -645,6 +784,7 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     ensure_column(&connection, "github_reviews", "submitted_at", "TEXT")?;
+    ensure_column(&connection, "repository_delivery", "wake_command", "TEXT")?;
     connection
         .execute(
             "INSERT OR IGNORE INTO database_identity (id, namespace) \
@@ -820,7 +960,7 @@ pub fn get_delivery_settings(
     get_repository(connection, repository_id)?;
     let stored = connection
         .query_row(
-            "SELECT owner, name, base_branch, trusted_reviewers, checks \
+            "SELECT owner, name, base_branch, trusted_reviewers, checks, wake_command \
              FROM repository_delivery WHERE repository_id = ?1",
             [repository_id],
             |row| {
@@ -830,11 +970,12 @@ pub fn get_delivery_settings(
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((owner, name, base_branch, trusted_reviewers, checks)) = stored else {
+    let Some((owner, name, base_branch, trusted_reviewers, checks, wake_command)) = stored else {
         return Ok(None);
     };
     Ok(Some(DeliverySettings {
@@ -843,6 +984,7 @@ pub fn get_delivery_settings(
         base_branch,
         trusted_reviewers: serde_json::from_str(&trusted_reviewers)?,
         checks: serde_json::from_str(&checks)?,
+        wake_command,
     }))
 }
 
@@ -860,21 +1002,23 @@ pub fn set_delivery_settings(
     get_repository(&transaction, repository_id)?;
     transaction.execute(
         "INSERT INTO repository_delivery \
-             (repository_id, owner, name, base_branch, trusted_reviewers, checks) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             (repository_id, owner, name, base_branch, trusted_reviewers, checks, wake_command) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
          ON CONFLICT(repository_id) DO UPDATE SET \
              owner = excluded.owner, \
              name = excluded.name, \
              base_branch = excluded.base_branch, \
              trusted_reviewers = excluded.trusted_reviewers, \
-             checks = excluded.checks",
+             checks = excluded.checks, \
+             wake_command = excluded.wake_command",
         params![
             repository_id,
             settings.owner,
             settings.name,
             settings.base_branch,
             trusted_reviewers,
-            checks
+            checks,
+            settings.wake_command
         ],
     )?;
     transaction.commit()?;
@@ -905,7 +1049,8 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
         )?;
         let active_job: i64 = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM code_jobs WHERE repository_id = ?1 AND status = ?2) \
-             OR EXISTS(SELECT 1 FROM delivery_jobs WHERE repository_id = ?1 AND status = ?2)",
+             OR EXISTS(SELECT 1 FROM delivery_jobs WHERE repository_id = ?1 AND status = ?2) \
+             OR EXISTS(SELECT 1 FROM notify_jobs WHERE repository_id = ?1 AND status = ?2)",
             params![repository_id, RUNNING],
             |row| row.get(0),
         )?;
@@ -953,9 +1098,9 @@ fn get_checked_task(connection: &Connection, repository_id: i64) -> Result<Optio
         .query_row(
             "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure, \
                     published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
-             FROM tasks WHERE repository_id = ?1 AND status = ?2 AND delivery_pending = 1 \
+             FROM tasks WHERE repository_id = ?1 AND status IN (?2, ?3) AND delivery_pending = 1 \
              ORDER BY id LIMIT 1",
-            params![repository_id, CHECKED],
+            params![repository_id, CHECKED, AWAITING_DECISION],
             stored_task_row,
         )
         .optional()?
@@ -963,7 +1108,10 @@ fn get_checked_task(connection: &Connection, repository_id: i64) -> Result<Optio
         .transpose()
 }
 
-fn load_delivery_task(connection: &Connection, task: Task) -> Result<DeliveryTaskSnapshot> {
+pub(crate) fn load_delivery_task(
+    connection: &Connection,
+    task: Task,
+) -> Result<DeliveryTaskSnapshot> {
     let pr = connection
         .query_row(
             "SELECT number, url, state, head_sha, head_ref, base_branch, merged \
@@ -1041,6 +1189,8 @@ fn load_delivery_task(connection: &Connection, task: Task) -> Result<DeliveryTas
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let decisions = load_decision_facts(connection, task.id)?;
+    let notifications = load_notify_attempts(connection, task.id)?;
     let mut statement = connection.prepare(
         "SELECT sha, name, run_id, status, conclusion \
          FROM github_check_runs WHERE task_id = ?1 ORDER BY name, run_id",
@@ -1064,7 +1214,72 @@ fn load_delivery_task(connection: &Connection, task: Task) -> Result<DeliveryTas
         review_comments,
         checks,
         repairs,
+        decisions,
+        notifications,
     })
+}
+
+fn load_decision_facts(connection: &Connection, task_id: i64) -> Result<Vec<DecisionFact>> {
+    let mut statement = connection.prepare(
+        "SELECT sha, review_id, decision, created_at_ms \
+         FROM task_decisions WHERE task_id = ?1 ORDER BY created_at_ms, review_id",
+    )?;
+    let rows = statement
+        .query_map([task_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(sha, review_id, decision, created_at_ms)| {
+            Ok(DecisionFact {
+                sha,
+                review_id,
+                decision: TaskDecision::parse(&decision)?,
+                created_at_ms,
+            })
+        })
+        .collect()
+}
+
+fn load_notify_attempts(connection: &Connection, task_id: i64) -> Result<Vec<NotifyAttempt>> {
+    let mut statement = connection.prepare(
+        "SELECT sha, review_id, status FROM notify_jobs \
+         WHERE task_id = ?1 ORDER BY created_at_ms, id",
+    )?;
+    let rows = statement
+        .query_map([task_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(sha, review_id, status)| {
+            Ok(NotifyAttempt {
+                sha,
+                review_id,
+                status: CodeJobStatus::parse(&status)?,
+            })
+        })
+        .collect()
+}
+
+/// Load exactly the decision and wakeup facts that gate one delivery action.
+pub fn delivery_control_facts(
+    connection: &Connection,
+    task_id: i64,
+) -> Result<(Vec<DecisionFact>, Vec<NotifyAttempt>)> {
+    Ok((
+        load_decision_facts(connection, task_id)?,
+        load_notify_attempts(connection, task_id)?,
+    ))
 }
 
 pub fn admit_task(
@@ -1155,8 +1370,10 @@ pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
             "task {id} has already dispatched a merge and cannot be cancelled"
         )));
     }
-    if !matches!(task.status, TaskStatus::Admitted)
-        && !(task.status == TaskStatus::Checked && task.delivery_pending)
+    if !matches!(
+        task.status,
+        TaskStatus::Admitted | TaskStatus::AwaitingDecision
+    ) && !(task.status == TaskStatus::Checked && task.delivery_pending)
     {
         return Err(Error::conflict(format!(
             "task {id} is {} and cannot be cancelled",
@@ -1205,13 +1422,15 @@ pub fn fail_delivery_task(connection: &mut Connection, id: i64, failure: &str) -
     }
     transaction.execute(
         "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
-         WHERE id = ?3 AND (status = ?4 OR (status = ?5 AND delivery_pending = 1))",
+         WHERE id = ?3 AND (status = ?4 \
+             OR (status IN (?5, ?6) AND delivery_pending = 1))",
         params![
             TaskStatus::Failed.as_str(),
             failure,
             id,
             TaskStatus::Admitted.as_str(),
-            TaskStatus::Checked.as_str()
+            TaskStatus::Checked.as_str(),
+            TaskStatus::AwaitingDecision.as_str()
         ],
     )?;
     let task = get_task(&transaction, id)?;
@@ -1228,7 +1447,10 @@ pub fn mark_task_reviewed_pr(connection: &mut Connection, id: i64) -> Result<Tas
 pub fn mark_task_merged(connection: &mut Connection, id: i64) -> Result<Task> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get_task(&transaction, id)?;
-    if !matches!(task.status, TaskStatus::Checked | TaskStatus::Cancelled) {
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision | TaskStatus::Cancelled
+    ) {
         return Err(Error::conflict(format!(
             "task {id} is {} and cannot record a merge",
             task.status.as_str()
@@ -1250,7 +1472,11 @@ fn finish_task_status(connection: &mut Connection, id: i64, status: TaskStatus) 
         transaction.commit()?;
         return Ok(task);
     }
-    if task.status != TaskStatus::Checked || !task.delivery_pending {
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) || !task.delivery_pending
+    {
         return Err(Error::conflict(format!(
             "task {id} is {} without pending delivery and cannot finish delivery",
             task.status.as_str()
@@ -1281,7 +1507,11 @@ pub fn start_delivery_job(
             "task {task_id} does not belong to repository {repository_id}"
         )));
     }
-    if task.status != TaskStatus::Checked || !task.delivery_pending {
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) || !task.delivery_pending
+    {
         return Err(Error::conflict(format!(
             "task {task_id} is {} without pending delivery and cannot start delivery",
             task.status.as_str()
@@ -1335,7 +1565,11 @@ pub fn dispatch_delivery_job(connection: &mut Connection, job_id: i64) -> Result
         )));
     }
     let task = get_task(&transaction, job.task_id)?;
-    if task.status != TaskStatus::Checked || !task.delivery_pending {
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) || !task.delivery_pending
+    {
         return Err(Error::conflict(format!(
             "task {} is not awaiting merge dispatch",
             job.task_id
@@ -1677,8 +1911,10 @@ pub fn record_observation(
 ) -> Result<bool> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get_task(&transaction, task_id)?;
-    if task.status != TaskStatus::Checked
-        || !task.delivery_pending
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) || !task.delivery_pending
         || task.published_sha.as_deref() != expected_published_sha
     {
         return Ok(false);
@@ -1700,6 +1936,7 @@ pub fn repair_feedback(
     reviewed_sha: &str,
     review_id: i64,
     trusted_reviewers: &[String],
+    allow_commented: bool,
 ) -> Result<Option<RepairFeedback>> {
     let review = connection
         .query_row(
@@ -1720,7 +1957,8 @@ pub fn repair_feedback(
     let Some((review_id, sha, state, author, body)) = review else {
         return Ok(None);
     };
-    if state != "CHANGES_REQUESTED"
+    let allowed = state == "CHANGES_REQUESTED" || (allow_commented && state == "COMMENTED");
+    if !allowed
         || !trusted_reviewers
             .iter()
             .any(|trusted| trusted.eq_ignore_ascii_case(&author))
@@ -1789,12 +2027,12 @@ pub fn delivery_ownership_facts(connection: &Connection) -> Result<Vec<(i64, Opt
     let mut statement = connection.prepare(
         "SELECT r.id, (\
              SELECT t.id FROM tasks t \
-             WHERE t.repository_id = r.id AND t.status = ?1 AND t.delivery_pending = 1 \
+             WHERE t.repository_id = r.id AND t.status IN (?1, ?2) AND t.delivery_pending = 1 \
              ORDER BY t.id LIMIT 1\
          ) FROM repositories r ORDER BY r.id",
     )?;
     let facts = statement
-        .query_map([CHECKED], |row| {
+        .query_map(params![CHECKED, AWAITING_DECISION], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1816,10 +2054,10 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
          FROM tasks t \
          JOIN repository_delivery d ON d.repository_id = t.repository_id \
          JOIN pull_requests p ON p.task_id = t.id \
-         WHERE t.status = ?1 AND t.delivery_pending = 1 ORDER BY t.id",
+         WHERE t.status IN (?1, ?2) AND t.delivery_pending = 1 ORDER BY t.id",
     )?;
     let rows = statement
-        .query_map([CHECKED], |row| {
+        .query_map(params![CHECKED, AWAITING_DECISION], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
@@ -1845,6 +2083,360 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
         });
     }
     Ok(observations)
+}
+
+/// Create one deduplicated `NotifyJob` and move its Task to `awaiting_decision`.
+///
+/// The transaction re-evaluates the pure delivery decision so a poll that
+/// already moved the facts cannot wake the orchestrator for a stale review.
+/// The unique `(task_id, sha, review_id)` index is the authority for
+/// at-most-once wakeup per review.
+pub fn start_notify_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+) -> Result<Option<NotifyJob>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.repository_id != repository_id {
+        return Err(Error::invalid(format!(
+            "task {task_id} does not belong to repository {repository_id}"
+        )));
+    }
+    let snapshot = load_delivery_task(&transaction, task)?;
+    let settings = snapshot.task.delivery.clone().ok_or_else(|| {
+        Error::invalid(format!(
+            "task {task_id} has no bound GitHub delivery settings"
+        ))
+    })?;
+    let requested = matches!(
+        crate::reconcile::decide_delivery(&settings, &snapshot),
+        crate::reconcile::Decision::StartNotifyJob {
+            task_id: decision_task,
+            sha: decision_sha,
+            review_id: decision_review,
+        } if decision_task == task_id
+            && decision_sha == sha
+            && decision_review == review_id
+    );
+    if !requested {
+        return Ok(None);
+    }
+    let review = repair_feedback(
+        &transaction,
+        task_id,
+        sha,
+        review_id,
+        &settings.trusted_reviewers,
+        true,
+    )?
+    .ok_or_else(|| {
+        Error::conflict(format!(
+            "review {review_id} is no longer a trusted COMMENTED review on {sha}"
+        ))
+    })?;
+    let payload = notify_payload(&transaction, &snapshot, &settings, review)?;
+    let payload = serde_json::to_string(&payload)?;
+    let created_at_ms = now_ms()?;
+    if let Err(error) = transaction.execute(
+        "INSERT INTO notify_jobs \
+             (repository_id, task_id, sha, review_id, status, payload, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            repository_id,
+            task_id,
+            sha,
+            review_id,
+            CodeJobStatus::Running.as_str(),
+            payload,
+            created_at_ms
+        ],
+    ) {
+        return Err(map_notify_job_error(error, sha, review_id));
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1 WHERE id = ?2 AND status = ?3",
+        params![AWAITING_DECISION, task_id, CHECKED],
+    )?;
+    let job = get_notify_job(&transaction, transaction.last_insert_rowid())?;
+    transaction.commit()?;
+    Ok(Some(job))
+}
+
+fn map_notify_job_error(error: rusqlite::Error, sha: &str, review_id: i64) -> Error {
+    match &error {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Error::conflict(format!(
+                "an orchestrator wakeup is already recorded for review {review_id} on {sha}"
+            ))
+        }
+        _ => Error::Database(error),
+    }
+}
+
+fn notify_payload(
+    connection: &Connection,
+    snapshot: &DeliveryTaskSnapshot,
+    settings: &DeliverySettings,
+    review: RepairFeedback,
+) -> Result<NotifyPayload> {
+    let mut local_checks = match latest_code_job_for_task(connection, snapshot.task.id)? {
+        Some(job) => job.checks,
+        None => Vec::new(),
+    };
+    local_checks.truncate(MAX_NOTIFY_LOCAL_CHECKS);
+    for check in &mut local_checks {
+        check.output = truncate_text(std::mem::take(&mut check.output), MAX_NOTIFY_CHECK_OUTPUT);
+    }
+    let head_checks = snapshot
+        .checks_for(&review.reviewed_sha)
+        .map(|check| NotifyHeadCheck {
+            name: check.name.clone(),
+            run_id: check.run_id,
+            status: check.status.clone(),
+            conclusion: check.conclusion.clone(),
+        })
+        .take(MAX_NOTIFY_LOCAL_CHECKS)
+        .collect();
+    Ok(NotifyPayload {
+        task_id: snapshot.task.id,
+        repository_id: snapshot.task.repository_id,
+        sha: review.reviewed_sha.clone(),
+        review_id: review.review_id,
+        base_sha: snapshot.task.base_sha.clone(),
+        branch: snapshot.task.branch.clone(),
+        pr_number: snapshot.task.pr_number,
+        pr_url: snapshot.task.pr_url.clone(),
+        head_sha: snapshot.pr.as_ref().map(|pr| pr.head_sha.clone()),
+        base_branch: settings.base_branch.clone(),
+        merge_authorized: snapshot.task.authorization.merge,
+        acceptance: snapshot.task.acceptance.clone(),
+        review_state: "COMMENTED".to_owned(),
+        review,
+        local_checks,
+        head_checks,
+    })
+}
+
+pub fn get_notify_job(connection: &Connection, id: i64) -> Result<NotifyJob> {
+    let stored = connection
+        .query_row(
+            "SELECT id, repository_id, task_id, sha, review_id, status, payload, failure, \
+                    created_at_ms, finished_at_ms \
+             FROM notify_jobs WHERE id = ?1",
+            [id],
+            stored_notify_job_row,
+        )
+        .optional()?
+        .ok_or_else(|| Error::not_found(format!("notify job {id} does not exist")))?;
+    stored.into_job()
+}
+
+pub fn list_notify_jobs(connection: &Connection, task_id: i64) -> Result<Vec<NotifyJob>> {
+    let mut statement = connection.prepare(
+        "SELECT id, repository_id, task_id, sha, review_id, status, payload, failure, \
+                created_at_ms, finished_at_ms \
+         FROM notify_jobs WHERE task_id = ?1 ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map([task_id], stored_notify_job_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(StoredNotifyJob::into_job).collect()
+}
+
+/// Finish one `NotifyJob`; a genuine wakeup failure also fails its Task.
+pub fn finish_notify_job(
+    connection: &mut Connection,
+    job_id: i64,
+    status: CodeJobStatus,
+    failure: Option<&str>,
+) -> Result<NotifyJob> {
+    if status == CodeJobStatus::Running {
+        return Err(Error::internal("cannot finish a notify job as running"));
+    }
+    let finished_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = get_notify_job(&transaction, job_id)?;
+    if job.status != CodeJobStatus::Running {
+        return Err(Error::conflict(format!(
+            "notify job {job_id} is already terminal"
+        )));
+    }
+    transaction.execute(
+        "UPDATE notify_jobs SET status = ?1, failure = ?2, finished_at_ms = ?3 WHERE id = ?4",
+        params![status.as_str(), failure, finished_at_ms, job_id],
+    )?;
+    if status == CodeJobStatus::Failed {
+        transaction.execute(
+            "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
+             WHERE id = ?3 AND status = ?4",
+            params![
+                FAILED,
+                failure.unwrap_or("responsible orchestrator wakeup failed"),
+                job.task_id,
+                AWAITING_DECISION
+            ],
+        )?;
+    }
+    let job = get_notify_job(&transaction, job_id)?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+/// Mark wakeups interrupted by a prior daemon instance.
+///
+/// Their Task stays in `awaiting_decision` until the reconciler fails it
+/// closed: an unconfirmed wakeup must never silently wait for a human.
+pub fn mark_running_notify_jobs_interrupted(connection: &mut Connection) -> Result<()> {
+    let finished_at_ms = now_ms()?;
+    connection.execute(
+        "UPDATE notify_jobs SET status = ?1, finished_at_ms = ?2 WHERE status = ?3",
+        params![INTERRUPTED, finished_at_ms, CodeJobStatus::Running.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Record one `(sha, review_id)`-bound orchestrator decision.
+///
+/// The decision is accepted only after a successful wakeup for that exact
+/// trusted `COMMENTED` review on the exact current head. It cannot change the
+/// review fact, repository trust, merge authority, or selected checks.
+pub fn record_decision(
+    connection: &mut Connection,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+    decision: TaskDecision,
+) -> Result<Task> {
+    let created_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.status != TaskStatus::AwaitingDecision {
+        return Err(Error::conflict(format!(
+            "task {task_id} is {} and is not awaiting a decision",
+            task.status.as_str()
+        )));
+    }
+    if task.candidate_sha.as_deref() != Some(sha) || task.published_sha.as_deref() != Some(sha) {
+        return Err(Error::conflict(format!(
+            "decision for {sha} is stale; task {task_id} is bound to a different head"
+        )));
+    }
+    let pr = transaction
+        .query_row(
+            "SELECT state, head_sha, merged FROM pull_requests WHERE task_id = ?1",
+            [task_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            Error::conflict(format!(
+                "task {task_id} has no pull request for decision {sha}"
+            ))
+        })?;
+    if pr.0 != "open" || pr.2 || pr.1 != sha {
+        return Err(Error::conflict(format!(
+            "decision for {sha} is stale; the task pull request is not open at that head"
+        )));
+    }
+    let settings = task.delivery.clone().ok_or_else(|| {
+        Error::conflict(format!(
+            "task {task_id} has no trusted delivery settings for a decision"
+        ))
+    })?;
+    let review = transaction
+        .query_row(
+            "SELECT sha, state, author FROM github_reviews \
+             WHERE task_id = ?1 AND review_id = ?2",
+            params![task_id, review_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            Error::conflict(format!(
+                "review {review_id} does not exist for task {task_id}"
+            ))
+        })?;
+    if review.0 != sha || review.1 != "COMMENTED" {
+        return Err(Error::conflict(format!(
+            "review {review_id} is not a COMMENTED review on {sha}"
+        )));
+    }
+    if !settings
+        .trusted_reviewers
+        .iter()
+        .any(|trusted| trusted.eq_ignore_ascii_case(&review.2))
+    {
+        return Err(Error::conflict(format!(
+            "review {review_id} is not from a trusted reviewer"
+        )));
+    }
+    let wakeup: i64 = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notify_jobs \
+         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND status = ?4)",
+        params![task_id, sha, review_id, CodeJobStatus::Succeeded.as_str()],
+        |row| row.get(0),
+    )?;
+    if wakeup == 0 {
+        return Err(Error::conflict(format!(
+            "responsible orchestrator wakeup for review {review_id} on {sha} is not confirmed"
+        )));
+    }
+    if let Err(error) = transaction.execute(
+        "INSERT INTO task_decisions (task_id, sha, review_id, decision, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![task_id, sha, review_id, decision.as_str(), created_at_ms],
+    ) {
+        return Err(match &error {
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Error::conflict(format!(
+                    "a decision is already recorded for review {review_id} on {sha}"
+                ))
+            }
+            _ => Error::Database(error),
+        });
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1 WHERE id = ?2 AND status = ?3",
+        params![CHECKED, task_id, AWAITING_DECISION],
+    )?;
+    let task = get_task(&transaction, task_id)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+/// Whether an exact repair decision exists for this review.
+pub fn repair_decision_exists(
+    connection: &Connection,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+) -> Result<bool> {
+    let found: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_decisions \
+         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND decision = ?4)",
+        params![task_id, sha, review_id, TaskDecision::Repair.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(found != 0)
 }
 
 /// Create the durable `CodeJob` record before any VM is created.
@@ -1931,12 +2523,19 @@ pub fn start_repair_code_job(
     if !requested {
         return Ok(None);
     }
+    let allow_commented = repair_decision_exists(
+        &transaction,
+        task_id,
+        &feedback.reviewed_sha,
+        feedback.review_id,
+    )?;
     let Some(feedback) = repair_feedback(
         &transaction,
         task_id,
         &feedback.reviewed_sha,
         feedback.review_id,
         &settings.trusted_reviewers,
+        allow_commented,
     )?
     else {
         return Ok(None);
@@ -2390,6 +2989,51 @@ fn delivery_job_row(row: &Row<'_>) -> rusqlite::Result<StoredDeliveryJob> {
     })
 }
 
+struct StoredNotifyJob {
+    id: i64,
+    repository_id: i64,
+    task_id: i64,
+    sha: String,
+    review_id: i64,
+    status: String,
+    payload: String,
+    failure: Option<String>,
+    created_at_ms: i64,
+    finished_at_ms: Option<i64>,
+}
+
+impl StoredNotifyJob {
+    fn into_job(self) -> Result<NotifyJob> {
+        Ok(NotifyJob {
+            id: self.id,
+            repository_id: self.repository_id,
+            task_id: self.task_id,
+            sha: self.sha,
+            review_id: self.review_id,
+            status: CodeJobStatus::parse(&self.status)?,
+            payload: serde_json::from_str(&self.payload)?,
+            failure: self.failure,
+            created_at_ms: self.created_at_ms,
+            finished_at_ms: self.finished_at_ms,
+        })
+    }
+}
+
+fn stored_notify_job_row(row: &Row<'_>) -> rusqlite::Result<StoredNotifyJob> {
+    Ok(StoredNotifyJob {
+        id: row.get(0)?,
+        repository_id: row.get(1)?,
+        task_id: row.get(2)?,
+        sha: row.get(3)?,
+        review_id: row.get(4)?,
+        status: row.get(5)?,
+        payload: row.get(6)?,
+        failure: row.get(7)?,
+        created_at_ms: row.get(8)?,
+        finished_at_ms: row.get(9)?,
+    })
+}
+
 struct StoredCodeJob {
     id: i64,
     repository_id: i64,
@@ -2459,12 +3103,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CodeJobStatus, DeliverySettings, ProjectCheck, PullRequestFact, RepairComment,
-        RepairFeedback, RepositoryConfiguration, ReviewCommentFact, ReviewFact, TaskAuthorization,
-        TaskStatus, admit_task, finish_code_job, get_checked_task, get_task, list_code_jobs,
+        CheckEvidence, CheckKind, CheckStatus, CodeJobStatus, DeliverySettings, ProjectCheck,
+        PullRequestFact, RepairComment, RepairFeedback, RepositoryConfiguration, ReviewCommentFact,
+        ReviewFact, TaskAuthorization, TaskDecision, TaskStatus, admit_task, finish_code_job,
+        finish_notify_job, get_checked_task, get_task, list_code_jobs, list_notify_jobs,
         load_delivery_task, open, reconciliation_snapshots, record_code_job_candidate,
-        record_pull_request, register_repository, repair_feedback, set_delivery_settings,
-        set_repository_configuration, start_code_job, start_repair_code_job, upsert_review,
+        record_decision, record_pull_request, register_repository, repair_feedback,
+        set_delivery_settings, set_repository_configuration, start_code_job, start_notify_job,
+        start_repair_code_job, upsert_review,
     };
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2589,6 +3235,7 @@ mod tests {
                 base_branch: "main".to_owned(),
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: vec!["compte-rendu".to_owned()],
+                wake_command: None,
             },
         )
         .expect("delivery settings");
@@ -2644,6 +3291,7 @@ mod tests {
                 base_branch: "main".to_owned(),
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: vec!["compte-rendu".to_owned()],
+                wake_command: None,
             },
         )
         .expect("delivery settings");
@@ -2727,6 +3375,7 @@ mod tests {
                 base_branch: "main".to_owned(),
                 trusted_reviewers: Vec::new(),
                 checks: Vec::new(),
+                wake_command: None,
             },
         )
         .expect_err("blank owner");
@@ -2745,6 +3394,7 @@ mod tests {
                 base_branch: "main".to_owned(),
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: vec!["compte-rendu".to_owned()],
+                wake_command: None,
             },
         )
         .expect("delivery settings");
@@ -2936,6 +3586,7 @@ mod tests {
             CANDIDATE,
             5,
             &["compte-rendu".to_owned()],
+            false,
         )
         .expect("feedback")
         .expect("triggering feedback");
@@ -2977,7 +3628,8 @@ mod tests {
                 task_id,
                 CANDIDATE,
                 5,
-                &["compte-rendu".to_owned()]
+                &["compte-rendu".to_owned()],
+                false,
             )
             .expect("feedback")
             .is_none()
@@ -2988,7 +3640,8 @@ mod tests {
                 task_id,
                 CANDIDATE,
                 5,
-                &["someone-else".to_owned()]
+                &["someone-else".to_owned()],
+                false,
             )
             .expect("feedback")
             .is_none()
@@ -3055,6 +3708,7 @@ mod tests {
             CANDIDATE,
             5,
             &["compte-rendu".to_owned()],
+            false,
         )
         .expect("feedback")
         .expect("prepared feedback");
@@ -3090,6 +3744,7 @@ mod tests {
             CANDIDATE,
             5,
             &["compte-rendu".to_owned()],
+            false,
         )
         .expect("feedback")
         .expect("prepared feedback");
@@ -3206,5 +3861,251 @@ mod tests {
         let snapshot = load_delivery_task(&connection, task).expect("snapshot");
         assert_eq!(snapshot.review_comments.len(), 1);
         assert_eq!(snapshot.review_comments[0].body, "updated");
+    }
+
+    fn commented_ready(connection: &mut rusqlite::Connection) -> (i64, i64) {
+        let task_id = checked_task(connection);
+        let repository_id = connection
+            .query_row(
+                "SELECT repository_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .expect("repository id");
+        record_pull_request(
+            connection,
+            task_id,
+            &PullRequestFact {
+                number: 12,
+                url: "https://example.invalid/pull/12".to_owned(),
+                state: "open".to_owned(),
+                head_sha: CANDIDATE.to_owned(),
+                head_ref: "usine/test/task-1".to_owned(),
+                base_branch: "main".to_owned(),
+                merged: false,
+            },
+        )
+        .expect("pull request");
+        upsert_review(
+            connection,
+            task_id,
+            &ReviewFact {
+                review_id: 5,
+                sha: CANDIDATE.to_owned(),
+                state: "COMMENTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "consider the boundary".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+            },
+        )
+        .expect("commented review");
+        (task_id, repository_id)
+    }
+
+    fn local_check_evidence(connection: &rusqlite::Connection, task_id: i64) {
+        let repository_id: i64 = connection
+            .query_row(
+                "SELECT repository_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .expect("repository id");
+        let checks = serde_json::to_string(&vec![CheckEvidence {
+            id: "acceptance".to_owned(),
+            kind: CheckKind::Acceptance,
+            command: "true".to_owned(),
+            status: CheckStatus::Passed,
+            exit_code: Some(0),
+            output: "passed".to_owned(),
+        }])
+        .expect("checks json");
+        connection
+            .execute(
+                "INSERT INTO code_jobs \
+                     (repository_id, task_id, status, source_sha, candidate_sha, \
+                      implementer_vm, verifier_vm, checks, created_at_ms) \
+                 VALUES (?1, ?2, 'succeeded', ?3, ?3, 'implementer', 'verifier', ?4, 1)",
+                rusqlite::params![repository_id, task_id, SHA, checks],
+            )
+            .expect("code job evidence");
+    }
+
+    fn wake(connection: &mut rusqlite::Connection, task_id: i64, repository_id: i64) {
+        let job = start_notify_job(connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("notify started");
+        finish_notify_job(connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("notify finished");
+    }
+
+    #[test]
+    fn commented_review_transitions_to_awaiting_decision_and_deduplicates_wakeups() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        local_check_evidence(&connection, task_id);
+
+        let job = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("notify started");
+        assert_eq!(job.payload.review.review_id, 5);
+        assert_eq!(job.payload.review.body, "consider the boundary");
+        assert_eq!(job.payload.sha, CANDIDATE);
+        assert_eq!(job.payload.head_sha.as_deref(), Some(CANDIDATE));
+        assert_eq!(job.payload.local_checks.len(), 1);
+        assert_eq!(job.payload.local_checks[0].id, "acceptance");
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision
+        );
+
+        assert!(
+            start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+                .expect("deduplicated wakeup is not an error")
+                .is_none()
+        );
+        finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("notify finished");
+        assert!(
+            start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+                .expect("completed wakeup is not repeated")
+                .is_none()
+        );
+        assert_eq!(
+            list_notify_jobs(&connection, task_id).expect("jobs").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_decision_is_bound_to_its_sha_and_preserves_the_commented_fact() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        wake(&mut connection, task_id, repository_id);
+
+        let task = record_decision(&mut connection, task_id, CANDIDATE, 5, TaskDecision::Merge)
+            .expect("decision");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+        let snapshot =
+            load_delivery_task(&connection, get_task(&connection, task_id).expect("task"))
+                .expect("snapshot");
+        assert_eq!(snapshot.reviews[0].state, "COMMENTED");
+        assert_eq!(snapshot.decisions.len(), 1);
+        assert_eq!(snapshot.decisions[0].sha, CANDIDATE);
+        assert_eq!(snapshot.decisions[0].review_id, 5);
+        assert_eq!(snapshot.decisions[0].decision, TaskDecision::Merge);
+        assert!(matches!(
+            record_decision(&mut connection, task_id, CANDIDATE, 5, TaskDecision::Merge),
+            Err(crate::error::Error::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn stale_and_unauthorized_decisions_are_rejected() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+
+        let stale = record_decision(&mut connection, task_id, STALE, 5, TaskDecision::Merge)
+            .expect_err("stale head");
+        assert!(matches!(stale, crate::error::Error::Conflict(_)));
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::Checked,
+            "a rejected decision must not move the Task"
+        );
+
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "COMMENTED".to_owned(),
+                author: "bystander".to_owned(),
+                body: "untrusted".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:02Z".to_owned()),
+            },
+        )
+        .expect("bystander review");
+        wake(&mut connection, task_id, repository_id);
+        let unauthorized =
+            record_decision(&mut connection, task_id, CANDIDATE, 6, TaskDecision::Merge)
+                .expect_err("untrusted reviewer");
+        assert!(matches!(unauthorized, crate::error::Error::Conflict(_)));
+
+        let stale_review = record_decision(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            99,
+            TaskDecision::Repair,
+        )
+        .expect_err("unknown review");
+        assert!(matches!(stale_review, crate::error::Error::Conflict(_)));
+    }
+
+    #[test]
+    fn a_decision_before_a_confirmed_wakeup_is_rejected() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        let job = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("notify started");
+        assert!(matches!(
+            record_decision(&mut connection, task_id, CANDIDATE, 5, TaskDecision::Repair),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        finish_notify_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Failed,
+            Some("wake failed"),
+        )
+        .expect("failed notify");
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::Failed
+        );
+    }
+
+    #[test]
+    fn the_orchestrator_payload_is_bounded() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        connection
+            .execute(
+                "UPDATE github_reviews SET body = ?1 WHERE task_id = ?2 AND review_id = 5",
+                rusqlite::params!["x".repeat(super::MAX_REPAIR_FEEDBACK_LENGTH * 2), task_id],
+            )
+            .expect("large review body");
+        for comment_id in 0i64..100 {
+            comment(
+                &mut connection,
+                task_id,
+                comment_id,
+                5,
+                CANDIDATE,
+                &"y".repeat(10_000),
+            );
+        }
+        let job = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("notify started");
+        assert!(
+            job.payload.review.body.len() <= super::MAX_REPAIR_FEEDBACK_LENGTH + 4,
+            "review feedback must be bounded"
+        );
+        assert!(job.payload.review.comments.len() <= super::MAX_REPAIR_COMMENTS);
+        assert!(
+            serde_json::to_string(&job.payload)
+                .expect("payload json")
+                .len()
+                < 128 * 1024
+        );
     }
 }

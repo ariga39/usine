@@ -1,5 +1,6 @@
 use crate::store::{
-    CheckFact, DeliverySettings, DeliveryTaskSnapshot, RepositorySnapshot, ReviewFact, TaskStatus,
+    CheckFact, DeliverySettings, DeliveryTaskSnapshot, RepositorySnapshot, ReviewFact,
+    TaskDecision, TaskStatus,
 };
 
 /// The single next action for one repository.
@@ -13,6 +14,12 @@ pub enum Decision {
     StartRepairCodeJob {
         task_id: i64,
         reviewed_sha: String,
+        review_id: i64,
+    },
+    /// Wake the responsible orchestrator once for one `COMMENTED` review.
+    StartNotifyJob {
+        task_id: i64,
+        sha: String,
         review_id: i64,
     },
     /// Push the verified candidate and create or reuse its pull request.
@@ -75,7 +82,10 @@ pub(crate) fn decide_delivery(
             failure: "delivery task has no verified candidate SHA".to_owned(),
         };
     };
-    if task.status != TaskStatus::Checked {
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) {
         return Decision::Idle;
     }
     let Some(branch) = task.branch.clone() else {
@@ -166,24 +176,134 @@ pub(crate) fn decide_delivery(
             review_id: trigger.review_id,
         };
     }
-    if !selected_checks_pass(settings, snapshot, &candidate_sha) {
-        return Decision::Idle;
-    }
-    if !verdict.approved {
-        return Decision::Idle;
-    }
-    if task.authorization.merge {
-        Decision::StartMergeJob {
-            task_id,
-            expected_sha: candidate_sha,
-            pr_number: pr.number,
+    if verdict.approved {
+        if !selected_checks_pass(settings, snapshot, &candidate_sha) {
+            return Decision::Idle;
         }
-    } else {
-        Decision::FinishReviewedPr {
-            task_id,
-            expected_sha: candidate_sha,
-        }
+        return if task.authorization.merge {
+            Decision::StartMergeJob {
+                task_id,
+                expected_sha: candidate_sha,
+                pr_number: pr.number,
+            }
+        } else {
+            Decision::FinishReviewedPr {
+                task_id,
+                expected_sha: candidate_sha,
+            }
+        };
     }
+
+    // A decision is bound to its exact `(sha, review_id)` and only applies
+    // while that trusted review remains an effective `COMMENTED` fact. A newer
+    // unresolved `CHANGES_REQUESTED` was handled above and therefore always
+    // takes precedence over an earlier `merge` decision.
+    if let Some(decision) =
+        applicable_decision(snapshot, &candidate_sha, &settings.trusted_reviewers)
+    {
+        return match decision.decision {
+            TaskDecision::Repair => {
+                if snapshot
+                    .repair_attempt(&decision.sha, decision.review_id)
+                    .is_some()
+                {
+                    Decision::Idle
+                } else {
+                    Decision::StartRepairCodeJob {
+                        task_id,
+                        reviewed_sha: decision.sha.clone(),
+                        review_id: decision.review_id,
+                    }
+                }
+            }
+            TaskDecision::Merge => {
+                if !selected_checks_pass(settings, snapshot, &candidate_sha) {
+                    return Decision::Idle;
+                }
+                if task.authorization.merge {
+                    Decision::StartMergeJob {
+                        task_id,
+                        expected_sha: candidate_sha,
+                        pr_number: pr.number,
+                    }
+                } else {
+                    Decision::FinishReviewedPr {
+                        task_id,
+                        expected_sha: candidate_sha,
+                    }
+                }
+            }
+        };
+    }
+
+    let Some(trigger) = latest_commented(reviews.iter().copied(), &settings.trusted_reviewers)
+    else {
+        return Decision::Idle;
+    };
+    match snapshot.notification(&trigger.sha, trigger.review_id) {
+        None => Decision::StartNotifyJob {
+            task_id,
+            sha: trigger.sha.clone(),
+            review_id: trigger.review_id,
+        },
+        Some(notify) => match notify.status {
+            crate::store::CodeJobStatus::Failed | crate::store::CodeJobStatus::Interrupted => {
+                Decision::FailTask {
+                    task_id,
+                    failure: format!(
+                        "responsible orchestrator wakeup for review {} on {} did not complete",
+                        trigger.review_id, trigger.sha
+                    ),
+                }
+            }
+            _ => Decision::Idle,
+        },
+    }
+}
+
+/// Select the latest recorded decision that still binds the exact head.
+fn applicable_decision<'a>(
+    snapshot: &'a DeliveryTaskSnapshot,
+    sha: &str,
+    trusted_reviewers: &[String],
+) -> Option<&'a crate::store::DecisionFact> {
+    snapshot
+        .decisions
+        .iter()
+        .filter(|decision| decision.sha == sha)
+        .filter(|decision| {
+            snapshot.reviews_for(sha).any(|review| {
+                review.review_id == decision.review_id
+                    && review.state == "COMMENTED"
+                    && trusted_reviewers
+                        .iter()
+                        .any(|trusted| trusted.eq_ignore_ascii_case(&review.author))
+            })
+        })
+        .max_by(|left, right| {
+            left.created_at_ms
+                .cmp(&right.created_at_ms)
+                .then_with(|| left.review_id.cmp(&right.review_id))
+        })
+}
+
+/// Select the newest trusted submitted `COMMENTED` review on the head.
+pub fn latest_commented<'a>(
+    reviews: impl Iterator<Item = &'a ReviewFact>,
+    trusted_reviewers: &[String],
+) -> Option<&'a ReviewFact> {
+    reviews
+        .filter(|review| review.state == "COMMENTED")
+        .filter(|review| {
+            trusted_reviewers
+                .iter()
+                .any(|trusted| trusted.eq_ignore_ascii_case(&review.author))
+        })
+        .max_by(|left, right| {
+            left.submitted_at
+                .cmp(&right.submitted_at)
+                .then_with(|| left.review_id.cmp(&right.review_id))
+        })
 }
 
 /// Whether every selected CI check passed on the exact candidate commit.
@@ -351,6 +471,7 @@ mod tests {
             base_branch: "main".to_owned(),
             trusted_reviewers: vec!["compte-rendu".to_owned()],
             checks: vec!["compte-rendu".to_owned()],
+            wake_command: None,
         }
     }
 
@@ -436,6 +557,8 @@ mod tests {
             review_comments: Vec::new(),
             checks: vec![check(CANDIDATE, "completed", Some("success"))],
             repairs: Vec::new(),
+            decisions: Vec::new(),
+            notifications: Vec::new(),
         });
         snapshot
     }
@@ -487,6 +610,8 @@ mod tests {
             review_comments: Vec::new(),
             checks: Vec::new(),
             repairs: Vec::new(),
+            decisions: Vec::new(),
+            notifications: Vec::new(),
         });
         assert_eq!(
             decide(&snapshot),
@@ -519,12 +644,24 @@ mod tests {
     #[test]
     fn excludes_bystander_approvals() {
         let mut snapshot = approved_snapshot();
-        let task = snapshot.delivery_task.as_mut().expect("task");
-        task.reviews = vec![
-            review(1, CANDIDATE, "APPROVED", "bystander"),
-            review(2, CANDIDATE, "COMMENTED", "compte-rendu"),
-        ];
-        assert_eq!(decide(&snapshot), Decision::Idle);
+        {
+            let task = snapshot.delivery_task.as_mut().expect("task");
+            task.reviews = vec![
+                review(1, CANDIDATE, "APPROVED", "bystander"),
+                review(2, CANDIDATE, "COMMENTED", "compte-rendu"),
+            ];
+            task.checks.clear();
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                review_id: 2,
+            },
+            "a bystander approval must not hide the trusted COMMENTED review, \
+             and the wakeup does not wait for CI"
+        );
     }
 
     #[test]
@@ -1017,5 +1154,234 @@ mod tests {
             decide(&snapshot),
             Decision::FailTask { task_id: 7, .. }
         ));
+    }
+
+    fn commented_snapshot() -> RepositorySnapshot {
+        let mut snapshot = approved_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery.reviews = vec![review(5, CANDIDATE, "COMMENTED", "compte-rendu")];
+        delivery.checks.clear();
+        snapshot
+    }
+
+    fn decision(
+        review_id: i64,
+        decision: crate::store::TaskDecision,
+    ) -> crate::store::DecisionFact {
+        crate::store::DecisionFact {
+            sha: CANDIDATE.to_owned(),
+            review_id,
+            decision,
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn commented_only_requests_one_orchestrator_wakeup() {
+        let snapshot = commented_snapshot();
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                review_id: 5,
+            }
+        );
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                review_id: 5,
+            },
+            "unchanged facts converge on the same wakeup"
+        );
+    }
+
+    #[test]
+    fn a_completed_wakeup_waits_for_the_orchestrator_decision() {
+        let mut snapshot = commented_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").notifications =
+            vec![crate::store::NotifyAttempt {
+                sha: CANDIDATE.to_owned(),
+                review_id: 5,
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn failed_or_interrupted_wakeups_fail_closed() {
+        for status in [
+            crate::store::CodeJobStatus::Failed,
+            crate::store::CodeJobStatus::Interrupted,
+        ] {
+            let mut snapshot = commented_snapshot();
+            snapshot.delivery_task.as_mut().expect("task").notifications =
+                vec![crate::store::NotifyAttempt {
+                    sha: CANDIDATE.to_owned(),
+                    review_id: 5,
+                    status,
+                }];
+            assert!(matches!(
+                decide(&snapshot),
+                Decision::FailTask { task_id: 7, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_repair_decision_starts_a_repair_for_the_commented_review() {
+        let mut snapshot = commented_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery.decisions = vec![decision(5, crate::store::TaskDecision::Repair)];
+        delivery.notifications = vec![crate::store::NotifyAttempt {
+            sha: CANDIDATE.to_owned(),
+            review_id: 5,
+            status: crate::store::CodeJobStatus::Succeeded,
+        }];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                review_id: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn a_merge_decision_still_enforces_merge_authority() {
+        let mut snapshot = commented_snapshot();
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.decisions = vec![decision(5, crate::store::TaskDecision::Merge)];
+            delivery.notifications = vec![crate::store::NotifyAttempt {
+                sha: CANDIDATE.to_owned(),
+                review_id: 5,
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::Idle,
+            "a merge decision still waits for selected checks"
+        );
+        snapshot.delivery_task.as_mut().expect("task").checks =
+            vec![check(CANDIDATE, "completed", Some("success"))];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned()
+            },
+            "a merge decision cannot grant merge authority"
+        );
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.task = task(true);
+            delivery.task.candidate_sha = Some(CANDIDATE.to_owned());
+            delivery.task.published_sha = Some(CANDIDATE.to_owned());
+            delivery.task.branch = Some("usine/test-namespace/task-7".to_owned());
+            delivery.task.pr_number = Some(12);
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartMergeJob {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+                pr_number: 12
+            }
+        );
+    }
+
+    #[test]
+    fn a_merge_decision_waits_for_selected_checks() {
+        let mut snapshot = commented_snapshot();
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.task = task(true);
+            delivery.task.candidate_sha = Some(CANDIDATE.to_owned());
+            delivery.task.published_sha = Some(CANDIDATE.to_owned());
+            delivery.task.branch = Some("usine/test-namespace/task-7".to_owned());
+            delivery.task.pr_number = Some(12);
+            delivery.decisions = vec![decision(5, crate::store::TaskDecision::Merge)];
+            delivery.notifications = vec![crate::store::NotifyAttempt {
+                sha: CANDIDATE.to_owned(),
+                review_id: 5,
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+        }
+        assert_eq!(decide(&snapshot), Decision::Idle);
+        snapshot.delivery_task.as_mut().expect("task").checks =
+            vec![check(CANDIDATE, "completed", Some("success"))];
+        assert!(matches!(
+            decide(&snapshot),
+            Decision::StartMergeJob { task_id: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn a_newer_changes_requested_overrides_an_earlier_merge_decision() {
+        let mut snapshot = commented_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery.decisions = vec![decision(5, crate::store::TaskDecision::Merge)];
+        delivery.notifications = vec![crate::store::NotifyAttempt {
+            sha: CANDIDATE.to_owned(),
+            review_id: 5,
+            status: crate::store::CodeJobStatus::Succeeded,
+        }];
+        delivery.checks = vec![check(CANDIDATE, "completed", Some("success"))];
+        delivery.reviews.push(review_at(
+            6,
+            CANDIDATE,
+            "CHANGES_REQUESTED",
+            "compte-rendu",
+            Some("2026-01-02T00:00:00Z"),
+        ));
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                review_id: 6,
+            },
+            "a newer unresolved CHANGES_REQUESTED must block the merge decision"
+        );
+    }
+
+    #[test]
+    fn a_decision_bound_to_another_sha_does_not_apply() {
+        let mut snapshot = commented_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery.decisions = vec![crate::store::DecisionFact {
+            sha: STALE.to_owned(),
+            review_id: 5,
+            decision: crate::store::TaskDecision::Merge,
+            created_at_ms: 1,
+        }];
+        delivery.notifications = vec![crate::store::NotifyAttempt {
+            sha: CANDIDATE.to_owned(),
+            review_id: 5,
+            status: crate::store::CodeJobStatus::Succeeded,
+        }];
+        delivery.checks = vec![check(CANDIDATE, "completed", Some("success"))];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::Idle,
+            "the stale decision is ignored and the exact head is already notified"
+        );
+    }
+
+    #[test]
+    fn untrusted_or_stale_commented_reviews_never_wake_the_orchestrator() {
+        let mut snapshot = commented_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").reviews =
+            vec![review(5, CANDIDATE, "COMMENTED", "bystander")];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+
+        snapshot.delivery_task.as_mut().expect("task").reviews =
+            vec![review(5, STALE, "COMMENTED", "compte-rendu")];
+        assert_eq!(decide(&snapshot), Decision::Idle);
     }
 }

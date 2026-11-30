@@ -22,6 +22,7 @@ use crate::git;
 use crate::sandbox;
 use crate::store::{
     self, CodeJob, DeliverySettings, Repository, RepositoryConfiguration, Task, TaskAuthorization,
+    TaskDecision,
 };
 
 pub const LOCK_FILE: &str = "usine.lock";
@@ -214,6 +215,7 @@ fn router(state: AppState) -> Router {
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/tasks/{id}/run", post(run_task))
+        .route("/tasks/{id}/decide", post(decide_task))
         .route("/jobs/{id}", get(get_code_job))
         .with_state(state)
 }
@@ -314,6 +316,25 @@ async fn cancel_task(
     RoutePath(id): RoutePath<i64>,
 ) -> std::result::Result<Json<Task>, Error> {
     Ok(Json(state.coordinator.cancel_task(id).await?))
+}
+
+#[derive(Deserialize)]
+struct DecideTask {
+    sha: String,
+    review_id: i64,
+    decision: TaskDecision,
+}
+
+async fn decide_task(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    Json(input): Json<DecideTask>,
+) -> std::result::Result<Json<Task>, Error> {
+    let task = state.with(|connection| {
+        store::record_decision(connection, id, &input.sha, input.review_id, input.decision)
+    })?;
+    state.coordinator.wake();
+    Ok(Json(task))
 }
 
 async fn run_task(
