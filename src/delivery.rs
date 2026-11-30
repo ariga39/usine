@@ -982,6 +982,7 @@ impl DeliveryRuntime {
     }
 }
 
+#[derive(Debug)]
 enum WakeRun {
     Succeeded,
     Failed(String),
@@ -1010,6 +1011,7 @@ async fn run_wake_command(
         .env("USINE_TASK_ID", task_id.to_string())
         .env("USINE_NOTIFY_SHA", sha)
         .env("USINE_NOTIFY_REVIEW_ID", review_id.to_string())
+        .env_remove("USINE_GITHUB_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1241,7 +1243,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::net::TcpListener;
 
-    use super::DeliveryRuntime;
+    use super::{DeliveryRuntime, WakeRun, run_wake_command};
     use crate::codejob::{Engine, RunControl};
     use crate::github::GitHubClient;
     use crate::store::{
@@ -2983,6 +2985,52 @@ mod tests {
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].status, CodeJobStatus::Failed);
         }
+    }
+
+    #[test]
+    fn wake_command_removes_the_delivery_token_from_its_environment() {
+        let temporary = TempDir::new().expect("temp");
+        let output = temporary.path().join("wake-environment");
+        let status = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--ignored",
+                "--exact",
+                "delivery::tests::wake_command_child_with_dummy_token",
+            ])
+            .env("USINE_GITHUB_TOKEN", "usine-test-dummy-token")
+            .env("USINE_TEST_WAKE_OUTPUT", &output)
+            .status()
+            .expect("child test process");
+        assert!(status.success(), "the helper test process must pass");
+        assert_eq!(
+            std::fs::read_to_string(&output).expect("wake environment marker"),
+            "unset",
+            "the wake command must not inherit the host delivery token"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "child test process run with a dummy delivery token"]
+    async fn wake_command_child_with_dummy_token() {
+        let command = concat!(
+            "cat >/dev/null; ",
+            "if [ -n \"${USINE_GITHUB_TOKEN+x}\" ]; then ",
+            "printf '%s' \"$USINE_GITHUB_TOKEN\"; else printf unset; fi ",
+            "> \"$USINE_TEST_WAKE_OUTPUT\""
+        );
+        let run = run_wake_command(
+            command,
+            "{}",
+            7,
+            "2222222222222222222222222222222222222222",
+            9,
+            &RunControl::detached(),
+        )
+        .await;
+        assert!(
+            matches!(run, WakeRun::Succeeded),
+            "the wake command must run without the host delivery token: {run:?}"
+        );
     }
 
     #[tokio::test]
