@@ -498,6 +498,24 @@ fn migrate_to_v2(connection: &Connection, path: &Path) -> Result<()> {
                     path.display()
                 ))
             })?;
+        // Freeze that collection onto each existing proposal too. A pending
+        // proposal has no Task yet, so without this copy its effective checks
+        // would disappear when the repository table is dropped.
+        connection
+            .execute_batch(
+                "UPDATE campaign_tasks SET acceptance_checks = (\
+                     SELECT c.acceptance_checks FROM repository_configurations c \
+                     WHERE c.repository_id = campaign_tasks.repository_id) \
+                 WHERE acceptance_checks = '[]' \
+                   AND EXISTS (SELECT 1 FROM repository_configurations c \
+                               WHERE c.repository_id = campaign_tasks.repository_id);",
+            )
+            .map_err(|error| {
+                Error::internal(format!(
+                    "cannot freeze legacy proposal checks in {}: {error}",
+                    path.display()
+                ))
+            })?;
     }
     if table_exists(connection, "repository_delivery")? {
         ensure_column(connection, "repository_delivery", "wake_command", "TEXT")?;
@@ -744,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_version_one_repository_checks_onto_existing_tasks() {
+    fn migrates_version_one_repository_checks_onto_tasks_and_pending_proposals() {
         let temporary = TempDir::new().expect("temp");
         let old = Connection::open(temporary.path().join(DATABASE_FILE)).expect("old database");
         old.execute_batch(
@@ -775,6 +793,29 @@ mod tests {
                  trusted_reviewers TEXT NOT NULL,
                  checks            TEXT NOT NULL
              );
+             CREATE TABLE campaigns (
+                 id            INTEGER PRIMARY KEY,
+                 repository_id INTEGER NOT NULL REFERENCES repositories(id),
+                 anchor_sha    TEXT NOT NULL,
+                 goal          TEXT NOT NULL,
+                 status        TEXT NOT NULL DEFAULT 'published',
+                 created_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE campaign_tasks (
+                 id               INTEGER PRIMARY KEY,
+                 campaign_id      INTEGER NOT NULL REFERENCES campaigns(id),
+                 proposal_key     TEXT NOT NULL,
+                 repository_id    INTEGER NOT NULL REFERENCES repositories(id),
+                 base_sha         TEXT NOT NULL,
+                 acceptance       TEXT NOT NULL,
+                 merge_authorized INTEGER NOT NULL DEFAULT 0,
+                 dependencies     TEXT NOT NULL,
+                 task_id          INTEGER REFERENCES tasks(id),
+                 corrective       INTEGER NOT NULL DEFAULT 0,
+                 resolves         TEXT,
+                 assessment_trigger TEXT,
+                 UNIQUE (campaign_id, proposal_key)
+             );
              INSERT INTO repositories (id, common_dir) VALUES (1, '/tmp/legacy-repository');
              INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
              VALUES (1, 1, '0123456789abcdef0123456789abcdef01234567', '[\"keep\"]', 'admitted');
@@ -784,7 +825,13 @@ mod tests {
                  '[{\"id\":\"legacy\",\"command\":\"true\",\"timeout_ms\":1000}]');
              INSERT INTO repository_delivery
                  (repository_id, owner, name, base_branch, trusted_reviewers, checks)
-             VALUES (1, 'acme', 'widgets', 'main', '[]', '[]');",
+             VALUES (1, 'acme', 'widgets', 'main', '[]', '[]');
+             INSERT INTO campaigns (id, repository_id, anchor_sha, goal, created_at_ms)
+             VALUES (1, 1, '0123456789abcdef0123456789abcdef01234567', 'goal', 1);
+             INSERT INTO campaign_tasks
+                 (id, campaign_id, proposal_key, repository_id, base_sha, acceptance, dependencies)
+             VALUES (1, 1, 'pending', 1, '0123456789abcdef0123456789abcdef01234567',
+                 '[]', '[]');",
         )
         .expect("old schema");
         drop(old);
@@ -796,6 +843,10 @@ mod tests {
         let task = get_task(&connection, 1).expect("task");
         assert_eq!(task.acceptance_checks.len(), 1);
         assert_eq!(task.acceptance_checks[0].id, "legacy");
+        let campaign = get_campaign(&connection, 1).expect("campaign");
+        assert!(campaign.proposals[0].task_id.is_none());
+        assert_eq!(campaign.proposals[0].acceptance_checks.len(), 1);
+        assert_eq!(campaign.proposals[0].acceptance_checks[0].id, "legacy");
         let old_tables: i64 = connection
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master \

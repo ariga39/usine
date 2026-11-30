@@ -1,10 +1,8 @@
-use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -693,7 +691,6 @@ fn configure(
     state: &Path,
     repository: i64,
     project_check: &str,
-    acceptance_checks: &[String],
     max_duration_seconds: u64,
 ) -> Value {
     let repository = repository.to_string();
@@ -716,18 +713,7 @@ fn configure(
             "usine@example.invalid",
         ],
     );
-    let repository_id = repository.parse::<i64>().expect("repository id");
-    pending_checks().lock().expect("pending checks").insert(
-        (state.to_path_buf(), repository_id),
-        acceptance_checks.to_vec(),
-    );
     success(command.output().expect("configure repository"))
-}
-
-fn pending_checks() -> &'static Mutex<HashMap<(PathBuf, i64), Vec<String>>> {
-    type PendingChecks = Mutex<HashMap<(PathBuf, i64), Vec<String>>>;
-    static CHECKS: OnceLock<PendingChecks> = OnceLock::new();
-    CHECKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn configure_delivery(
@@ -798,6 +784,16 @@ fn wait_for_campaign_proposal(
 }
 
 fn admit(state: &Path, repository: i64, base_sha: &str, acceptance: &[&str]) -> Value {
+    admit_with_checks(state, repository, base_sha, acceptance, &[])
+}
+
+fn admit_with_checks(
+    state: &Path,
+    repository: i64,
+    base_sha: &str,
+    acceptance: &[&str],
+    checks: &[String],
+) -> Value {
     let repository = repository.to_string();
     let mut command = usine(
         state,
@@ -813,13 +809,6 @@ fn admit(state: &Path, repository: i64, base_sha: &str, acceptance: &[&str]) -> 
     for item in acceptance {
         command.arg("--acceptance").arg(item);
     }
-    let repository_id = repository.parse::<i64>().expect("repository id");
-    let checks = pending_checks()
-        .lock()
-        .expect("pending checks")
-        .get(&(state.to_path_buf(), repository_id))
-        .cloned()
-        .unwrap_or_default();
     for check in checks {
         command.arg("--acceptance-check").arg(check);
     }
@@ -989,8 +978,14 @@ fn runs_a_dual_vm_codejob_and_persists_check_evidence() {
     let multiline = "if [ -f implementation.txt ]; then\n  echo implemented\nelse\n  exit 1\nfi";
     let acceptance = format!("changed={multiline}");
     let project_check = "case \"$PWD\" in \"$USINE_WORK\"/*) ;; *) exit 1;; esac\ncase \"$PWD\" in \"$USINE_EXCHANGE\"/*) exit 1;; esac\ntest -f implementation.txt";
-    configure(&state, repository_id, project_check, &[acceptance], 60);
-    let task = admit(&state, repository_id, &base_sha, &["implement the brief"]);
+    configure(&state, repository_id, project_check, 60);
+    let task = admit_with_checks(
+        &state,
+        repository_id,
+        &base_sha,
+        &["implement the brief"],
+        std::slice::from_ref(&acceptance),
+    );
     let result = run_task(&state, &task);
     let job = result["job"].clone();
     let task = result["task"].clone();
@@ -1072,7 +1067,7 @@ fn rejects_overlapping_runs_across_linked_worktrees() {
         "linked worktrees share one canonical repository"
     );
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     fake.scenario("hold");
     let first = admit(&state, repository_id, &base_sha, &["first"]);
     let second = admit(&state, repository_id, &base_sha, &["second"]);
@@ -1148,8 +1143,8 @@ fn runs_independent_repositories_concurrently() {
     let second_repository = register(&state, &second_path);
     let first_repository_id = first_repository["id"].as_i64().expect("repository id");
     let second_repository_id = second_repository["id"].as_i64().expect("repository id");
-    configure(&state, first_repository_id, "true", &[], 20);
-    configure(&state, second_repository_id, "true", &[], 20);
+    configure(&state, first_repository_id, "true", 20);
+    configure(&state, second_repository_id, "true", 20);
     let first = admit(
         &state,
         first_repository_id,
@@ -1194,7 +1189,7 @@ fn assert_implementer_failure(scenario: &str, expected: &str) {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(&state, repository_id, &base_sha, &["implement"]);
     let result = run_task(&state, &task);
     let job = &result["job"];
@@ -1238,7 +1233,7 @@ fn rejects_a_non_descendant_candidate() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(&state, repository_id, &base_sha, &["implement"]);
     let result = run_task(&state, &task);
     let job = &result["job"];
@@ -1300,7 +1295,7 @@ fn assert_verifier_failure(scenario: &str, expected: &str) -> (Value, Vec<String
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -1375,7 +1370,7 @@ fn bounds_large_evidence_reads() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -1421,7 +1416,7 @@ fn bounds_verbose_check_output_and_preserves_exit_status() {
         init_repository(&repository_path);
         let repository = register(&state, &repository_path);
         let repository_id = repository["id"].as_i64().expect("repository id");
-        configure(&state, repository_id, &verbose_check(exit_code), &[], 60);
+        configure(&state, repository_id, &verbose_check(exit_code), 60);
         let task = admit(
             &state,
             repository_id,
@@ -1458,7 +1453,7 @@ fn bounds_verbose_vm_capture_and_preserves_exit_status() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
 
     let run_scenario = |scenario: &str| {
         fake.scenario(scenario);
@@ -1525,7 +1520,7 @@ fn keeps_run_artifacts_private_in_an_existing_public_state_directory() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -1572,7 +1567,7 @@ fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
     let first_daemon = Daemon::start(&first_state, &fake);
     let first_repository = register(&first_state, &repository_path);
     let first_repository_id = first_repository["id"].as_i64().expect("repository id");
-    configure(&first_state, first_repository_id, "true", &[], 60);
+    configure(&first_state, first_repository_id, "true", 60);
     let first = admit(&first_state, first_repository_id, &base_sha, &["first"]);
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
 
@@ -1583,7 +1578,7 @@ fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
         second_repository["common_dir"]
     );
     let second_repository_id = second_repository["id"].as_i64().expect("repository id");
-    configure(&second_state, second_repository_id, "true", &[], 60);
+    configure(&second_state, second_repository_id, "true", 60);
     let second = admit(&second_state, second_repository_id, &base_sha, &["second"]);
 
     let stderr = failure(
@@ -1625,7 +1620,7 @@ fn delivery_pending_keeps_repository_exclusive_within_the_owning_state_directory
     let first_daemon = Daemon::start(&first_state, &fake);
     let repository = register(&first_state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&first_state, repository_id, "true", &[], 60);
+    configure(&first_state, repository_id, "true", 60);
     configure_delivery(&first_state, repository_id, "acme", "widgets", "main");
     let first = admit(&first_state, repository_id, &base_sha, &["first"]);
     let outcome = run_task(&first_state, &first);
@@ -1651,7 +1646,7 @@ fn delivery_pending_keeps_repository_exclusive_within_the_owning_state_directory
     let second_repository = register(&second_state, &repository_path);
     assert_eq!(repository["common_dir"], second_repository["common_dir"]);
     let second_repository_id = second_repository["id"].as_i64().expect("repository id");
-    configure(&second_state, second_repository_id, "true", &[], 60);
+    configure(&second_state, second_repository_id, "true", 60);
     configure_delivery(
         &second_state,
         second_repository_id,
@@ -1700,7 +1695,7 @@ fn on_demand_run_survives_client_disconnect() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -1752,7 +1747,7 @@ fn preserves_fetch_head_and_isolates_candidates_across_state_directories() {
     for state in [&first_state, &second_state] {
         let repository = register(state, &repository_path);
         let repository_id = repository["id"].as_i64().expect("repository id");
-        configure(state, repository_id, "true", &[], 60);
+        configure(state, repository_id, "true", 60);
         let task = admit(state, repository_id, &base_sha, &["implement"]);
         let result = run_task(state, &task);
         assert_eq!(result["task"]["status"], "checked", "{}", result["job"]);
@@ -1832,7 +1827,7 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
         "cancelled"
     );
 
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let missing_source = admit(
         &state,
         repository_id,
@@ -1931,21 +1926,17 @@ fn records_check_failure_evidence_durably() {
     init_repository(&first_path);
     let first_repository = register(&state, &first_path);
     let first_repository_id = first_repository["id"].as_i64().expect("repository id");
-    configure(
-        &state,
-        first_repository_id,
-        "true",
-        &[
-            "present=test -f implementation.txt".to_owned(),
-            "missing=test -f not-there".to_owned(),
-        ],
-        60,
-    );
-    let first_task = admit(
+    configure(&state, first_repository_id, "true", 60);
+    let first_checks = vec![
+        "present=test -f implementation.txt".to_owned(),
+        "missing=test -f not-there".to_owned(),
+    ];
+    let first_task = admit_with_checks(
         &state,
         first_repository_id,
         &head_sha(&first_path),
         &["implement"],
+        &first_checks,
     );
     let first_result = run_task(&state, &first_task);
     let first_job = first_result["job"].clone();
@@ -1966,18 +1957,14 @@ fn records_check_failure_evidence_durably() {
     init_repository(&second_path);
     let second_repository = register(&state, &second_path);
     let second_repository_id = second_repository["id"].as_i64().expect("repository id");
-    configure(
-        &state,
-        second_repository_id,
-        "false",
-        &["never=test -f implementation.txt".to_owned()],
-        60,
-    );
-    let second_task = admit(
+    configure(&state, second_repository_id, "false", 60);
+    let second_checks = vec!["never=test -f implementation.txt".to_owned()];
+    let second_task = admit_with_checks(
         &state,
         second_repository_id,
         &head_sha(&second_path),
         &["implement"],
+        &second_checks,
     );
     let second_result = run_task(&state, &second_task);
     let second_job = second_result["job"].clone();
@@ -2007,7 +1994,7 @@ fn propagates_bundle_export_failure_before_launching_a_vm() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -2122,7 +2109,7 @@ fn automatically_drains_tasks_serially_across_linked_worktrees() {
     let linked_repository = register(&state, &linked);
     assert_eq!(repository["id"], linked_repository["id"]);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let tasks = (0..3)
         .map(|index| {
             admit(
@@ -2165,8 +2152,8 @@ fn automatically_runs_independent_repositories_concurrently() {
     let second_repository = register(&state, &second_path);
     let first_repository_id = first_repository["id"].as_i64().expect("repository id");
     let second_repository_id = second_repository["id"].as_i64().expect("repository id");
-    configure(&state, first_repository_id, "true", &[], 60);
-    configure(&state, second_repository_id, "true", &[], 60);
+    configure(&state, first_repository_id, "true", 60);
+    configure(&state, second_repository_id, "true", 60);
     let first = admit(
         &state,
         first_repository_id,
@@ -2199,7 +2186,7 @@ fn preflight_failure_does_not_block_later_queued_tasks() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let rejected = admit(
         &state,
         repository_id,
@@ -2242,7 +2229,7 @@ fn cancels_active_implementation_and_advances_the_queue() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let first = admit(&state, repository_id, &base_sha, &["first"]);
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
 
@@ -2298,7 +2285,7 @@ fn abandoning_a_campaign_removes_its_active_vm_and_blocks_dependent_work() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let proposals = write_proposals(
         temporary.path(),
         "abandon.json",
@@ -2428,8 +2415,8 @@ fn campaign_abandonment_signals_every_active_run_before_waiting_for_cleanup() {
     let second = register(&state, &second_path);
     let first_id = first["id"].as_i64().expect("first repository id");
     let second_id = second["id"].as_i64().expect("second repository id");
-    configure(&state, first_id, "true", &[], 60);
-    configure(&state, second_id, "true", &[], 60);
+    configure(&state, first_id, "true", 60);
+    configure(&state, second_id, "true", 60);
     let proposals = write_proposals(
         temporary.path(),
         "parallel-abandon.json",
@@ -2534,7 +2521,7 @@ fn cancels_active_verification_and_advances_the_queue() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let first = admit(&state, repository_id, &base_sha, &["first"]);
     wait_for_file(
         &fake.data.join("verify-hold-started"),
@@ -2579,7 +2566,7 @@ fn cleanup_failure_halts_subsequent_runs_on_the_repository() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let first = admit(&state, repository_id, &base_sha, &["first"]);
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
 
@@ -2622,7 +2609,7 @@ fn graceful_shutdown_interrupts_active_work_and_resumes_after_restart() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(&state, repository_id, &base_sha, &["resume"]);
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
     let job = job_get(&state, &json!({ "id": 1 }));
@@ -2676,13 +2663,13 @@ fn restart_recovery_removes_only_its_recorded_vms_and_resumes_work() {
     let first_daemon = Daemon::start(&first_state, &fake);
     let first_repository = register(&first_state, &first_path);
     let first_repository_id = first_repository["id"].as_i64().expect("repository id");
-    configure(&first_state, first_repository_id, "true", &[], 60);
+    configure(&first_state, first_repository_id, "true", 60);
     let first_task = admit(&first_state, first_repository_id, &first_sha, &["first"]);
 
     let second_daemon = Daemon::start(&second_state, &fake);
     let second_repository = register(&second_state, &second_path);
     let second_repository_id = second_repository["id"].as_i64().expect("repository id");
-    configure(&second_state, second_repository_id, "true", &[], 60);
+    configure(&second_state, second_repository_id, "true", 60);
     let second_task = admit(
         &second_state,
         second_repository_id,
@@ -2786,7 +2773,7 @@ fn cleanup_pending_is_scoped_to_the_owning_state_directory() {
     let owner_daemon = Daemon::start(&owner_state, &fake);
     let repository = register(&owner_state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&owner_state, repository_id, "true", &[], 60);
+    configure(&owner_state, repository_id, "true", 60);
     let owner_task = admit(&owner_state, repository_id, &base_sha, &["owner"]);
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
     let owner_task_id = owner_task["id"].as_i64().expect("task id").to_string();
@@ -2816,7 +2803,7 @@ fn cleanup_pending_is_scoped_to_the_owning_state_directory() {
     let other_daemon = Daemon::start(&other_state, &fake);
     let other_repository = register(&other_state, &repository_path);
     let other_repository_id = other_repository["id"].as_i64().expect("repository id");
-    configure(&other_state, other_repository_id, "true", &[], 60);
+    configure(&other_state, other_repository_id, "true", 60);
     let other_task = admit(
         &other_state,
         other_repository_id,
@@ -2887,7 +2874,7 @@ fn abrupt_exit_releases_cross_state_work_while_owner_cleans_its_exact_vms() {
     let owner_daemon = Daemon::start(&owner_state, &fake);
     let repository = register(&owner_state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&owner_state, repository_id, "true", &[], 60);
+    configure(&owner_state, repository_id, "true", 60);
     let owner_task = admit(&owner_state, repository_id, &base_sha, &["owner"]);
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
     let owner_job = job_get(&owner_state, &json!({ "id": 1 }));
@@ -2907,7 +2894,7 @@ fn abrupt_exit_releases_cross_state_work_while_owner_cleans_its_exact_vms() {
     let other_daemon = Daemon::start(&other_state, &fake);
     let other_repository = register(&other_state, &repository_path);
     let other_repository_id = other_repository["id"].as_i64().expect("repository id");
-    configure(&other_state, other_repository_id, "true", &[], 60);
+    configure(&other_state, other_repository_id, "true", 60);
     let other_task = admit(
         &other_state,
         other_repository_id,
@@ -2987,7 +2974,7 @@ fn cancels_during_slow_implementer_export_before_vm_launch() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -3049,7 +3036,7 @@ fn cancels_during_slow_verifier_export_before_vm_launch() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -3116,7 +3103,7 @@ fn graceful_shutdown_stops_a_slow_implementer_export() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -3169,7 +3156,7 @@ fn interrupts_during_slow_candidate_verification() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -3225,7 +3212,7 @@ fn preflight_failure_after_interrupted_candidate_does_not_return_the_old_job() {
     let daemon = Daemon::start(&state, &fake);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&state, repository_id, "true", &[], 60);
+    configure(&state, repository_id, "true", 60);
     let task = admit(
         &state,
         repository_id,
@@ -3289,8 +3276,8 @@ fn recovery_continues_when_an_unavailable_repository_still_has_pending_cleanup()
     let owner_repository_id = owner_repository["id"].as_i64().expect("repository id");
     let healthy_repository = register(&state, &healthy_path);
     let healthy_repository_id = healthy_repository["id"].as_i64().expect("repository id");
-    configure(&state, owner_repository_id, "true", &[], 60);
-    configure(&state, healthy_repository_id, "true", &[], 60);
+    configure(&state, owner_repository_id, "true", 60);
+    configure(&state, healthy_repository_id, "true", 60);
 
     let owner_task = admit(
         &state,
@@ -3387,7 +3374,7 @@ fn stalled_campaign_base_fetch_does_not_block_independent_release_or_code_job() 
     let independent_repository_id = independent_repository["id"]
         .as_i64()
         .expect("independent repository id");
-    configure(&state, independent_repository_id, "true", &[], 60);
+    configure(&state, independent_repository_id, "true", 60);
     configure_delivery(&state, campaign_repository_id, "acme", "widgets", "main");
     let proposals = write_proposals(
         temporary.path(),
