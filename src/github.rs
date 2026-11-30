@@ -430,7 +430,7 @@ mod tests {
                 "commit_id": "2222222222222222222222222222222222222222",
                 "state": "PENDING",
                 "body": null,
-                "user": { "login": "compte-rendu" }
+                "user": { "login": "compte-rendu[bot]", "type": "Bot" }
             }])
         } else {
             json!([{
@@ -438,7 +438,7 @@ mod tests {
                 "commit_id": "2222222222222222222222222222222222222222",
                 "state": "APPROVED",
                 "body": "cleared",
-                "user": { "login": "compte-rendu" }
+                "user": { "login": "compte-rendu[bot]", "type": "Bot" }
             }])
         };
         let mut headers = HeaderMap::new();
@@ -546,6 +546,7 @@ mod tests {
         let reviews = client.list_reviews("o", "r", 1).await.expect("reviews");
         assert_eq!(reviews.len(), 2);
         assert_eq!(reviews[1].state, "APPROVED");
+        assert_eq!(reviews[1].author, "compte-rendu[bot]");
         let checks = client
             .list_check_runs("o", "r", "2222222222222222222222222222222222222222")
             .await

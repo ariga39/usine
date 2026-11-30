@@ -98,7 +98,8 @@ pub enum RepositoryCommand {
         /// Registered pull request base branch.
         #[arg(long)]
         base_branch: String,
-        /// Trusted reviewer login; repeat for several reviewers.
+        /// Exact GitHub REST reviewer login, including any [bot] suffix;
+        /// repeat for several reviewers. Matching is case-insensitive.
         #[arg(long = "trusted-reviewer", value_name = "LOGIN")]
         trusted_reviewer: Vec<String>,
         /// Selected CI check name; repeat for several checks.
