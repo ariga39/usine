@@ -35,6 +35,7 @@ pub struct PullRequestObservation {
     pub number: i64,
     pub url: String,
     pub state: String,
+    pub merged: bool,
     pub head_sha: String,
     pub head_ref: String,
     pub base_branch: String,
@@ -344,6 +345,8 @@ struct PullRequestJson {
     number: i64,
     html_url: String,
     state: String,
+    #[serde(default)]
+    merged: bool,
     head: RefJson,
     base: RefJson,
 }
@@ -354,6 +357,7 @@ impl PullRequestJson {
             number: self.number,
             url: self.html_url,
             state: self.state,
+            merged: self.merged,
             head_sha: self.head.sha,
             head_ref: self.head.reference,
             base_branch: self.base.reference,

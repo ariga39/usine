@@ -1,6 +1,5 @@
 use crate::store::{
     CheckFact, DeliverySettings, DeliveryTaskSnapshot, RepositorySnapshot, ReviewFact, TaskStatus,
-    task_branch,
 };
 
 /// The single next action for one repository.
@@ -36,10 +35,15 @@ pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
     if !snapshot.configured || snapshot.active_job || snapshot.cleanup_pending {
         return Decision::Idle;
     }
-    if let Some(settings) = &snapshot.delivery {
-        if let Some(task) = &snapshot.delivery_task {
-            return decide_delivery(settings, task);
-        }
+    if let Some(task) = &snapshot.delivery_task {
+        let task_id = task.task.id;
+        let Some(settings) = task.task.delivery.as_ref() else {
+            return Decision::FailTask {
+                task_id,
+                failure: "delivery task has no bound GitHub delivery settings".to_owned(),
+            };
+        };
+        return decide_delivery(settings, task);
     }
     match snapshot.queued.first() {
         Some(task) => Decision::StartCodeJob { task_id: task.id },
@@ -65,7 +69,12 @@ fn decide_delivery(settings: &DeliverySettings, snapshot: &DeliveryTaskSnapshot)
     if task.status != TaskStatus::Checked {
         return Decision::Idle;
     }
-    let branch = task_branch(task_id);
+    let Some(branch) = task.branch.clone() else {
+        return Decision::FailTask {
+            task_id,
+            failure: "delivery task has no stable branch".to_owned(),
+        };
+    };
     let Some(pr) = &snapshot.pr else {
         return Decision::StartPublishJob {
             task_id,
@@ -90,8 +99,8 @@ fn decide_delivery(settings: &DeliverySettings, snapshot: &DeliveryTaskSnapshot)
             ),
         };
     }
-    if pr.state == "merged" {
-        if task.authorization.merge && pr.head_sha == candidate_sha {
+    if pr.merged {
+        if task.authorization.merge && pr.head_sha == candidate_sha && pr.state == "closed" {
             return Decision::ConfirmMerged { task_id };
         }
         return Decision::FailTask {
@@ -276,6 +285,8 @@ mod tests {
             published_sha: Some(CANDIDATE.to_owned()),
             pr_number: Some(12),
             pr_url: Some("https://example.invalid/pull/12".to_owned()),
+            branch: Some("usine/test-namespace/task-7".to_owned()),
+            delivery: Some(settings()),
             delivery_pending: true,
             authorization: TaskAuthorization { merge },
             failure: None,
@@ -288,8 +299,9 @@ mod tests {
             url: "https://example.invalid/pull/12".to_owned(),
             state: "open".to_owned(),
             head_sha: head.to_owned(),
-            head_ref: crate::store::task_branch(7),
+            head_ref: "usine/test-namespace/task-7".to_owned(),
             base_branch: base.to_owned(),
+            merged: false,
         }
     }
 
@@ -384,6 +396,10 @@ mod tests {
     fn missing_trust_blocks_delivery() {
         let mut snapshot = approved_snapshot();
         snapshot
+            .delivery_task
+            .as_mut()
+            .expect("delivery task")
+            .task
             .delivery
             .as_mut()
             .expect("delivery")
@@ -512,7 +528,8 @@ mod tests {
         let mut snapshot = approved_snapshot();
         snapshot.delivery_task.as_mut().expect("task").task = task(true);
         snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
-            state: "merged".to_owned(),
+            state: "closed".to_owned(),
+            merged: true,
             ..pr(CANDIDATE, "main")
         });
         assert_eq!(decide(&snapshot), Decision::ConfirmMerged { task_id: 7 });
@@ -522,7 +539,22 @@ mod tests {
     fn refuses_an_unauthorized_pull_request_merged_externally() {
         let mut snapshot = approved_snapshot();
         snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
-            state: "merged".to_owned(),
+            state: "closed".to_owned(),
+            merged: true,
+            ..pr(CANDIDATE, "main")
+        });
+        assert!(matches!(
+            decide(&snapshot),
+            Decision::FailTask { task_id: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn refuses_a_closed_unmerged_pull_request() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+            state: "closed".to_owned(),
+            merged: false,
             ..pr(CANDIDATE, "main")
         });
         assert!(matches!(

@@ -265,14 +265,18 @@ impl Coordinator {
                     );
                 }
                 Decision::ConfirmMerged { task_id } => {
-                    self.engine
-                        .with(|connection| store::mark_task_merged(connection, task_id))?;
-                    if let Err(error) = self.engine.release_delivery_ownership(task_id) {
-                        eprintln!(
-                            "usine: cannot release delivery ownership for task {task_id}: {error}"
-                        );
-                    }
-                    self.wake();
+                    let Some(expected_sha) = snapshot
+                        .delivery_task
+                        .as_ref()
+                        .and_then(|delivery| delivery.task.candidate_sha.clone())
+                    else {
+                        continue;
+                    };
+                    self.start_delivery(
+                        snapshot.repository_id,
+                        task_id,
+                        DeliveryAction::ConfirmMerged { expected_sha },
+                    );
                 }
                 Decision::StartMergeJob {
                     task_id,
@@ -325,6 +329,12 @@ impl Coordinator {
                     coordinator
                         .delivery
                         .finish_reviewed(task_id, &expected_sha, &control)
+                        .await
+                }
+                DeliveryAction::ConfirmMerged { expected_sha } => {
+                    coordinator
+                        .delivery
+                        .confirm_merged(task_id, &expected_sha, &control)
                         .await
                 }
                 DeliveryAction::Merge {
@@ -485,6 +495,9 @@ enum DeliveryAction {
         expected_sha: String,
     },
     FinishReviewed {
+        expected_sha: String,
+    },
+    ConfirmMerged {
         expected_sha: String,
     },
     Merge {
