@@ -1012,6 +1012,15 @@ fn publishes_campaign_goals_and_verifies_the_host_anchor() {
     });
     assert_eq!(released["proposals"][0]["task_status"], "admitted");
     assert_eq!(released["goal"], "ship the published goal");
+    let released_task_id = released["proposals"][0]["task_id"]
+        .as_i64()
+        .expect("released task id")
+        .to_string();
+    let task = run_json(&state, &["task", "get", &released_task_id]);
+    assert_eq!(
+        task["authorization"]["merge"], true,
+        "the released Task keeps the proposal's merge authority"
+    );
 
     let invalid_anchor = failure(
         usine(
