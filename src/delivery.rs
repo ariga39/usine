@@ -4,9 +4,10 @@ use crate::codejob::{Engine, RunControl};
 use crate::error::{Error, Result};
 use crate::git;
 use crate::github::{GitHubClient, PullRequestObservation};
+use crate::reconcile::{self, Decision};
 use crate::store::{
-    self, CodeJobStatus, DeliveryJobKind, DeliveryObservation, DeliverySettings, PullRequestFact,
-    ReviewFact, Task, TaskStatus, task_branch,
+    self, CheckFact, CodeJobStatus, DeliveryJobKind, DeliveryObservation, DeliverySettings,
+    PullRequestFact, ReviewFact, Task, TaskStatus,
 };
 
 const MAX_FAILURE_LENGTH: usize = 8192;
@@ -132,12 +133,15 @@ impl DeliveryRuntime {
         expected_sha: &str,
         control: &RunControl,
     ) -> Result<()> {
-        let branch = task_branch(task.id);
+        let branch = task
+            .branch
+            .as_deref()
+            .ok_or_else(|| Error::internal(format!("task {} has no stable branch", task.id)))?;
         let pushed = git::push_candidate(
             common_dir,
             &self.remote_url(settings),
             expected_sha,
-            &branch,
+            branch,
             self.token().as_deref(),
             &control.cancel,
             &control.shutdown,
@@ -154,7 +158,7 @@ impl DeliveryRuntime {
             .find_open_pull_request(
                 &settings.owner,
                 &settings.name,
-                &branch,
+                branch,
                 &settings.base_branch,
             )
             .await?
@@ -164,7 +168,7 @@ impl DeliveryRuntime {
                 .create_pull_request(
                     &settings.owner,
                     &settings.name,
-                    &branch,
+                    branch,
                     &settings.base_branch,
                     &format!("Usine task {}", task.id),
                 )
@@ -178,7 +182,7 @@ impl DeliveryRuntime {
                         .find_open_pull_request(
                             &settings.owner,
                             &settings.name,
-                            &branch,
+                            branch,
                             &settings.base_branch,
                         )
                         .await?
@@ -192,7 +196,7 @@ impl DeliveryRuntime {
         self.record_pull_request(task.id, pull)
     }
 
-    /// Finish as `reviewed_pr` after re-verifying the exact live PR.
+    /// Finish as `reviewed_pr` after refreshing every current GitHub fact.
     pub async fn finish_reviewed(
         &self,
         task_id: i64,
@@ -200,26 +204,49 @@ impl DeliveryRuntime {
         control: &RunControl,
     ) -> Result<()> {
         let (task, _common_dir, settings) = self.delivery_context(task_id, expected_sha)?;
-        let client = self.client()?;
-        let number = task
-            .pr_number
-            .ok_or_else(|| Error::internal(format!("task {task_id} has no pull request")))?;
-        let pull = client
-            .get_pull_request(&settings.owner, &settings.name, number)
-            .await?;
-        verify_live_pull(
-            &pull,
-            expected_sha,
-            &settings.base_branch,
-            &task_branch(task_id),
-        )?;
+        let expected = Decision::FinishReviewedPr {
+            task_id,
+            expected_sha: expected_sha.to_owned(),
+        };
+        let pull = self.refresh(&task, &settings).await?;
+        self.apply_refreshed_decision(task_id, &expected)?;
+        let branch = task
+            .branch
+            .as_deref()
+            .ok_or_else(|| Error::internal(format!("task {task_id} has no stable branch")))?;
+        verify_open_pull(&pull, expected_sha, &settings.base_branch, branch)?;
         if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
             return Err(interrupted_error(control));
         }
         self.engine
             .with(|connection| store::mark_task_reviewed_pr(connection, task_id))?;
         self.release_ownership(task_id);
-        self.record_pull_request(task_id, pull)
+        Ok(())
+    }
+
+    /// Confirm an exact already-merged PR after an interrupted successful merge.
+    pub async fn confirm_merged(
+        &self,
+        task_id: i64,
+        expected_sha: &str,
+        control: &RunControl,
+    ) -> Result<()> {
+        let (task, _common_dir, settings) = self.delivery_context(task_id, expected_sha)?;
+        let expected = Decision::ConfirmMerged { task_id };
+        let pull = self.refresh(&task, &settings).await?;
+        self.apply_refreshed_decision(task_id, &expected)?;
+        let branch = task
+            .branch
+            .as_deref()
+            .ok_or_else(|| Error::internal(format!("task {task_id} has no stable branch")))?;
+        verify_merged_pull(&pull, expected_sha, &settings.base_branch, branch)?;
+        if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
+            return Err(interrupted_error(control));
+        }
+        self.engine
+            .with(|connection| store::mark_task_merged(connection, task_id))?;
+        self.release_ownership(task_id);
+        Ok(())
     }
 
     /// Merge with the expected SHA and respect GitHub repository rulesets.
@@ -231,6 +258,21 @@ impl DeliveryRuntime {
         control: &RunControl,
     ) -> Result<()> {
         let (task, _common_dir, settings) = self.delivery_context(task_id, expected_sha)?;
+        let expected = Decision::StartMergeJob {
+            task_id,
+            expected_sha: expected_sha.to_owned(),
+            pr_number,
+        };
+        let pull = self.refresh(&task, &settings).await?;
+        self.apply_refreshed_decision(task_id, &expected)?;
+        let branch = task
+            .branch
+            .as_deref()
+            .ok_or_else(|| Error::internal(format!("task {task_id} has no stable branch")))?;
+        verify_open_pull(&pull, expected_sha, &settings.base_branch, branch)?;
+        if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
+            return Err(interrupted_error(control));
+        }
         let job = self.engine.with(|connection| {
             store::start_delivery_job(
                 connection,
@@ -242,7 +284,7 @@ impl DeliveryRuntime {
             )
         })?;
         let result = self
-            .merge_inner(&task, &settings, expected_sha, pr_number, control)
+            .merge_inner(&settings, expected_sha, pr_number, control)
             .await;
         match result {
             Ok(()) => {
@@ -279,7 +321,6 @@ impl DeliveryRuntime {
 
     async fn merge_inner(
         &self,
-        task: &Task,
         settings: &DeliverySettings,
         expected_sha: &str,
         pr_number: i64,
@@ -289,21 +330,105 @@ impl DeliveryRuntime {
             return Err(interrupted_error(control));
         }
         let client = self.client()?;
-        let pull = client
-            .get_pull_request(&settings.owner, &settings.name, pr_number)
-            .await?;
-        verify_live_pull(
-            &pull,
-            expected_sha,
-            &settings.base_branch,
-            &task_branch(task.id),
-        )?;
-        if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
-            return Err(interrupted_error(control));
-        }
         client
             .merge_pull_request(&settings.owner, &settings.name, pr_number, expected_sha)
             .await
+    }
+
+    /// Fetch the complete current PR, reviews, and selected checks into SQLite.
+    async fn refresh(
+        &self,
+        task: &Task,
+        settings: &DeliverySettings,
+    ) -> Result<PullRequestObservation> {
+        let client = self.client()?;
+        let number = task
+            .pr_number
+            .ok_or_else(|| Error::internal(format!("task {} has no pull request", task.id)))?;
+        let pull = match client
+            .get_pull_request(&settings.owner, &settings.name, number)
+            .await
+        {
+            Ok(pull) => pull,
+            Err(error) => {
+                return Err(Error::busy(format!(
+                    "cannot refresh task {} pull request: {error}",
+                    task.id
+                )));
+            }
+        };
+        let reviews = match client
+            .list_reviews(&settings.owner, &settings.name, number)
+            .await
+        {
+            Ok(reviews) => reviews,
+            Err(error) => {
+                return Err(Error::busy(format!(
+                    "cannot refresh task {} reviews: {error}",
+                    task.id
+                )));
+            }
+        };
+        let runs = match client
+            .list_check_runs(&settings.owner, &settings.name, &pull.head_sha)
+            .await
+        {
+            Ok(runs) => runs,
+            Err(error) => {
+                return Err(Error::busy(format!(
+                    "cannot refresh task {} checks: {error}",
+                    task.id
+                )));
+            }
+        };
+        let reviews = reviews
+            .into_iter()
+            .map(|review| ReviewFact {
+                review_id: review.id,
+                sha: review.sha,
+                state: review.state,
+                author: review.author,
+                body: truncate(review.body),
+            })
+            .collect::<Vec<_>>();
+        let checks = selected_checks(settings, &pull.head_sha, &runs);
+        self.engine.with(|connection| {
+            store::replace_observations(connection, task.id, &pull.head_sha, &reviews, &checks)
+        })?;
+        self.record_pull_request(task.id, pull.clone())?;
+        Ok(pull)
+    }
+
+    fn apply_refreshed_decision(&self, task_id: i64, expected: &Decision) -> Result<()> {
+        let decision = self.refreshed_decision(task_id)?;
+        if &decision == expected {
+            return Ok(());
+        }
+        if let Decision::FailTask { failure, .. } = decision {
+            self.engine
+                .with(|connection| store::fail_delivery_task(connection, task_id, &failure))?;
+            self.release_ownership(task_id);
+            return Err(Error::conflict(failure));
+        }
+        Err(Error::busy(format!(
+            "delivery facts changed for task {task_id}"
+        )))
+    }
+
+    fn refreshed_decision(&self, task_id: i64) -> Result<Decision> {
+        let snapshots = self
+            .engine
+            .with(|connection| store::reconciliation_snapshots(connection))?;
+        let snapshot = snapshots
+            .into_iter()
+            .find(|snapshot| {
+                snapshot
+                    .delivery_task
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.task.id == task_id)
+            })
+            .ok_or_else(|| Error::busy(format!("task {task_id} is no longer awaiting delivery")))?;
+        Ok(reconcile::decide(&snapshot))
     }
 
     /// Poll every Task with an observed open pull request.
@@ -338,31 +463,22 @@ impl DeliveryRuntime {
             )
             .await?;
         let head_sha = pull.head_sha.clone();
-        self.record_pull_request(observation.task_id, pull)?;
-
         let reviews = client
             .list_reviews(
                 &observation.settings.owner,
                 &observation.settings.name,
                 observation.pr_number,
             )
-            .await?;
-        for review in reviews {
-            self.engine.with(|connection| {
-                store::upsert_review(
-                    connection,
-                    observation.task_id,
-                    &ReviewFact {
-                        review_id: review.id,
-                        sha: review.sha,
-                        state: review.state,
-                        author: review.author,
-                        body: truncate(review.body),
-                    },
-                )
-            })?;
-        }
-
+            .await?
+            .into_iter()
+            .map(|review| ReviewFact {
+                review_id: review.id,
+                sha: review.sha,
+                state: review.state,
+                author: review.author,
+                body: truncate(review.body),
+            })
+            .collect::<Vec<_>>();
         let runs = client
             .list_check_runs(
                 &observation.settings.owner,
@@ -370,28 +486,17 @@ impl DeliveryRuntime {
                 &head_sha,
             )
             .await?;
-        for name in &observation.settings.checks {
-            let Some(run) = runs
-                .iter()
-                .filter(|run| run.name == *name)
-                .max_by_key(|run| run.id)
-            else {
-                continue;
-            };
-            self.engine.with(|connection| {
-                store::upsert_check(
-                    connection,
-                    observation.task_id,
-                    &store::CheckFact {
-                        sha: head_sha.clone(),
-                        name: run.name.clone(),
-                        run_id: run.id,
-                        status: run.status.clone(),
-                        conclusion: run.conclusion.clone(),
-                    },
-                )
-            })?;
-        }
+        let checks = selected_checks(&observation.settings, &head_sha, &runs);
+        self.engine.with(|connection| {
+            store::replace_observations(
+                connection,
+                observation.task_id,
+                &head_sha,
+                &reviews,
+                &checks,
+            )
+        })?;
+        self.record_pull_request(observation.task_id, pull)?;
         Ok(())
     }
 
@@ -407,6 +512,7 @@ impl DeliveryRuntime {
                     head_sha: pull.head_sha,
                     head_ref: pull.head_ref,
                     base_branch: pull.base_branch,
+                    merged: pull.merged,
                 },
             )
         })
@@ -434,15 +540,11 @@ impl DeliveryRuntime {
         let repository = self
             .engine
             .with(|connection| store::get_repository(connection, task.repository_id))?;
-        let settings = self
-            .engine
-            .with(|connection| store::get_delivery_settings(connection, task.repository_id))?
-            .ok_or_else(|| {
-                Error::invalid(format!(
-                    "repository {} has no delivery settings",
-                    task.repository_id
-                ))
-            })?;
+        let settings = task.delivery.clone().ok_or_else(|| {
+            Error::invalid(format!(
+                "task {task_id} has no bound GitHub delivery settings"
+            ))
+        })?;
         self.ensure_ownership(task_id, &repository.common_dir)?;
         Ok((task, repository.common_dir, settings))
     }
@@ -481,18 +583,65 @@ impl DeliveryRuntime {
     }
 }
 
-fn verify_live_pull(
+fn selected_checks(
+    settings: &DeliverySettings,
+    head_sha: &str,
+    runs: &[crate::github::CheckObservation],
+) -> Vec<CheckFact> {
+    settings
+        .checks
+        .iter()
+        .filter_map(|name| {
+            runs.iter()
+                .filter(|run| run.name == *name)
+                .max_by_key(|run| run.id)
+                .map(|run| CheckFact {
+                    sha: head_sha.to_owned(),
+                    name: run.name.clone(),
+                    run_id: run.id,
+                    status: run.status.clone(),
+                    conclusion: run.conclusion.clone(),
+                })
+        })
+        .collect()
+}
+
+fn verify_open_pull(
     pull: &PullRequestObservation,
     expected_sha: &str,
     base_branch: &str,
     branch: &str,
 ) -> Result<()> {
-    if pull.state != "open" {
+    if pull.merged || pull.state != "open" {
         return Err(Error::conflict(format!(
-            "pull request #{} is {} and cannot finish delivery",
-            pull.number, pull.state
+            "pull request #{} is not open and cannot finish delivery",
+            pull.number
         )));
     }
+    verify_pull_identity(pull, expected_sha, base_branch, branch)
+}
+
+fn verify_merged_pull(
+    pull: &PullRequestObservation,
+    expected_sha: &str,
+    base_branch: &str,
+    branch: &str,
+) -> Result<()> {
+    if !pull.merged || pull.state != "closed" {
+        return Err(Error::conflict(format!(
+            "pull request #{} is not merged at the expected head",
+            pull.number
+        )));
+    }
+    verify_pull_identity(pull, expected_sha, base_branch, branch)
+}
+
+fn verify_pull_identity(
+    pull: &PullRequestObservation,
+    expected_sha: &str,
+    base_branch: &str,
+    branch: &str,
+) -> Result<()> {
     if pull.head_ref != branch {
         return Err(Error::conflict(format!(
             "pull request #{} head branch {} does not match task branch {branch}",
@@ -548,7 +697,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use axum::extract::State;
@@ -574,6 +723,7 @@ mod tests {
         pulls: Arc<Mutex<Vec<Value>>>,
         reviews: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
+        fail_reviews: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
         merges: Arc<Mutex<Vec<Value>>>,
     }
@@ -582,8 +732,17 @@ mod tests {
         Json(Value::Array(state.pulls.lock().expect("pulls").clone()))
     }
 
-    async fn list_reviews(State(state): State<FakeGitHub>) -> Json<Value> {
-        Json(Value::Array(state.reviews.lock().expect("reviews").clone()))
+    async fn list_reviews(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
+        if state.fail_reviews.load(Ordering::SeqCst) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "message": "reviews unavailable" })),
+            );
+        }
+        (
+            StatusCode::OK,
+            Json(Value::Array(state.reviews.lock().expect("reviews").clone())),
+        )
     }
 
     async fn list_checks(State(state): State<FakeGitHub>) -> Json<Value> {
@@ -601,9 +760,10 @@ mod tests {
             "number": 1,
             "html_url": format!("{}/pull/1", state.base.lock().expect("base")),
             "state": "open",
+            "merged": false,
             "head": {
                 "sha": state.head_sha.lock().expect("head").clone(),
-                "ref": body["head"].as_str().unwrap_or("usine/task-1"),
+                "ref": body["head"].as_str().unwrap_or("usine/test-namespace/task-1"),
             },
             "base": {
                 "sha": state.head_sha.lock().expect("head").clone(),
@@ -688,6 +848,7 @@ mod tests {
         remote: Arc<Mutex<Vec<Value>>>,
         reviews: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
+        fail_reviews: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
         merges: Arc<Mutex<Vec<Value>>>,
         runtime: DeliveryRuntime,
@@ -710,6 +871,7 @@ mod tests {
 
             let state_dir = temporary.path().join("state");
             std::fs::create_dir_all(&state_dir).expect("state");
+            let namespace = crate::git::state_namespace(&state_dir).expect("namespace");
             let mut connection = store::open(&state_dir).expect("database");
             let repository = register_repository(&mut connection, &common_dir).expect("repository");
             store::set_repository_configuration(
@@ -747,14 +909,8 @@ mod tests {
                 TaskAuthorization { merge },
             )
             .expect("task");
-            let job = start_code_job(
-                &mut connection,
-                repository.id,
-                task.id,
-                &base,
-                "test-namespace",
-            )
-            .expect("job");
+            let job = start_code_job(&mut connection, repository.id, task.id, &base, &namespace)
+                .expect("job");
             record_code_job_candidate(&mut connection, job.id, &candidate).expect("candidate");
             finish_code_job(
                 &mut connection,
@@ -782,6 +938,7 @@ mod tests {
                 pulls: Arc::new(Mutex::new(Vec::new())),
                 reviews: Arc::new(Mutex::new(Vec::new())),
                 checks: Arc::new(Mutex::new(Vec::new())),
+                fail_reviews: Arc::new(AtomicBool::new(false)),
                 creates: Arc::new(AtomicUsize::new(0)),
                 merges: Arc::new(Mutex::new(Vec::new())),
             };
@@ -815,6 +972,7 @@ mod tests {
                 remote: fake.pulls,
                 reviews: fake.reviews,
                 checks: fake.checks,
+                fail_reviews: fake.fail_reviews,
                 creates: fake.creates,
                 merges: fake.merges,
                 runtime,
@@ -921,6 +1079,22 @@ mod tests {
     }
 
     impl Fixture {
+        fn approve(&self) {
+            *self.reviews.lock().expect("reviews") = vec![json!({
+                "id": 1,
+                "commit_id": self.candidate,
+                "state": "APPROVED",
+                "body": "cleared",
+                "user": { "login": "compte-rendu" },
+            })];
+            *self.checks.lock().expect("checks") = vec![json!({
+                "id": 10,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "success",
+            })];
+        }
+
         fn decision(&self) -> crate::reconcile::Decision {
             let snapshot = self
                 .runtime
@@ -950,11 +1124,26 @@ mod tests {
             .expect("retry publish");
         assert_eq!(fixture.creates.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
-        let branch = git(
-            &fixture.remote_path,
-            &["rev-parse", "refs/heads/usine/task-1"],
+        let branch = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task")
+            .branch
+            .expect("branch");
+        assert!(branch.starts_with("usine/"));
+        assert!(branch.ends_with(&format!("/task-{}", fixture.task_id)));
+        assert_eq!(
+            branch,
+            crate::store::task_branch(fixture.runtime.engine.namespace(), fixture.task_id)
         );
-        assert_eq!(branch, fixture.candidate);
+        assert_eq!(
+            git(
+                &fixture.remote_path,
+                &["rev-parse", &format!("refs/heads/{branch}")]
+            ),
+            fixture.candidate
+        );
     }
 
     #[tokio::test]
@@ -966,6 +1155,7 @@ mod tests {
             .publish(fixture.task_id, &fixture.candidate, &control)
             .await
             .expect("publish");
+        fixture.approve();
         fixture
             .runtime
             .merge(fixture.task_id, &fixture.candidate, 1, &control)
@@ -991,6 +1181,7 @@ mod tests {
             .publish(fixture.task_id, &fixture.candidate, &control)
             .await
             .expect("publish");
+        fixture.approve();
         fixture
             .runtime
             .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
@@ -1002,6 +1193,233 @@ mod tests {
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
         assert_eq!(task.status, TaskStatus::ReviewedPr);
+        assert!(fixture.merges.lock().expect("merges").is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_approval_cannot_release_reviewed_pr() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe approved");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::FinishReviewedPr {
+                task_id: fixture.task_id,
+                expected_sha: fixture.candidate.clone(),
+            }
+        );
+
+        *fixture.reviews.lock().expect("reviews") = vec![
+            json!({
+                "id": 1,
+                "commit_id": fixture.candidate,
+                "state": "APPROVED",
+                "body": "cleared",
+                "user": { "login": "compte-rendu" },
+            }),
+            json!({
+                "id": 2,
+                "commit_id": fixture.candidate,
+                "state": "DISMISSED",
+                "body": "dismissed",
+                "user": { "login": "compte-rendu" },
+            }),
+        ];
+        *fixture.checks.lock().expect("checks") = vec![
+            json!({
+                "id": 10,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "success",
+            }),
+            json!({
+                "id": 11,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "failure",
+            }),
+        ];
+        let error = fixture
+            .runtime
+            .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect_err("stale approval must not release");
+        assert!(matches!(error, crate::error::Error::Busy(_)));
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+    }
+
+    #[tokio::test]
+    async fn stale_observations_block_merge() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe approved");
+        *fixture.checks.lock().expect("checks") = vec![json!({
+            "id": 11,
+            "name": "compte-rendu",
+            "status": "completed",
+            "conclusion": "failure",
+        })];
+        let error = fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("re-run failure must block merge");
+        assert!(matches!(error, crate::error::Error::Busy(_)));
+        assert!(fixture.merges.lock().expect("merges").is_empty());
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+    }
+
+    #[tokio::test]
+    async fn incomplete_refresh_blocks_terminal_action() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture.fail_reviews.store(true, Ordering::SeqCst);
+        let error = fixture
+            .runtime
+            .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect_err("incomplete refresh must fail closed");
+        assert!(matches!(error, crate::error::Error::Busy(_)));
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+    }
+
+    #[tokio::test]
+    async fn pending_delivery_keeps_its_bound_repository_after_configuration_update() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::set_delivery_settings(
+                    connection,
+                    1,
+                    &DeliverySettings {
+                        owner: "other".to_owned(),
+                        name: "other".to_owned(),
+                        base_branch: "release".to_owned(),
+                        trusted_reviewers: vec!["someone-else".to_owned()],
+                        checks: vec!["other".to_owned()],
+                    },
+                )
+            })
+            .expect("update settings");
+        fixture.approve();
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("bound repository merge");
+        assert_eq!(fixture.merges.lock().expect("merges").len(), 1);
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn confirms_an_exact_pull_request_merged_before_restart() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["state"] = json!("closed");
+            pulls[0]["merged"] = json!(true);
+        }
+        fixture
+            .runtime
+            .confirm_merged(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("confirm merged");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+        assert!(fixture.merges.lock().expect("merges").is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_unmerged_pull_request_fails_closed() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["state"] = json!("closed");
+            pulls[0]["merged"] = json!(false);
+        }
+        fixture
+            .runtime
+            .confirm_merged(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect_err("closed unmerged must fail");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
         assert!(fixture.merges.lock().expect("merges").is_empty());
     }
 

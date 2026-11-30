@@ -23,7 +23,7 @@ const INTERRUPTED: &str = "interrupted";
 const PUBLISH: &str = "publish";
 const MERGE: &str = "merge";
 const BASE_SHA_LENGTH: usize = 40;
-const TASK_BRANCH_PREFIX: &str = "usine/task-";
+const TASK_BRANCH_PREFIX: &str = "usine";
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS pull_requests (
     state       TEXT NOT NULL,
     head_sha    TEXT NOT NULL,
     head_ref    TEXT NOT NULL,
-    base_branch TEXT NOT NULL
+    base_branch TEXT NOT NULL,
+    merged      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS github_reviews (
@@ -192,14 +193,16 @@ pub struct Task {
     pub published_sha: Option<String>,
     pub pr_number: Option<i64>,
     pub pr_url: Option<String>,
+    pub branch: Option<String>,
+    pub delivery: Option<DeliverySettings>,
     pub delivery_pending: bool,
     pub authorization: TaskAuthorization,
     pub failure: Option<String>,
 }
 
-/// Fixed task branch derived from the durable Task identifier.
-pub fn task_branch(task_id: i64) -> String {
-    format!("{TASK_BRANCH_PREFIX}{task_id}")
+/// Stable task branch namespaced by state directory and Task identifier.
+pub fn task_branch(namespace: &str, task_id: i64) -> String {
+    format!("{TASK_BRANCH_PREFIX}/{namespace}/task-{task_id}")
 }
 
 /// GitHub delivery settings used by future publication and merge jobs.
@@ -440,6 +443,7 @@ pub struct PullRequestFact {
     pub head_sha: String,
     pub head_ref: String,
     pub base_branch: String,
+    pub merged: bool,
 }
 
 /// Delivery facts for the one Task holding a repository's exclusivity.
@@ -522,6 +526,8 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
     ensure_column(&connection, "tasks", "published_sha", "TEXT")?;
     ensure_column(&connection, "tasks", "pr_number", "INTEGER")?;
     ensure_column(&connection, "tasks", "pr_url", "TEXT")?;
+    ensure_column(&connection, "tasks", "branch", "TEXT")?;
+    ensure_column(&connection, "tasks", "delivery", "TEXT")?;
     ensure_column(
         &connection,
         "tasks",
@@ -538,6 +544,12 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
         &connection,
         "code_jobs",
         "cleanup_pending",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        &connection,
+        "pull_requests",
+        "merged",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     Ok(connection)
@@ -798,13 +810,9 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
         drop(statement);
 
         let delivery = get_delivery_settings(connection, repository_id)?;
-        let delivery_task = if delivery.is_some() {
-            match get_checked_task(connection, repository_id)? {
-                Some(task) => Some(load_delivery_task(connection, task)?),
-                None => None,
-            }
-        } else {
-            None
+        let delivery_task = match get_checked_task(connection, repository_id)? {
+            Some(task) => Some(load_delivery_task(connection, task)?),
+            None => None,
         };
         snapshots.push(RepositorySnapshot {
             repository_id,
@@ -823,7 +831,7 @@ fn get_checked_task(connection: &Connection, repository_id: i64) -> Result<Optio
     connection
         .query_row(
             "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure, \
-                    published_sha, pr_number, pr_url, delivery_pending, merge_authorized \
+                    published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
              FROM tasks WHERE repository_id = ?1 AND status = ?2 AND delivery_pending = 1 \
              ORDER BY id LIMIT 1",
             params![repository_id, CHECKED],
@@ -837,7 +845,7 @@ fn get_checked_task(connection: &Connection, repository_id: i64) -> Result<Optio
 fn load_delivery_task(connection: &Connection, task: Task) -> Result<DeliveryTaskSnapshot> {
     let pr = connection
         .query_row(
-            "SELECT number, url, state, head_sha, head_ref, base_branch \
+            "SELECT number, url, state, head_sha, head_ref, base_branch, merged \
              FROM pull_requests WHERE task_id = ?1",
             [task.id],
             |row| {
@@ -848,6 +856,7 @@ fn load_delivery_task(connection: &Connection, task: Task) -> Result<DeliveryTas
                     head_sha: row.get(3)?,
                     head_ref: row.get(4)?,
                     base_branch: row.get(5)?,
+                    merged: row.get(6)?,
                 })
             },
         )
@@ -946,7 +955,7 @@ pub fn get_task(connection: &Connection, id: i64) -> Result<Task> {
     let stored = connection
         .query_row(
             "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure, \
-                    published_sha, pr_number, pr_url, delivery_pending, merge_authorized \
+                    published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
              FROM tasks WHERE id = ?1",
             [id],
             stored_task_row,
@@ -1197,15 +1206,16 @@ pub fn record_pull_request(
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(
         "INSERT INTO pull_requests \
-             (task_id, number, url, state, head_sha, head_ref, base_branch) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             (task_id, number, url, state, head_sha, head_ref, base_branch, merged) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT(task_id) DO UPDATE SET \
              number = excluded.number, \
              url = excluded.url, \
              state = excluded.state, \
              head_sha = excluded.head_sha, \
              head_ref = excluded.head_ref, \
-             base_branch = excluded.base_branch",
+             base_branch = excluded.base_branch, \
+             merged = excluded.merged",
         params![
             task_id,
             pr.number,
@@ -1213,7 +1223,8 @@ pub fn record_pull_request(
             pr.state,
             pr.head_sha,
             pr.head_ref,
-            pr.base_branch
+            pr.base_branch,
+            i64::from(pr.merged)
         ],
     )?;
     transaction.execute(
@@ -1274,6 +1285,55 @@ pub fn upsert_check(connection: &mut Connection, task_id: i64, check: &CheckFact
     Ok(())
 }
 
+/// Replace complete GitHub observation facts for one Task and PR head.
+///
+/// Dismissed reviews and re-run checks must supersede older facts, and an
+/// observation that disappears from the current listing must not linger.
+pub fn replace_observations(
+    connection: &mut Connection,
+    task_id: i64,
+    head_sha: &str,
+    reviews: &[ReviewFact],
+    checks: &[CheckFact],
+) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute("DELETE FROM github_reviews WHERE task_id = ?1", [task_id])?;
+    transaction.execute(
+        "DELETE FROM github_checks WHERE task_id = ?1 AND sha = ?2",
+        params![task_id, head_sha],
+    )?;
+    for review in reviews {
+        transaction.execute(
+            "INSERT INTO github_reviews (task_id, review_id, sha, state, author, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                task_id,
+                review.review_id,
+                review.sha,
+                review.state,
+                review.author,
+                review.body
+            ],
+        )?;
+    }
+    for check in checks {
+        transaction.execute(
+            "INSERT INTO github_checks (task_id, sha, name, run_id, status, conclusion) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                task_id,
+                check.sha,
+                check.name,
+                check.run_id,
+                check.status,
+                check.conclusion
+            ],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 /// Each registered repository and its one pending delivery Task, if any.
 pub fn delivery_ownership_facts(connection: &Connection) -> Result<Vec<(i64, Option<i64>)>> {
     let mut statement = connection.prepare(
@@ -1301,7 +1361,7 @@ pub struct DeliveryObservation {
 
 pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObservation>> {
     let mut statement = connection.prepare(
-        "SELECT t.id, t.repository_id, p.number \
+        "SELECT t.id, t.repository_id, p.number, t.delivery \
          FROM tasks t \
          JOIN repository_delivery d ON d.repository_id = t.repository_id \
          JOIN pull_requests p ON p.task_id = t.id \
@@ -1313,15 +1373,18 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let mut observations = Vec::with_capacity(rows.len());
-    for (task_id, repository_id, pr_number) in rows {
-        let Some(settings) = get_delivery_settings(connection, repository_id)? else {
+    for (task_id, repository_id, pr_number, delivery) in rows {
+        let Some(delivery) = delivery else {
             continue;
         };
+        let settings = serde_json::from_str::<DeliverySettings>(&delivery)?;
+        get_repository(connection, repository_id)?;
         observations.push(DeliveryObservation {
             task_id,
             settings,
@@ -1356,9 +1419,11 @@ pub fn start_code_job(
             task.status.as_str()
         )));
     }
+    let branch = task_branch(vm_namespace, task_id);
     transaction.execute(
-        "UPDATE tasks SET candidate_sha = NULL, delivery_pending = 0 WHERE id = ?1",
-        [task_id],
+        "UPDATE tasks SET candidate_sha = NULL, delivery_pending = 0, \
+             branch = COALESCE(branch, ?1) WHERE id = ?2",
+        params![branch, task_id],
     )?;
 
     let created_at_ms = now_ms()?;
@@ -1494,24 +1559,25 @@ pub fn finish_code_job(
         } else {
             None
         };
-        let delivery_pending = if task_status == TaskStatus::Checked {
-            transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM repository_delivery WHERE repository_id = ?1)",
-                [job.repository_id],
-                |row| row.get::<_, i64>(0),
-            )? != 0
+        let delivery = if task_status == TaskStatus::Checked {
+            get_delivery_settings(&transaction, job.repository_id)?
         } else {
-            false
+            None
         };
+        let delivery_pending = delivery.is_some();
+        let delivery = delivery
+            .map(|settings| serde_json::to_string(&settings))
+            .transpose()?;
         transaction.execute(
             "UPDATE tasks SET status = ?1, candidate_sha = COALESCE(?2, candidate_sha), \
-                 failure = COALESCE(?3, failure), delivery_pending = ?4 \
-             WHERE id = ?5 AND status = ?6",
+                 failure = COALESCE(?3, failure), delivery_pending = ?4, delivery = ?5 \
+             WHERE id = ?6 AND status = ?7",
             params![
                 task_status.as_str(),
                 candidate_sha,
                 task_failure,
                 i64::from(delivery_pending),
+                delivery,
                 job.task_id,
                 TaskStatus::Admitted.as_str()
             ],
@@ -1644,6 +1710,8 @@ struct StoredTask {
     published_sha: Option<String>,
     pr_number: Option<i64>,
     pr_url: Option<String>,
+    branch: Option<String>,
+    delivery: Option<String>,
     delivery_pending: bool,
     merge_authorized: bool,
 }
@@ -1660,6 +1728,11 @@ impl StoredTask {
             published_sha: self.published_sha,
             pr_number: self.pr_number,
             pr_url: self.pr_url,
+            branch: self.branch,
+            delivery: self
+                .delivery
+                .map(|delivery| serde_json::from_str(&delivery))
+                .transpose()?,
             delivery_pending: self.delivery_pending,
             authorization: TaskAuthorization {
                 merge: self.merge_authorized,
@@ -1681,8 +1754,10 @@ fn stored_task_row(row: &Row<'_>) -> rusqlite::Result<StoredTask> {
         published_sha: row.get(7)?,
         pr_number: row.get(8)?,
         pr_url: row.get(9)?,
-        delivery_pending: row.get(10)?,
-        merge_authorized: row.get(11)?,
+        branch: row.get(10)?,
+        delivery: row.get(11)?,
+        delivery_pending: row.get(12)?,
+        merge_authorized: row.get(13)?,
     })
 }
 
