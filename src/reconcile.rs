@@ -1,22 +1,43 @@
-use crate::store::RepositorySnapshot;
+use crate::store::{
+    CheckFact, DeliverySettings, DeliveryTaskSnapshot, RepositorySnapshot, ReviewFact, TaskStatus,
+    task_branch,
+};
 
 /// The single next action for one repository.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     /// Nothing can start until a durable fact changes.
     Idle,
     /// Start one `CodeJob` for the oldest admitted Task.
     StartCodeJob { task_id: i64 },
+    /// Push the verified candidate and create or reuse its pull request.
+    StartPublishJob { task_id: i64, expected_sha: String },
+    /// Finish without merging once the exact PR head is still cleared.
+    FinishReviewedPr { task_id: i64, expected_sha: String },
+    /// Merge the exact checked head with the expected SHA.
+    StartMergeJob {
+        task_id: i64,
+        expected_sha: String,
+        pr_number: i64,
+    },
+    /// Stop the Task because delivery facts no longer match safely.
+    FailTask { task_id: i64, failure: String },
 }
 
 /// Decide the next action from the current durable snapshot.
 ///
 /// The decision is pure and level-triggered: repeated calls over unchanged
 /// facts return the same action, and every wait is resolved by a new fact
-/// (admission, configuration, completion, cancellation, or restart recovery).
+/// (admission, configuration, completion, cancellation, poll, or restart
+/// recovery).
 pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
     if !snapshot.configured || snapshot.active_job || snapshot.cleanup_pending {
         return Decision::Idle;
+    }
+    if let Some(settings) = &snapshot.delivery {
+        if let Some(task) = &snapshot.delivery_task {
+            return decide_delivery(settings, task);
+        }
     }
     match snapshot.queued.first() {
         Some(task) => Decision::StartCodeJob { task_id: task.id },
@@ -24,10 +45,184 @@ pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
     }
 }
 
+fn decide_delivery(settings: &DeliverySettings, snapshot: &DeliveryTaskSnapshot) -> Decision {
+    let task = &snapshot.task;
+    let task_id = task.id;
+    if settings.trusted_reviewers.is_empty() {
+        return Decision::FailTask {
+            task_id,
+            failure: "delivery requires at least one trusted reviewer".to_owned(),
+        };
+    }
+    let Some(candidate_sha) = task.candidate_sha.clone() else {
+        return Decision::FailTask {
+            task_id,
+            failure: "delivery task has no verified candidate SHA".to_owned(),
+        };
+    };
+    if task.status != TaskStatus::Checked {
+        return Decision::Idle;
+    }
+    let branch = task_branch(task_id);
+    let Some(pr) = &snapshot.pr else {
+        return Decision::StartPublishJob {
+            task_id,
+            expected_sha: candidate_sha,
+        };
+    };
+    if pr.state != "open" {
+        return Decision::FailTask {
+            task_id,
+            failure: format!(
+                "pull request #{} is {} and cannot be delivered",
+                pr.number, pr.state
+            ),
+        };
+    }
+    if pr.head_ref != branch {
+        return Decision::FailTask {
+            task_id,
+            failure: format!(
+                "pull request #{} head branch {} does not match task branch {branch}",
+                pr.number, pr.head_ref
+            ),
+        };
+    }
+    if pr.base_branch != settings.base_branch {
+        return Decision::FailTask {
+            task_id,
+            failure: format!(
+                "pull request #{} base branch {} does not match configured {}",
+                pr.number, pr.base_branch, settings.base_branch
+            ),
+        };
+    }
+    let expected_remote = task.published_sha.as_deref().unwrap_or(&candidate_sha);
+    if pr.head_sha != expected_remote {
+        return Decision::FailTask {
+            task_id,
+            failure: format!(
+                "pull request #{} head {} diverged from the pushed candidate {expected_remote}",
+                pr.number, pr.head_sha
+            ),
+        };
+    }
+    if task.published_sha.as_deref() != Some(candidate_sha.as_str()) {
+        return Decision::StartPublishJob {
+            task_id,
+            expected_sha: candidate_sha,
+        };
+    }
+    if !selected_checks_pass(settings, snapshot, &candidate_sha) {
+        return Decision::Idle;
+    }
+    let verdict = review_verdict(
+        snapshot.reviews_for(&candidate_sha),
+        &settings.trusted_reviewers,
+    );
+    if verdict.changes_requested || !verdict.approved {
+        return Decision::Idle;
+    }
+    if task.authorization.merge {
+        Decision::StartMergeJob {
+            task_id,
+            expected_sha: candidate_sha,
+            pr_number: pr.number,
+        }
+    } else {
+        Decision::FinishReviewedPr {
+            task_id,
+            expected_sha: candidate_sha,
+        }
+    }
+}
+
+/// Whether every selected CI check passed on the exact candidate commit.
+pub fn selected_checks_pass(
+    settings: &DeliverySettings,
+    snapshot: &DeliveryTaskSnapshot,
+    sha: &str,
+) -> bool {
+    settings.checks.iter().all(|name| {
+        snapshot
+            .checks_for(sha)
+            .any(|check| check.name == *name && check_passed(check))
+    })
+}
+
+fn check_passed(check: &CheckFact) -> bool {
+    check.status.eq_ignore_ascii_case("completed")
+        && check
+            .conclusion
+            .as_deref()
+            .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
+}
+
+/// Trusted review outcome over one exact head SHA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewVerdict {
+    pub approved: bool,
+    pub changes_requested: bool,
+}
+
+/// Aggregate trusted reviews chronologically per reviewer.
+///
+/// `COMMENTED` never clears an earlier `CHANGES_REQUESTED`; only a later
+/// `APPROVED` or `DISMISSED` from that reviewer does. Bystanders and reviews on
+/// other commits are ignored.
+pub fn review_verdict<'a>(
+    reviews: impl Iterator<Item = &'a ReviewFact>,
+    trusted_reviewers: &[String],
+) -> ReviewVerdict {
+    let mut by_reviewer: std::collections::HashMap<&str, Option<bool>> =
+        std::collections::HashMap::new();
+    let mut ordered = reviews.collect::<Vec<_>>();
+    ordered.sort_by_key(|review| review.review_id);
+    for review in ordered {
+        if !trusted_reviewers
+            .iter()
+            .any(|trusted| trusted.eq_ignore_ascii_case(&review.author))
+        {
+            continue;
+        }
+        match review.state.as_str() {
+            "APPROVED" => {
+                by_reviewer.insert(review.author.as_str(), Some(true));
+            }
+            "CHANGES_REQUESTED" => {
+                by_reviewer.insert(review.author.as_str(), Some(false));
+            }
+            "DISMISSED" => {
+                by_reviewer.insert(review.author.as_str(), None);
+            }
+            // A later COMMENTED review cannot shadow a prior decision.
+            _ => {}
+        }
+    }
+    let (approved, changes_requested) = by_reviewer.values().fold(
+        (false, false),
+        |(approved, changes), decision| match decision {
+            Some(true) => (true, changes),
+            Some(false) => (approved, true),
+            None => (approved, changes),
+        },
+    );
+    ReviewVerdict {
+        approved,
+        changes_requested,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Decision, decide};
-    use crate::store::{QueuedTask, RepositorySnapshot};
+    use super::{Decision, ReviewVerdict, decide, review_verdict};
+    use crate::store::{
+        CheckFact, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact, QueuedTask,
+        RepositorySnapshot, ReviewFact, Task, TaskAuthorization, TaskStatus,
+    };
+
+    const CANDIDATE: &str = "2222222222222222222222222222222222222222";
+    const STALE: &str = "3333333333333333333333333333333333333333";
 
     fn snapshot() -> RepositorySnapshot {
         RepositorySnapshot {
@@ -39,7 +234,78 @@ mod tests {
                 id: 7,
                 base_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             }],
+            delivery: None,
+            delivery_task: None,
         }
+    }
+
+    fn settings() -> DeliverySettings {
+        DeliverySettings {
+            owner: "owner".to_owned(),
+            name: "repository".to_owned(),
+            base_branch: "main".to_owned(),
+            trusted_reviewers: vec!["compte-rendu".to_owned()],
+            checks: vec!["compte-rendu".to_owned()],
+        }
+    }
+
+    fn task(merge: bool) -> Task {
+        Task {
+            id: 7,
+            repository_id: 1,
+            base_sha: "1111111111111111111111111111111111111111".to_owned(),
+            acceptance: Vec::new(),
+            status: TaskStatus::Checked,
+            candidate_sha: Some(CANDIDATE.to_owned()),
+            published_sha: Some(CANDIDATE.to_owned()),
+            pr_number: Some(12),
+            pr_url: Some("https://example.invalid/pull/12".to_owned()),
+            authorization: TaskAuthorization { merge },
+            failure: None,
+        }
+    }
+
+    fn pr(head: &str, base: &str) -> PullRequestFact {
+        PullRequestFact {
+            number: 12,
+            url: "https://example.invalid/pull/12".to_owned(),
+            state: "open".to_owned(),
+            head_sha: head.to_owned(),
+            head_ref: crate::store::task_branch(7),
+            base_branch: base.to_owned(),
+        }
+    }
+
+    fn review(id: i64, sha: &str, state: &str, author: &str) -> ReviewFact {
+        ReviewFact {
+            review_id: id,
+            sha: sha.to_owned(),
+            state: state.to_owned(),
+            author: author.to_owned(),
+            body: String::new(),
+        }
+    }
+
+    fn check(sha: &str, status: &str, conclusion: Option<&str>) -> CheckFact {
+        CheckFact {
+            sha: sha.to_owned(),
+            name: "compte-rendu".to_owned(),
+            run_id: 1,
+            status: status.to_owned(),
+            conclusion: conclusion.map(str::to_owned),
+        }
+    }
+
+    fn approved_snapshot() -> RepositorySnapshot {
+        let mut snapshot = snapshot();
+        snapshot.delivery = Some(settings());
+        snapshot.delivery_task = Some(DeliveryTaskSnapshot {
+            task: task(false),
+            pr: Some(pr(CANDIDATE, "main")),
+            reviews: vec![review(1, CANDIDATE, "APPROVED", "compte-rendu")],
+            checks: vec![check(CANDIDATE, "completed", Some("success"))],
+        });
+        snapshot
     }
 
     #[test]
@@ -74,5 +340,178 @@ mod tests {
         let mut empty = snapshot();
         empty.queued.clear();
         assert_eq!(decide(&empty), Decision::Idle);
+    }
+
+    #[test]
+    fn publishes_a_checked_candidate_once() {
+        let mut snapshot = snapshot();
+        snapshot.delivery = Some(settings());
+        let mut task = task(false);
+        task.published_sha = None;
+        snapshot.delivery_task = Some(DeliveryTaskSnapshot {
+            task,
+            pr: None,
+            reviews: Vec::new(),
+            checks: Vec::new(),
+        });
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartPublishJob {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn missing_trust_blocks_delivery() {
+        let mut snapshot = approved_snapshot();
+        snapshot
+            .delivery
+            .as_mut()
+            .expect("delivery")
+            .trusted_reviewers
+            .clear();
+        assert!(matches!(
+            decide(&snapshot),
+            Decision::FailTask { task_id: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn excludes_bystander_approvals() {
+        let mut snapshot = approved_snapshot();
+        let task = snapshot.delivery_task.as_mut().expect("task");
+        task.reviews = vec![
+            review(1, CANDIDATE, "APPROVED", "bystander"),
+            review(2, CANDIDATE, "COMMENTED", "compte-rendu"),
+        ];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn ignores_reviews_on_older_commits() {
+        let mut snapshot = approved_snapshot();
+        let task = snapshot.delivery_task.as_mut().expect("task");
+        task.reviews = vec![review(1, STALE, "APPROVED", "compte-rendu")];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn commented_review_cannot_shadow_changes_requested() {
+        let verdict = review_verdict(
+            [
+                review(1, CANDIDATE, "CHANGES_REQUESTED", "compte-rendu"),
+                review(2, CANDIDATE, "COMMENTED", "compte-rendu"),
+            ]
+            .iter(),
+            &["compte-rendu".to_owned()],
+        );
+        assert_eq!(
+            verdict,
+            ReviewVerdict {
+                approved: false,
+                changes_requested: true
+            }
+        );
+    }
+
+    #[test]
+    fn later_approval_clears_changes_requested() {
+        let verdict = review_verdict(
+            [
+                review(1, CANDIDATE, "CHANGES_REQUESTED", "compte-rendu"),
+                review(2, CANDIDATE, "APPROVED", "compte-rendu"),
+            ]
+            .iter(),
+            &["compte-rendu".to_owned()],
+        );
+        assert_eq!(
+            verdict,
+            ReviewVerdict {
+                approved: true,
+                changes_requested: false
+            }
+        );
+    }
+
+    #[test]
+    fn pending_review_waits_for_submission() {
+        let mut snapshot = approved_snapshot();
+        let task = snapshot.delivery_task.as_mut().expect("task");
+        task.reviews = vec![review(1, CANDIDATE, "PENDING", "compte-rendu")];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn fails_closed_when_the_remote_head_diverged() {
+        let mut snapshot = approved_snapshot();
+        let task = snapshot.delivery_task.as_mut().expect("task");
+        task.pr = Some(pr(STALE, "main"));
+        assert!(matches!(
+            decide(&snapshot),
+            Decision::FailTask { task_id: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn fails_closed_on_base_branch_mismatch() {
+        let mut snapshot = approved_snapshot();
+        let task = snapshot.delivery_task.as_mut().expect("task");
+        task.pr = Some(pr(CANDIDATE, "release"));
+        assert!(matches!(
+            decide(&snapshot),
+            Decision::FailTask { task_id: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn approved_without_merge_authority_releases_reviewed_pr() {
+        assert_eq!(
+            decide(&approved_snapshot()),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn approved_with_merge_authority_and_green_ci_merges_expected_sha() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").task = task(true);
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartMergeJob {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+                pr_number: 12
+            }
+        );
+    }
+
+    #[test]
+    fn green_ci_alone_never_clears_delivery() {
+        let mut snapshot = approved_snapshot();
+        snapshot
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .reviews
+            .clear();
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn approved_with_failing_or_pending_ci_waits() {
+        for checks in [
+            vec![check(CANDIDATE, "completed", Some("failure"))],
+            vec![check(CANDIDATE, "in_progress", None)],
+            Vec::new(),
+        ] {
+            let mut snapshot = approved_snapshot();
+            snapshot.delivery_task.as_mut().expect("task").checks = checks;
+            assert_eq!(decide(&snapshot), Decision::Idle);
+        }
     }
 }

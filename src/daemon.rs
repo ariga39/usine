@@ -20,7 +20,9 @@ use crate::coordinator::Coordinator;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::sandbox;
-use crate::store::{self, CodeJob, Repository, RepositoryConfiguration, Task};
+use crate::store::{
+    self, CodeJob, DeliverySettings, Repository, RepositoryConfiguration, Task, TaskAuthorization,
+};
 
 pub const LOCK_FILE: &str = "usine.lock";
 pub const SOCKET_FILE: &str = "usine.sock";
@@ -204,6 +206,10 @@ fn router(state: AppState) -> Router {
             "/repositories/{id}/configuration",
             post(set_repository_configuration),
         )
+        .route(
+            "/repositories/{id}/delivery",
+            get(get_delivery_settings).post(set_delivery_settings),
+        )
         .route("/tasks", post(admit_task))
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/cancel", post(cancel_task))
@@ -247,12 +253,34 @@ async fn set_repository_configuration(
     Ok(Json(configuration))
 }
 
+async fn get_delivery_settings(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<Option<DeliverySettings>>, Error> {
+    Ok(Json(state.with(|connection| {
+        store::get_delivery_settings(connection, id)
+    })?))
+}
+
+async fn set_delivery_settings(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    Json(settings): Json<DeliverySettings>,
+) -> std::result::Result<Json<DeliverySettings>, Error> {
+    let settings =
+        state.with(|connection| store::set_delivery_settings(connection, id, &settings))?;
+    state.coordinator.wake();
+    Ok(Json(settings))
+}
+
 #[derive(Deserialize)]
 struct AdmitTask {
     repository_id: i64,
     base_sha: String,
     #[serde(default)]
     acceptance: Vec<String>,
+    #[serde(default)]
+    authorization: TaskAuthorization,
 }
 
 async fn admit_task(
@@ -265,6 +293,7 @@ async fn admit_task(
             input.repository_id,
             &input.base_sha,
             input.acceptance,
+            input.authorization,
         )
     })?;
     state.coordinator.wake();

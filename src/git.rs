@@ -550,6 +550,102 @@ async fn update_ref(common_dir: &str, reference: &str, value: Option<&str>) -> R
     Ok(())
 }
 
+/// Push one commit to a registered GitHub repository without force.
+///
+/// The token reaches Git only through a process environment configuration
+/// header, never through argv or the repository's Git configuration. A
+/// non-fast-forward rejection is reported as a conflict and fails closed.
+pub async fn push_candidate(
+    common_dir: &str,
+    remote_url: &str,
+    sha: &str,
+    branch: &str,
+    token: Option<&str>,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<()>> {
+    if cancel.is_cancelled() || shutdown.is_cancelled() {
+        return Ok(None);
+    }
+    let refspec = format!("{sha}:refs/heads/{branch}");
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(common_dir)
+        .args(["push", "--porcelain", remote_url, &refspec])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(token) = token.filter(|token| !token.is_empty()) {
+        use base64::Engine;
+        let credentials =
+            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+        let header_key = format!("http.{remote_url}.extraHeader");
+        command
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", header_key)
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Basic {credentials}"),
+            );
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| Error::internal(format!("cannot run git push: {error}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::internal("git push has no captured stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::internal("git push has no captured stderr"))?;
+    let captured = async move {
+        let (stdout, stderr, status) = tokio::join!(
+            capture_bounded(stdout, MAX_DIAGNOSTIC_BYTES),
+            capture_bounded(stderr, MAX_DIAGNOSTIC_BYTES),
+            child.wait(),
+        );
+        let (_stdout, _) =
+            stdout.map_err(|error| Error::internal(format!("cannot run git push: {error}")))?;
+        let (stderr, _) =
+            stderr.map_err(|error| Error::internal(format!("cannot run git push: {error}")))?;
+        let status =
+            status.map_err(|error| Error::internal(format!("cannot run git push: {error}")))?;
+        Ok::<_, Error>((status, stderr))
+    };
+    tokio::pin!(captured);
+    let (status, stderr) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(None),
+        _ = shutdown.cancelled() => return Ok(None),
+        result = &mut captured => result?,
+    };
+    if status.success() {
+        return Ok(Some(()));
+    }
+    let message = String::from_utf8_lossy(&stderr).trim().to_owned();
+    let message = if message.is_empty() {
+        "git push was rejected".to_owned()
+    } else {
+        message
+    };
+    if message.contains("non-fast-forward")
+        || message.contains("fetch first")
+        || message.contains("rejected")
+    {
+        Err(Error::conflict(format!(
+            "non-fast-forward push to {remote_url} branch {branch} was rejected: {message}"
+        )))
+    } else {
+        Err(Error::internal(format!(
+            "cannot push to {remote_url} branch {branch}: {message}"
+        )))
+    }
+}
+
 async fn git(common_dir: &str, arguments: &[&str]) -> Result<Output> {
     Command::new("git")
         .arg("-C")
@@ -579,4 +675,127 @@ fn is_exact_sha(value: &str) -> bool {
 /// Resolve the directory that holds one job's exchange data.
 pub fn run_directory(state_dir: &Path, job_id: i64) -> PathBuf {
     state_dir.join("runs").join(job_id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
+
+    use super::push_candidate;
+
+    fn git(path: &Path, arguments: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(arguments)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {arguments:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn init_repository(path: &Path) -> String {
+        std::fs::create_dir_all(path).expect("repository directory");
+        git(path, &["init", "-q", "-b", "main"]);
+        std::fs::write(path.join("README.md"), "usine\n").expect("file");
+        git(path, &["add", "."]);
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "initial",
+            ],
+        );
+        git(path, &["rev-parse", "HEAD"])
+    }
+
+    #[tokio::test]
+    async fn non_force_push_fails_closed_on_non_fast_forward() {
+        let temporary = TempDir::new().expect("temp");
+        let remote = temporary.path().join("remote.git");
+        std::fs::create_dir_all(&remote).expect("remote directory");
+        git(&remote, &["init", "-q", "--bare"]);
+        let repository = temporary.path().join("repository");
+        let first = init_repository(&repository);
+
+        push_candidate(
+            repository.to_str().expect("path"),
+            remote.to_str().expect("path"),
+            &first,
+            "usine/task-1",
+            None,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("first push")
+        .expect("first push completed");
+
+        git(&repository, &["checkout", "-q", "--orphan", "diverged"]);
+        std::fs::write(repository.join("README.md"), "diverged\n").expect("file");
+        git(&repository, &["add", "."]);
+        git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "diverged",
+            ],
+        );
+        let diverged = git(&repository, &["rev-parse", "HEAD"]);
+        let error = push_candidate(
+            repository.to_str().expect("path"),
+            remote.to_str().expect("path"),
+            &diverged,
+            "usine/task-1",
+            None,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("non-fast-forward push must fail");
+        assert!(matches!(error, crate::error::Error::Conflict(_)));
+    }
+
+    #[tokio::test]
+    async fn idempotent_push_of_the_same_sha_succeeds() {
+        let temporary = TempDir::new().expect("temp");
+        let remote = temporary.path().join("remote.git");
+        std::fs::create_dir_all(&remote).expect("remote directory");
+        git(&remote, &["init", "-q", "--bare"]);
+        let repository = temporary.path().join("repository");
+        let first = init_repository(&repository);
+
+        for _ in 0..2 {
+            push_candidate(
+                repository.to_str().expect("path"),
+                remote.to_str().expect("path"),
+                &first,
+                "usine/task-1",
+                None,
+                &CancellationToken::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("push")
+            .expect("push completed");
+        }
+    }
 }

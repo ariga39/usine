@@ -1,0 +1,520 @@
+use std::time::Duration;
+
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, LINK, USER_AGENT};
+use reqwest::{Client, Response, StatusCode};
+use serde::Deserialize;
+use url::Url;
+
+use crate::error::{Error, Result};
+const API_URL_ENV: &str = "USINE_GITHUB_API_URL";
+const TOKEN_ENV: &str = "USINE_GITHUB_TOKEN";
+const DEFAULT_API_URL: &str = "https://api.github.com";
+const MAX_ERROR_BODY: usize = 4096;
+
+/// One observed native GitHub review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewObservation {
+    pub id: i64,
+    pub sha: String,
+    pub state: String,
+    pub author: String,
+    pub body: String,
+}
+
+/// One observed GitHub check run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckObservation {
+    pub id: i64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+/// One observed pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestObservation {
+    pub number: i64,
+    pub url: String,
+    pub state: String,
+    pub head_sha: String,
+    pub head_ref: String,
+    pub base_branch: String,
+}
+
+/// Thin typed client for the six GitHub REST endpoints Usine needs.
+#[derive(Clone)]
+pub struct GitHubClient {
+    http: Client,
+    api_url: String,
+    token: String,
+}
+
+impl GitHubClient {
+    /// Build a client from host environment variables.
+    ///
+    /// The token is held only in daemon memory and never written to a guest,
+    /// command-line argument, or repository Git configuration.
+    pub fn from_environment() -> Result<Option<Self>> {
+        let token = std::env::var(TOKEN_ENV)
+            .ok()
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty());
+        let Some(token) = token else {
+            return Ok(None);
+        };
+        let api_url = std::env::var(API_URL_ENV)
+            .ok()
+            .map(|value| value.trim().trim_end_matches('/').to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_API_URL.to_owned());
+        Ok(Some(Self::new(api_url, token)?))
+    }
+
+    pub fn new(api_url: String, token: String) -> Result<Self> {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|error| Error::internal(format!("cannot start GitHub client: {error}")))?;
+        Ok(Self {
+            http,
+            api_url: api_url.trim_end_matches('/').to_owned(),
+            token,
+        })
+    }
+
+    fn headers(&self) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            USER_AGENT,
+            "usine"
+                .parse()
+                .map_err(|_| Error::internal("cannot build the GitHub user-agent header"))?,
+        );
+        headers.insert(
+            ACCEPT,
+            "application/vnd.github+json"
+                .parse()
+                .map_err(|_| Error::internal("cannot build the GitHub accept header"))?,
+        );
+        let authorization = format!("Bearer {}", self.token);
+        headers.insert(
+            AUTHORIZATION,
+            authorization
+                .parse()
+                .map_err(|_| Error::internal("GitHub token is not a valid header value"))?,
+        );
+        Ok(headers)
+    }
+
+    fn repository_url(&self, owner: &str, name: &str, suffix: &str) -> String {
+        format!("{}/repos/{owner}/{name}{suffix}", self.api_url)
+    }
+
+    pub async fn find_open_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+        base_branch: &str,
+    ) -> Result<Option<PullRequestObservation>> {
+        let mut url = Url::parse(&self.repository_url(owner, name, "/pulls"))
+            .map_err(|error| Error::internal(format!("cannot build GitHub URL: {error}")))?;
+        url.query_pairs_mut()
+            .append_pair("state", "open")
+            .append_pair("head", &format!("{owner}:{branch}"))
+            .append_pair("base", base_branch)
+            .append_pair("per_page", "100");
+        let pulls = self.paged_array::<PullRequestJson>(url.as_str()).await?;
+        Ok(pulls
+            .into_iter()
+            .find(|pull| {
+                pull.state == "open"
+                    && pull.head.reference == branch
+                    && pull.base.reference == base_branch
+            })
+            .map(PullRequestJson::into_observation))
+    }
+
+    pub async fn create_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+        base_branch: &str,
+        title: &str,
+    ) -> Result<PullRequestObservation> {
+        let url = self.repository_url(owner, name, "/pulls");
+        let body = serde_json::json!({
+            "title": title,
+            "head": branch,
+            "base": base_branch,
+            "body": "Published by Usine from a verified candidate.",
+        });
+        let response = self
+            .http
+            .post(url)
+            .headers(self.headers()?)
+            .json(&body)
+            .send()
+            .await?;
+        let pull = self.decode::<PullRequestJson>(response).await?;
+        Ok(pull.into_observation())
+    }
+
+    pub async fn get_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+    ) -> Result<PullRequestObservation> {
+        let url = self.repository_url(owner, name, &format!("/pulls/{number}"));
+        let response = self.http.get(url).headers(self.headers()?).send().await?;
+        let pull = self.decode::<PullRequestJson>(response).await?;
+        Ok(pull.into_observation())
+    }
+
+    pub async fn list_reviews(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+    ) -> Result<Vec<ReviewObservation>> {
+        let mut url =
+            Url::parse(&self.repository_url(owner, name, &format!("/pulls/{number}/reviews")))
+                .map_err(|error| Error::internal(format!("cannot build GitHub URL: {error}")))?;
+        url.query_pairs_mut().append_pair("per_page", "100");
+        let reviews = self.paged_array::<ReviewJson>(url.as_str()).await?;
+        Ok(reviews
+            .into_iter()
+            .map(|review| ReviewObservation {
+                id: review.id,
+                sha: review.commit_id,
+                state: review.state,
+                author: review.user.login,
+                body: review.body.unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    pub async fn list_check_runs(
+        &self,
+        owner: &str,
+        name: &str,
+        sha: &str,
+    ) -> Result<Vec<CheckObservation>> {
+        let mut url =
+            Url::parse(&self.repository_url(owner, name, &format!("/commits/{sha}/check-runs")))
+                .map_err(|error| Error::internal(format!("cannot build GitHub URL: {error}")))?;
+        url.query_pairs_mut().append_pair("per_page", "100");
+        let mut runs = Vec::new();
+        let mut next = Some(url.to_string());
+        while let Some(page_url) = next {
+            let response = self
+                .http
+                .get(page_url)
+                .headers(self.headers()?)
+                .send()
+                .await?;
+            let link = self.authorized_next(response.headers())?;
+            let page = self.decode::<CheckRunsPage>(response).await?;
+            runs.extend(page.check_runs.into_iter().map(|run| CheckObservation {
+                id: run.id,
+                name: run.name,
+                status: run.status,
+                conclusion: run.conclusion,
+            }));
+            next = link;
+        }
+        Ok(runs)
+    }
+
+    pub async fn merge_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        expected_sha: &str,
+    ) -> Result<()> {
+        let url = self.repository_url(owner, name, &format!("/pulls/{number}/merge"));
+        let body = serde_json::json!({
+            "sha": expected_sha,
+            "merge_method": "merge",
+        });
+        let response = self
+            .http
+            .put(url)
+            .headers(self.headers()?)
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(self.status_error(response).await)
+    }
+
+    async fn paged_array<T: for<'de> Deserialize<'de>>(&self, first: &str) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        let mut next = Some(first.to_owned());
+        while let Some(page_url) = next {
+            let response = self
+                .http
+                .get(page_url)
+                .headers(self.headers()?)
+                .send()
+                .await?;
+            let link = self.authorized_next(response.headers())?;
+            let page = self.decode::<Vec<T>>(response).await?;
+            items.extend(page);
+            next = link;
+        }
+        Ok(items)
+    }
+
+    /// Follow only `Link` continuations that stay at the configured API origin.
+    ///
+    /// The GitHub token is attached to every request, so a foreign origin in a
+    /// `Link` header must be rejected before any request is sent.
+    fn authorized_next(&self, headers: &HeaderMap) -> Result<Option<String>> {
+        let Some(next) = next_link(headers) else {
+            return Ok(None);
+        };
+        let base = Url::parse(&self.api_url)
+            .map_err(|error| Error::internal(format!("cannot parse GitHub API URL: {error}")))?;
+        let candidate = Url::parse(&next).map_err(|error| {
+            Error::internal(format!("GitHub returned an invalid next link: {error}"))
+        })?;
+        if base.scheme() != candidate.scheme()
+            || base.host_str() != candidate.host_str()
+            || base.port_or_known_default() != candidate.port_or_known_default()
+        {
+            return Err(Error::internal(format!(
+                "GitHub pagination left the configured API origin: {next}"
+            )));
+        }
+        Ok(Some(candidate.to_string()))
+    }
+
+    async fn decode<T: for<'de> Deserialize<'de>>(&self, response: Response) -> Result<T> {
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.status_error(response).await);
+        }
+        Ok(response.json::<T>().await?)
+    }
+
+    async fn status_error(&self, response: Response) -> Error {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let mut body = body.chars().take(MAX_ERROR_BODY).collect::<String>();
+        if body.is_empty() {
+            body = "no response body".to_owned();
+        }
+        let message = format!("GitHub returned {status}: {body}");
+        match status {
+            StatusCode::NOT_FOUND => Error::not_found(message),
+            StatusCode::CONFLICT | StatusCode::METHOD_NOT_ALLOWED => Error::conflict(message),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Error::unavailable(message),
+            _ => Error::internal(message),
+        }
+    }
+}
+
+/// Read the standard `Link` header's `rel="next"` target.
+pub fn next_link(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(LINK)?.to_str().ok()?;
+    let links = parse_link_header::parse_with_rel(value).ok()?;
+    links.get("next").map(|link| link.raw_uri.clone())
+}
+
+#[derive(Debug, Deserialize)]
+struct UserJson {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RefJson {
+    sha: String,
+    #[serde(rename = "ref")]
+    reference: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestJson {
+    number: i64,
+    html_url: String,
+    state: String,
+    head: RefJson,
+    base: RefJson,
+}
+
+impl PullRequestJson {
+    fn into_observation(self) -> PullRequestObservation {
+        PullRequestObservation {
+            number: self.number,
+            url: self.html_url,
+            state: self.state,
+            head_sha: self.head.sha,
+            head_ref: self.head.reference,
+            base_branch: self.base.reference,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewJson {
+    id: i64,
+    commit_id: String,
+    state: String,
+    body: Option<String>,
+    user: UserJson,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckRunsPage {
+    #[serde(default)]
+    check_runs: Vec<CheckRunJson>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckRunJson {
+    id: i64,
+    name: String,
+    status: String,
+    conclusion: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::State;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+
+    use super::{GitHubClient, next_link};
+
+    #[derive(Clone)]
+    struct Stub {
+        base: Arc<Mutex<String>>,
+        review_pages: Arc<Mutex<usize>>,
+        check_pages: Arc<Mutex<usize>>,
+    }
+
+    async fn reviews(State(stub): State<Stub>) -> impl IntoResponse {
+        let mut calls = stub.review_pages.lock().expect("review pages");
+        *calls += 1;
+        let page = *calls;
+        let base = stub.base.lock().expect("base").clone();
+        let body = if page == 1 {
+            json!([{
+                "id": 1,
+                "commit_id": "2222222222222222222222222222222222222222",
+                "state": "PENDING",
+                "body": null,
+                "user": { "login": "compte-rendu" }
+            }])
+        } else {
+            json!([{
+                "id": 2,
+                "commit_id": "2222222222222222222222222222222222222222",
+                "state": "APPROVED",
+                "body": "cleared",
+                "user": { "login": "compte-rendu" }
+            }])
+        };
+        let mut headers = HeaderMap::new();
+        if page == 1 {
+            let link = format!(
+                "<{base}/repos/o/r/pulls/1/reviews?page=2>; rel=\"next\", <{base}/repos/o/r/pulls/1/reviews?page=2>; rel=\"last\""
+            );
+            headers.insert("link", HeaderValue::from_str(&link).expect("link header"));
+        }
+        (StatusCode::OK, headers, Json::<Value>(body))
+    }
+
+    async fn checks(State(stub): State<Stub>) -> impl IntoResponse {
+        let mut calls = stub.check_pages.lock().expect("check pages");
+        *calls += 1;
+        let page = *calls;
+        let base = stub.base.lock().expect("base").clone();
+        let body = if page == 1 {
+            json!({ "check_runs": [{
+                "id": 10,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "success"
+            }] })
+        } else {
+            json!({ "check_runs": [{
+                "id": 11,
+                "name": "project",
+                "status": "completed",
+                "conclusion": "success"
+            }] })
+        };
+        let mut headers = HeaderMap::new();
+        if page == 1 {
+            let link = format!(
+                "<{base}/repos/o/r/commits/2222222222222222222222222222222222222222/check-runs?page=2>; rel=\"next\""
+            );
+            headers.insert("link", HeaderValue::from_str(&link).expect("link header"));
+        }
+        (StatusCode::OK, headers, Json::<Value>(body))
+    }
+
+    #[test]
+    fn parses_standard_next_links() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "link",
+            HeaderValue::from_str(
+                "<https://api.github.com/a?page=2>; rel=\"next\", <https://api.github.com/a?page=9>; rel=\"last\"",
+            )
+            .expect("link"),
+        );
+        assert_eq!(
+            next_link(&headers),
+            Some("https://api.github.com/a?page=2".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn paginates_reviews_and_checks_completely() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let base = format!("http://{address}");
+        let stub = Stub {
+            base: Arc::new(Mutex::new(base.clone())),
+            review_pages: Arc::new(Mutex::new(0)),
+            check_pages: Arc::new(Mutex::new(0)),
+        };
+        let router = Router::new()
+            .route("/repos/o/r/pulls/1/reviews", get(reviews))
+            .route(
+                "/repos/o/r/commits/2222222222222222222222222222222222222222/check-runs",
+                get(checks),
+            )
+            .with_state(stub);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("stub server");
+        });
+
+        let client = GitHubClient::new(base, "test-token".to_owned()).expect("client");
+        let reviews = client.list_reviews("o", "r", 1).await.expect("reviews");
+        assert_eq!(reviews.len(), 2);
+        assert_eq!(reviews[1].state, "APPROVED");
+        let checks = client
+            .list_check_runs("o", "r", "2222222222222222222222222222222222222222")
+            .await
+            .expect("checks");
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[1].name, "project");
+        server.abort();
+    }
+}
