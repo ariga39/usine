@@ -1,0 +1,764 @@
+//! Single-shot `CodeJob` records, check evidence, and restart recovery.
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeJobStatus {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl CodeJobStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => RUNNING,
+            Self::Succeeded => SUCCEEDED,
+            Self::Failed => FAILED,
+            Self::Cancelled => CANCELLED,
+            Self::Interrupted => INTERRUPTED,
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value {
+            RUNNING => Ok(Self::Running),
+            SUCCEEDED => Ok(Self::Succeeded),
+            FAILED => Ok(Self::Failed),
+            CANCELLED => Ok(Self::Cancelled),
+            INTERRUPTED => Ok(Self::Interrupted),
+            other => Err(Error::internal(format!(
+                "unsupported code job status {other} in the database"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckKind {
+    Project,
+    Acceptance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Passed,
+    Failed,
+}
+
+/// Durable evidence for one repository-owned check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckEvidence {
+    pub id: String,
+    pub kind: CheckKind,
+    pub command: String,
+    pub status: CheckStatus,
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
+/// One single-shot `CodeJob` attempt.
+#[derive(Debug, Serialize)]
+pub struct CodeJob {
+    pub id: i64,
+    pub repository_id: i64,
+    pub task_id: i64,
+    pub status: CodeJobStatus,
+    pub source_sha: String,
+    pub candidate_sha: Option<String>,
+    pub implementer_vm: String,
+    pub verifier_vm: String,
+    pub checks: Vec<CheckEvidence>,
+    pub failure: Option<String>,
+    pub cleanup_pending: bool,
+    pub repair_review_id: Option<i64>,
+    pub repair_feedback: Option<RepairFeedback>,
+    pub created_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+/// Create the durable `CodeJob` record before any VM is created.
+///
+/// The partial unique index on running jobs is the authority for
+/// per-repository exclusivity, including tasks admitted through linked
+/// worktrees that share one canonical repository.
+pub fn start_code_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    source_sha: &str,
+    vm_namespace: &str,
+) -> Result<CodeJob> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.repository_id != repository_id {
+        return Err(Error::invalid(format!(
+            "task {task_id} does not belong to repository {repository_id}"
+        )));
+    }
+    if task.status != TaskStatus::Admitted {
+        return Err(Error::conflict(format!(
+            "task {task_id} is {} and cannot run",
+            task.status.as_str()
+        )));
+    }
+    let branch = task_branch(&database_namespace(&transaction)?, task_id);
+    transaction.execute(
+        "UPDATE tasks SET candidate_sha = NULL, delivery_pending = 0, \
+             branch = COALESCE(branch, ?1) WHERE id = ?2",
+        params![branch, task_id],
+    )?;
+    let job = insert_code_job(
+        &transaction,
+        repository_id,
+        task_id,
+        source_sha,
+        vm_namespace,
+        None,
+    )?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+/// Create one durable repair `CodeJob` for its exact triggering review.
+///
+/// The insertion transaction re-evaluates the effective delivery decision over
+/// the current durable facts, so an asynchronous preflight cannot start a
+/// repair after the head moved or a trusted approval superseded the review.
+/// The partial unique index on `(task_id, source_sha, repair_review_id)` is the
+/// authority for at-most-once repair dispatch per `(sha, review_id)`.
+pub fn start_repair_code_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    feedback: &RepairFeedback,
+    vm_namespace: &str,
+) -> Result<Option<CodeJob>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.repository_id != repository_id {
+        return Err(Error::invalid(format!(
+            "task {task_id} does not belong to repository {repository_id}"
+        )));
+    }
+    if task_in_abandoned_campaign(&transaction, task_id)? {
+        return Ok(None);
+    }
+    let snapshot = load_delivery_task(&transaction, task)?;
+    let settings = snapshot.task.delivery.clone().ok_or_else(|| {
+        Error::invalid(format!(
+            "task {task_id} has no bound GitHub delivery settings"
+        ))
+    })?;
+    let decision = crate::reconcile::decide_delivery(&settings, &snapshot);
+    let requested = matches!(
+        decision,
+        crate::reconcile::Decision::StartRepairCodeJob {
+            task_id: decision_task,
+            ref reviewed_sha,
+            review_id: decision_review,
+        } if decision_task == task_id
+            && reviewed_sha == &feedback.reviewed_sha
+            && decision_review == feedback.review_id
+    );
+    if !requested {
+        return Ok(None);
+    }
+    let allow_commented = repair_decision_exists(
+        &transaction,
+        task_id,
+        &feedback.reviewed_sha,
+        feedback.review_id,
+    )?;
+    let Some(feedback) = repair_feedback(
+        &transaction,
+        task_id,
+        &feedback.reviewed_sha,
+        feedback.review_id,
+        &settings.trusted_reviewers,
+        allow_commented,
+    )?
+    else {
+        return Ok(None);
+    };
+    let job = insert_code_job(
+        &transaction,
+        repository_id,
+        task_id,
+        &feedback.reviewed_sha,
+        vm_namespace,
+        Some(&feedback),
+    )?;
+    // A newer `CHANGES_REQUESTED` supersedes an outstanding COMMENTED
+    // decision, so the freshly inserted repair must be executable immediately.
+    transaction.execute(
+        "UPDATE tasks SET status = ?1 WHERE id = ?2 AND status = ?3",
+        params![CHECKED, task_id, AWAITING_DECISION],
+    )?;
+    transaction.commit()?;
+    Ok(Some(job))
+}
+
+fn insert_code_job(
+    connection: &Connection,
+    repository_id: i64,
+    task_id: i64,
+    source_sha: &str,
+    vm_namespace: &str,
+    repair: Option<&RepairFeedback>,
+) -> Result<CodeJob> {
+    let created_at_ms = now_ms()?;
+    let repair_review_id = repair.map(|feedback| feedback.review_id);
+    let repair_feedback = repair.map(serde_json::to_string).transpose()?;
+    if let Err(error) = connection.execute(
+        "INSERT INTO code_jobs \
+             (repository_id, task_id, status, source_sha, implementer_vm, verifier_vm, \
+              checks, repair_review_id, repair_feedback, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, '', '', '[]', ?5, ?6, ?7)",
+        params![
+            repository_id,
+            task_id,
+            CodeJobStatus::Running.as_str(),
+            source_sha,
+            repair_review_id,
+            repair_feedback,
+            created_at_ms
+        ],
+    ) {
+        return Err(map_code_job_error(error, repository_id, repair.is_some()));
+    }
+    let job_id = connection.last_insert_rowid();
+    let implementer_vm = format!("{vm_namespace}-{job_id}-implementer");
+    let verifier_vm = format!("{vm_namespace}-{job_id}-verifier");
+    connection.execute(
+        "UPDATE code_jobs SET implementer_vm = ?1, verifier_vm = ?2 WHERE id = ?3",
+        params![implementer_vm, verifier_vm, job_id],
+    )?;
+    let job = get_code_job(connection, job_id)?;
+    Ok(job)
+}
+
+fn map_code_job_error(error: rusqlite::Error, repository_id: i64, repair: bool) -> Error {
+    match &error {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            if repair {
+                Error::conflict("this review already has a repair CodeJob")
+            } else {
+                Error::conflict(format!(
+                    "repository {repository_id} already has an active CodeJob"
+                ))
+            }
+        }
+        _ => Error::Database(error),
+    }
+}
+
+/// Record the host-verified frozen candidate while the job is still running.
+pub fn record_code_job_candidate(
+    connection: &mut Connection,
+    job_id: i64,
+    candidate_sha: &str,
+) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = get_code_job(&transaction, job_id)?;
+    if job.status != CodeJobStatus::Running {
+        return Err(Error::conflict(format!(
+            "code job {job_id} is already terminal"
+        )));
+    }
+    transaction.execute(
+        "UPDATE code_jobs SET candidate_sha = ?1 WHERE id = ?2",
+        params![candidate_sha, job_id],
+    )?;
+    // Only an abandoned Campaign pins the Task to its dispatched merge SHA;
+    // ordinary Campaigns keep the successful repair's candidate.
+    let abandoned = task_in_abandoned_campaign(&transaction, job.task_id)?;
+    if !abandoned || !delivery_merge_dispatched(&transaction, job.task_id)? {
+        transaction.execute(
+            "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+            params![candidate_sha, job.task_id],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Finish one `CodeJob` and its Task in a single transaction.
+///
+/// Cancellation recorded on the Task wins over a success or failure that was
+/// already being finalized, and `interrupted` leaves the Task admitted so the
+/// reconciler can retry it after a daemon restart.
+pub fn finish_code_job(
+    connection: &mut Connection,
+    job_id: i64,
+    status: CodeJobStatus,
+    candidate_sha: Option<&str>,
+    checks: &[CheckEvidence],
+    failure: Option<&str>,
+    cleanup_pending: bool,
+) -> Result<CodeJob> {
+    if status == CodeJobStatus::Running {
+        return Err(Error::internal("cannot finish a job as running"));
+    }
+    let checks = serde_json::to_string(checks)?;
+    let finished_at_ms = now_ms()?;
+
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = get_code_job(&transaction, job_id)?;
+    if job.status != CodeJobStatus::Running {
+        return Err(Error::conflict(format!(
+            "code job {job_id} is already terminal"
+        )));
+    }
+    let task = get_task(&transaction, job.task_id)?;
+    let cancelled = task.status == TaskStatus::Cancelled;
+    let status = if cancelled && status != CodeJobStatus::Interrupted {
+        CodeJobStatus::Cancelled
+    } else {
+        status
+    };
+    transaction.execute(
+        "UPDATE code_jobs SET status = ?1, candidate_sha = COALESCE(?2, candidate_sha), \
+             checks = ?3, failure = ?4, cleanup_pending = ?5, finished_at_ms = ?6 \
+         WHERE id = ?7",
+        params![
+            status.as_str(),
+            candidate_sha,
+            checks,
+            failure,
+            cleanup_pending,
+            finished_at_ms,
+            job_id
+        ],
+    )?;
+
+    if status == CodeJobStatus::Interrupted && task.status == TaskStatus::Admitted {
+        transaction.execute(
+            "UPDATE tasks SET candidate_sha = NULL WHERE id = ?1",
+            [job.task_id],
+        )?;
+    }
+    if status != CodeJobStatus::Interrupted && task.status == TaskStatus::Admitted {
+        let task_status = match status {
+            CodeJobStatus::Succeeded => TaskStatus::Checked,
+            CodeJobStatus::Failed => TaskStatus::Failed,
+            CodeJobStatus::Cancelled => TaskStatus::Cancelled,
+            CodeJobStatus::Running | CodeJobStatus::Interrupted => TaskStatus::Admitted,
+        };
+        let task_failure = if status == CodeJobStatus::Failed {
+            failure
+        } else {
+            None
+        };
+        let delivery = if task_status == TaskStatus::Checked {
+            get_delivery_settings(&transaction, job.repository_id)?
+        } else {
+            None
+        };
+        let delivery_pending = delivery.is_some();
+        let delivery = delivery
+            .map(|settings| serde_json::to_string(&settings))
+            .transpose()?;
+        transaction.execute(
+            "UPDATE tasks SET status = ?1, candidate_sha = COALESCE(?2, candidate_sha), \
+                 failure = COALESCE(?3, failure), delivery_pending = ?4, delivery = ?5 \
+             WHERE id = ?6 AND status = ?7",
+            params![
+                task_status.as_str(),
+                candidate_sha,
+                task_failure,
+                i64::from(delivery_pending),
+                delivery,
+                job.task_id,
+                TaskStatus::Admitted.as_str()
+            ],
+        )?;
+    }
+    if job.repair_review_id.is_some() && task.status == TaskStatus::Checked {
+        let repair_failure = match status {
+            CodeJobStatus::Failed => Some(failure.unwrap_or("repair CodeJob failed")),
+            CodeJobStatus::Interrupted => Some(
+                "repair CodeJob was interrupted before its candidate was verified; \
+                 the task is failed rather than publishing an unverified commit",
+            ),
+            _ => None,
+        };
+        if let Some(repair_failure) = repair_failure {
+            transaction.execute(
+                "UPDATE tasks SET status = ?1, candidate_sha = ?2, failure = ?3, \
+                     delivery_pending = 0 WHERE id = ?4 AND status = ?5",
+                params![
+                    TaskStatus::Failed.as_str(),
+                    job.source_sha,
+                    repair_failure,
+                    job.task_id,
+                    TaskStatus::Checked.as_str()
+                ],
+            )?;
+        }
+    }
+    let job = get_code_job(&transaction, job_id)?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+/// Mark every running job as interrupted and return all jobs whose VMs still
+/// need exact-name removal, including failed or cancelled jobs from an earlier
+/// daemon instance. Only this state directory's jobs are visible here.
+pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<CodeJob>> {
+    let finished_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE code_jobs SET status = ?1, cleanup_pending = 1, finished_at_ms = ?2 \
+         WHERE status = ?3",
+        params![INTERRUPTED, finished_at_ms, CodeJobStatus::Running.as_str()],
+    )?;
+    transaction.execute(
+        "UPDATE tasks SET candidate_sha = NULL WHERE status = ?1 AND id IN (\
+             SELECT task_id FROM code_jobs WHERE status = ?2)",
+        params![ADMITTED, INTERRUPTED],
+    )?;
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, candidate_sha = (\
+             SELECT source_sha FROM code_jobs c WHERE c.task_id = tasks.id \
+             AND c.repair_review_id IS NOT NULL ORDER BY c.id DESC LIMIT 1\
+         ), failure = ?2, delivery_pending = 0 \
+         WHERE status = ?3 AND id IN (\
+             SELECT task_id FROM code_jobs \
+             WHERE status = ?4 AND repair_review_id IS NOT NULL)",
+        params![
+            FAILED,
+            "repair CodeJob was interrupted before its candidate was verified; \
+             the task is failed rather than publishing an unverified commit",
+            CHECKED,
+            INTERRUPTED
+        ],
+    )?;
+    let mut statement = transaction.prepare(
+        "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
+                implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+         FROM code_jobs WHERE cleanup_pending = 1 ORDER BY id",
+    )?;
+    let jobs = statement
+        .query_map([], stored_code_job_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let jobs = jobs
+        .into_iter()
+        .map(StoredCodeJob::into_job)
+        .collect::<Result<Vec<_>>>()?;
+    transaction.commit()?;
+    Ok(jobs)
+}
+
+pub fn clear_cleanup_pending(connection: &mut Connection, job_id: i64) -> Result<()> {
+    connection.execute(
+        "UPDATE code_jobs SET cleanup_pending = 0 WHERE id = ?1",
+        [job_id],
+    )?;
+    Ok(())
+}
+
+pub fn latest_code_job_for_task(connection: &Connection, task_id: i64) -> Result<Option<CodeJob>> {
+    connection
+        .query_row(
+            "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
+                    implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                    repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+             FROM code_jobs WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
+            [task_id],
+            stored_code_job_row,
+        )
+        .optional()?
+        .map(StoredCodeJob::into_job)
+        .transpose()
+}
+
+pub fn get_code_job(connection: &Connection, id: i64) -> Result<CodeJob> {
+    let stored = connection
+        .query_row(
+            "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
+                    implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                    repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+             FROM code_jobs WHERE id = ?1",
+            [id],
+            stored_code_job_row,
+        )
+        .optional()?
+        .ok_or_else(|| Error::not_found(format!("code job {id} does not exist")))?;
+    stored.into_job()
+}
+
+pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<Vec<CodeJob>> {
+    let mut jobs = Vec::new();
+    match task_id {
+        Some(task_id) => {
+            let mut statement = connection.prepare(
+                "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
+                        implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                        repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+                 FROM code_jobs WHERE task_id = ?1 ORDER BY id",
+            )?;
+            let rows = statement.query_map([task_id], stored_code_job_row)?;
+            for row in rows {
+                jobs.push(row?.into_job()?);
+            }
+        }
+        None => {
+            let mut statement = connection.prepare(
+                "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
+                        implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                        repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+                 FROM code_jobs ORDER BY id",
+            )?;
+            let rows = statement.query_map([], stored_code_job_row)?;
+            for row in rows {
+                jobs.push(row?.into_job()?);
+            }
+        }
+    }
+    Ok(jobs)
+}
+
+struct StoredCodeJob {
+    id: i64,
+    repository_id: i64,
+    task_id: i64,
+    status: String,
+    source_sha: String,
+    candidate_sha: Option<String>,
+    implementer_vm: String,
+    verifier_vm: String,
+    checks: String,
+    failure: Option<String>,
+    cleanup_pending: bool,
+    repair_review_id: Option<i64>,
+    repair_feedback: Option<String>,
+    created_at_ms: i64,
+    finished_at_ms: Option<i64>,
+}
+
+impl StoredCodeJob {
+    fn into_job(self) -> Result<CodeJob> {
+        Ok(CodeJob {
+            id: self.id,
+            repository_id: self.repository_id,
+            task_id: self.task_id,
+            status: CodeJobStatus::parse(&self.status)?,
+            source_sha: self.source_sha,
+            candidate_sha: self.candidate_sha,
+            implementer_vm: self.implementer_vm,
+            verifier_vm: self.verifier_vm,
+            checks: serde_json::from_str(&self.checks)?,
+            failure: self.failure,
+            cleanup_pending: self.cleanup_pending,
+            repair_review_id: self.repair_review_id,
+            repair_feedback: self
+                .repair_feedback
+                .map(|feedback| serde_json::from_str(&feedback))
+                .transpose()?,
+            created_at_ms: self.created_at_ms,
+            finished_at_ms: self.finished_at_ms,
+        })
+    }
+}
+
+fn stored_code_job_row(row: &Row<'_>) -> rusqlite::Result<StoredCodeJob> {
+    Ok(StoredCodeJob {
+        id: row.get(0)?,
+        repository_id: row.get(1)?,
+        task_id: row.get(2)?,
+        status: row.get(3)?,
+        source_sha: row.get(4)?,
+        candidate_sha: row.get(5)?,
+        implementer_vm: row.get(6)?,
+        verifier_vm: row.get(7)?,
+        checks: row.get(8)?,
+        failure: row.get(9)?,
+        cleanup_pending: row.get(10)?,
+        repair_review_id: row.get(11)?,
+        repair_feedback: row.get(12)?,
+        created_at_ms: row.get(13)?,
+        finished_at_ms: row.get(14)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use tempfile::TempDir;
+
+    use crate::store::test_support::*;
+    use crate::store::*;
+
+    #[test]
+    fn a_review_can_trigger_only_one_repair_code_job() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = repair_ready(&mut connection);
+        let feedback = feedback();
+        let first = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect("first repair")
+        .expect("repair started");
+        assert_eq!(first.source_sha, CANDIDATE);
+        assert_eq!(first.repair_review_id, Some(5));
+        let second = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect("deduplicated repair is not an error");
+        assert!(second.is_none(), "a repair attempt already exists");
+        assert_eq!(repair_job_count(&connection, task_id), 1);
+
+        finish_code_job(
+            &mut connection,
+            first.id,
+            CodeJobStatus::Failed,
+            None,
+            &[],
+            Some("acceptance check failed"),
+            false,
+        )
+        .expect("failed repair");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(
+            task.failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains("acceptance check failed")),
+            "repair failure evidence must remain durable"
+        );
+        assert!(!task.delivery_pending);
+    }
+
+    #[test]
+    fn a_moved_head_abandons_a_prepared_repair_without_failing_the_task() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = repair_ready(&mut connection);
+        let feedback = repair_feedback(
+            &connection,
+            task_id,
+            CANDIDATE,
+            5,
+            &["compte-rendu".to_owned()],
+            false,
+        )
+        .expect("feedback")
+        .expect("prepared feedback");
+        connection
+            .execute(
+                "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+                rusqlite::params![REPAIRED, task_id],
+            )
+            .expect("moved head");
+        let started = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect("stale repair is not an error");
+        assert!(started.is_none());
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert_eq!(task.candidate_sha.as_deref(), Some(REPAIRED));
+        assert_eq!(repair_job_count(&connection, task_id), 0);
+    }
+
+    #[test]
+    fn a_superseding_approval_abandons_a_prepared_repair_without_failing_the_task() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = repair_ready(&mut connection);
+        let feedback = repair_feedback(
+            &connection,
+            task_id,
+            CANDIDATE,
+            5,
+            &["compte-rendu".to_owned()],
+            false,
+        )
+        .expect("feedback")
+        .expect("prepared feedback");
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "APPROVED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "cleared".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:02Z".to_owned()),
+            },
+        )
+        .expect("superseding approval");
+        let started = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect("stale repair is not an error");
+        assert!(started.is_none());
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert_eq!(repair_job_count(&connection, task_id), 0);
+    }
+
+    #[test]
+    fn an_interrupted_repair_never_publishes_its_unverified_candidate() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = repair_ready(&mut connection);
+        let feedback = feedback();
+        let job = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect("repair")
+        .expect("repair started");
+        record_code_job_candidate(&mut connection, job.id, REPAIRED).expect("candidate");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Interrupted,
+            Some(REPAIRED),
+            &[],
+            None,
+            false,
+        )
+        .expect("interrupted repair");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.candidate_sha.as_deref(), Some(CANDIDATE));
+        assert!(!task.delivery_pending);
+    }
+}
