@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use rusqlite::Connection;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
 use crate::git;
-use crate::sandbox;
+use crate::sandbox::{self, RunInterruption};
 use crate::store::{
     self, CheckEvidence, CheckKind, CheckStatus, CodeJob, CodeJobStatus, Repository,
     RepositoryConfiguration, Task,
@@ -23,6 +24,30 @@ const MAX_EXIT_CODE_READ: usize = 64;
 pub struct RunOutcome {
     pub task: Task,
     pub job: CodeJob,
+}
+
+/// A pre-flight-validated `CodeJob` that is ready to create durable state.
+pub struct PreparedRun {
+    task: Task,
+    repository: Repository,
+    configuration: RepositoryConfiguration,
+    _repository_lock: git::RepositoryLock,
+}
+
+/// Cancellation sources shared by an automatic or on-demand run.
+#[derive(Clone)]
+pub struct RunControl {
+    pub cancel: CancellationToken,
+    pub shutdown: CancellationToken,
+}
+
+impl RunControl {
+    pub fn detached() -> Self {
+        Self {
+            cancel: CancellationToken::new(),
+            shutdown: CancellationToken::new(),
+        }
+    }
 }
 
 /// Owns the durable database handle and the environment needed to run `CodeJob`s.
@@ -52,8 +77,36 @@ impl Engine {
         operation(&mut connection)
     }
 
-    /// Run one CodeJob for an admitted Task, waiting for its durable outcome.
-    pub async fn run(&self, task_id: i64) -> Result<RunOutcome> {
+    /// Remove VMs recorded on jobs left running by a prior daemon instance.
+    ///
+    /// Jobs are first made durably `interrupted`, then only their exact
+    /// implementer and verifier names are removed. A failed removal leaves
+    /// `cleanup_pending` set so future work on that repository stays halted.
+    pub async fn recover_interrupted_jobs(&self) -> Result<()> {
+        let jobs = self.with(store::mark_running_jobs_interrupted)?;
+        for job in jobs {
+            let mut cleaned = true;
+            for name in [&job.implementer_vm, &job.verifier_vm] {
+                if name.is_empty() {
+                    continue;
+                }
+                if let Err(error) = sandbox::remove(&self.msb, name).await {
+                    cleaned = false;
+                    eprintln!(
+                        "usine: cannot remove interrupted CodeJob {} VM {name}: {error}",
+                        job.id
+                    );
+                }
+            }
+            if cleaned {
+                self.with(|connection| store::clear_cleanup_pending(connection, job.id))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate every pre-flight fact without creating a VM or CodeJob.
+    pub async fn prepare(&self, task_id: i64) -> Result<PreparedRun> {
         let task = self.with(|connection| store::get_task(connection, task_id))?;
         let repository =
             self.with(|connection| store::get_repository(connection, task.repository_id))?;
@@ -75,19 +128,36 @@ impl Engine {
             )));
         }
         sandbox::probe(&self.msb).await?;
-        let _repository_lock = git::lock_repository(&repository.common_dir)?;
+        let repository_lock = git::lock_repository(&repository.common_dir)?;
+        Ok(PreparedRun {
+            task,
+            repository,
+            configuration,
+            _repository_lock: repository_lock,
+        })
+    }
 
+    /// Create the durable CodeJob and execute it under the supplied control.
+    pub async fn execute(&self, prepared: PreparedRun, control: &RunControl) -> Result<RunOutcome> {
+        if let Some(status) = interrupted_status(control) {
+            return Err(Error::conflict(format!(
+                "task {} was stopped before its CodeJob started ({})",
+                prepared.task.id,
+                job_status_text(status)
+            )));
+        }
+        let task_id = prepared.task.id;
         let job = self.with(|connection| {
             store::start_code_job(
                 connection,
-                repository.id,
-                task.id,
-                &task.base_sha,
+                prepared.repository.id,
+                prepared.task.id,
+                &prepared.task.base_sha,
                 &self.namespace,
             )
         })?;
 
-        let completion = match self.execute(&task, &job, &repository, &configuration).await {
+        let completion = match self.execute_job(&prepared, &job, control).await {
             Ok(completion) => completion,
             Err(error) => Completion::failed(format!("code job could not finish: {error}")),
         };
@@ -99,19 +169,31 @@ impl Engine {
                 completion.candidate_sha.as_deref(),
                 &completion.checks,
                 completion.failure.as_deref(),
+                completion.cleanup_pending,
             )
         })?;
         let task = self.with(|connection| store::get_task(connection, task_id))?;
         Ok(RunOutcome { task, job })
     }
 
-    async fn execute(
+    /// Run one CodeJob without cancellation sources.
+    pub async fn run(&self, task_id: i64) -> Result<RunOutcome> {
+        let prepared = self.prepare(task_id).await?;
+        self.execute(prepared, &RunControl::detached()).await
+    }
+
+    async fn execute_job(
         &self,
-        task: &Task,
+        prepared: &PreparedRun,
         job: &CodeJob,
-        repository: &Repository,
-        configuration: &RepositoryConfiguration,
+        control: &RunControl,
     ) -> Result<Completion> {
+        let task = &prepared.task;
+        let repository = &prepared.repository;
+        let configuration = &prepared.configuration;
+        if let Some(status) = interrupted_status(control) {
+            return Ok(Completion::interrupted(status, None));
+        }
         let run_dir = git::run_directory(&self.state_dir, job.id);
         let implementer_dir = run_dir.join("implementer");
         let implementer_brief = implementer_dir.join("brief");
@@ -136,36 +218,67 @@ impl Engine {
                 cleanup,
             )));
         }
+        if let Some(status) = interrupted_status(control) {
+            let cleanup = remove_directory(&run_dir).await;
+            return Ok(Completion::interrupted(
+                status,
+                cleanup.err().map(|error| format!("{error}")),
+            ));
+        }
 
-        let run = match sandbox::run(sandbox::SandboxRequest {
-            msb: &self.msb,
-            name: &job.implementer_vm,
-            image: &configuration.image,
-            max_duration_seconds: configuration.max_duration_seconds,
-            brief_dir: &implementer_brief,
-            exchange_dir: &implementer_exchange,
-            environment: &[("USINE_SOURCE_SHA", job.source_sha.clone())],
-            script: "implement.sh",
-        })
+        let run = match sandbox::run(
+            sandbox::SandboxRequest {
+                msb: &self.msb,
+                name: &job.implementer_vm,
+                image: &configuration.image,
+                max_duration_seconds: configuration.max_duration_seconds,
+                brief_dir: &implementer_brief,
+                exchange_dir: &implementer_exchange,
+                environment: &[("USINE_SOURCE_SHA", job.source_sha.clone())],
+                script: "implement.sh",
+            },
+            &control.cancel,
+            &control.shutdown,
+        )
         .await
         {
             Ok(run) => run,
             Err(error) => {
                 let mut failure = format!("implementer VM could not start: {error}");
+                let mut cleanup_pending = false;
                 if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
                     failure = join_failure(Some(failure), format!("{error}"));
+                    cleanup_pending = true;
                 }
                 if let Err(error) = remove_directory(&run_dir).await {
                     failure = join_failure(Some(failure), format!("{error}"));
                 }
-                return Ok(Completion::failed(failure));
+                return Ok(Completion::failed(failure).with_cleanup_pending(cleanup_pending));
             }
         };
 
+        if let Some(interruption) = run.interruption {
+            let status = interruption_status(interruption);
+            let mut failure = Some(interruption_message(interruption, "implementation"));
+            let mut cleanup_pending = false;
+            if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
+                failure = Some(join_failure(failure, format!("{error}")));
+                cleanup_pending = true;
+            }
+            if let Err(error) = remove_directory(&run_dir).await {
+                failure = Some(join_failure(failure, format!("{error}")));
+            }
+            return Ok(
+                Completion::interrupted(status, failure).with_cleanup_pending(cleanup_pending)
+            );
+        }
+
         let mut failure = None;
+        let mut cleanup_pending = false;
         let mut candidate_sha = None;
         if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
             failure = Some(format!("{error}"));
+            cleanup_pending = true;
         } else if run.timed_out {
             failure = Some(format!(
                 "implementer VM exceeded {} seconds",
@@ -188,7 +301,17 @@ impl Engine {
         }
 
         if let Some(failure) = failure {
-            return Ok(Completion::failed(failure).with_candidate(candidate_sha));
+            return Ok(Completion::failed(failure)
+                .with_candidate(candidate_sha)
+                .with_cleanup_pending(cleanup_pending));
+        }
+        if let Some(status) = interrupted_status(control) {
+            let cleanup = remove_directory(&run_dir).await;
+            return Ok(Completion::interrupted(
+                status,
+                cleanup.err().map(|error| format!("{error}")),
+            )
+            .with_candidate(candidate_sha));
         }
 
         let verifier_dir = run_dir.join("verifier");
@@ -216,38 +339,81 @@ impl Engine {
             ))
             .with_candidate(Some(candidate_sha)));
         }
+        if let Some(status) = interrupted_status(control) {
+            let cleanup = remove_directory(&run_dir).await;
+            return Ok(Completion::interrupted(
+                status,
+                cleanup.err().map(|error| format!("{error}")),
+            )
+            .with_candidate(Some(candidate_sha)));
+        }
 
-        let run = match sandbox::run(sandbox::SandboxRequest {
-            msb: &self.msb,
-            name: &job.verifier_vm,
-            image: &configuration.image,
-            max_duration_seconds: configuration.max_duration_seconds,
-            brief_dir: &verifier_brief,
-            exchange_dir: &verifier_exchange,
-            environment: &[("USINE_CANDIDATE_SHA", candidate_sha.clone())],
-            script: "verify.sh",
-        })
+        let run = match sandbox::run(
+            sandbox::SandboxRequest {
+                msb: &self.msb,
+                name: &job.verifier_vm,
+                image: &configuration.image,
+                max_duration_seconds: configuration.max_duration_seconds,
+                brief_dir: &verifier_brief,
+                exchange_dir: &verifier_exchange,
+                environment: &[("USINE_CANDIDATE_SHA", candidate_sha.clone())],
+                script: "verify.sh",
+            },
+            &control.cancel,
+            &control.shutdown,
+        )
         .await
         {
             Ok(run) => run,
             Err(error) => {
                 let mut failure = format!("verification VM could not start: {error}");
+                let mut cleanup_pending = false;
                 if let Err(error) = sandbox::remove(&self.msb, &job.verifier_vm).await {
                     failure = join_failure(Some(failure), format!("{error}"));
+                    cleanup_pending = true;
                 }
                 if let Err(error) = remove_directory(&run_dir).await {
                     failure = join_failure(Some(failure), format!("{error}"));
                 }
-                return Ok(Completion::failed(failure).with_candidate(Some(candidate_sha)));
+                return Ok(Completion::failed(failure)
+                    .with_candidate(Some(candidate_sha))
+                    .with_cleanup_pending(cleanup_pending));
             }
         };
+
+        if let Some(interruption) = run.interruption {
+            let status = interruption_status(interruption);
+            let mut failure = Some(interruption_message(interruption, "verification"));
+            let mut cleanup_pending = false;
+            if let Err(error) = sandbox::remove(&self.msb, &job.verifier_vm).await {
+                failure = Some(join_failure(failure, format!("{error}")));
+                cleanup_pending = true;
+            }
+            if let Err(error) = remove_directory(&run_dir).await {
+                failure = Some(join_failure(failure, format!("{error}")));
+            }
+            return Ok(Completion::interrupted(status, failure)
+                .with_candidate(Some(candidate_sha))
+                .with_cleanup_pending(cleanup_pending));
+        }
 
         if let Err(error) = sandbox::remove(&self.msb, &job.verifier_vm).await {
             let mut failure = format!("{error}");
             if let Err(error) = remove_directory(&run_dir).await {
                 failure = join_failure(Some(failure), format!("{error}"));
             }
-            return Ok(Completion::failed(failure).with_candidate(Some(candidate_sha)));
+            return Ok(Completion::failed(failure)
+                .with_candidate(Some(candidate_sha))
+                .with_cleanup_pending(true));
+        }
+
+        if let Some(status) = interrupted_status(control) {
+            let cleanup = remove_directory(&run_dir).await;
+            return Ok(Completion::interrupted(
+                status,
+                cleanup.err().map(|error| format!("{error}")),
+            )
+            .with_candidate(Some(candidate_sha)));
         }
 
         let checks = read_checks(configuration, &verifier_exchange).await;
@@ -287,6 +453,7 @@ impl Engine {
             candidate_sha: Some(candidate_sha),
             checks,
             failure,
+            cleanup_pending: false,
         })
     }
 
@@ -752,6 +919,7 @@ struct Completion {
     candidate_sha: Option<String>,
     checks: Vec<CheckEvidence>,
     failure: Option<String>,
+    cleanup_pending: bool,
 }
 
 impl Completion {
@@ -761,12 +929,64 @@ impl Completion {
             candidate_sha: None,
             checks: Vec::new(),
             failure: Some(truncate(failure, MAX_FAILURE_LENGTH)),
+            cleanup_pending: false,
+        }
+    }
+
+    fn interrupted(status: CodeJobStatus, failure: Option<String>) -> Self {
+        Self {
+            status,
+            candidate_sha: None,
+            checks: Vec::new(),
+            failure: failure.map(|failure| truncate(failure, MAX_FAILURE_LENGTH)),
+            cleanup_pending: false,
         }
     }
 
     fn with_candidate(mut self, candidate_sha: Option<String>) -> Self {
         self.candidate_sha = candidate_sha;
         self
+    }
+
+    fn with_cleanup_pending(mut self, cleanup_pending: bool) -> Self {
+        self.cleanup_pending = cleanup_pending;
+        self
+    }
+}
+
+fn interrupted_status(control: &RunControl) -> Option<CodeJobStatus> {
+    if control.cancel.is_cancelled() {
+        Some(CodeJobStatus::Cancelled)
+    } else if control.shutdown.is_cancelled() {
+        Some(CodeJobStatus::Interrupted)
+    } else {
+        None
+    }
+}
+
+fn interruption_status(interruption: RunInterruption) -> CodeJobStatus {
+    match interruption {
+        RunInterruption::Cancelled => CodeJobStatus::Cancelled,
+        RunInterruption::Shutdown => CodeJobStatus::Interrupted,
+    }
+}
+
+fn interruption_message(interruption: RunInterruption, phase: &str) -> String {
+    match interruption {
+        RunInterruption::Cancelled => format!("task cancellation stopped {phase}"),
+        RunInterruption::Shutdown => {
+            format!("daemon shutdown stopped {phase}; the Task remains queued")
+        }
+    }
+}
+
+fn job_status_text(status: CodeJobStatus) -> &'static str {
+    match status {
+        CodeJobStatus::Running => "running",
+        CodeJobStatus::Succeeded => "succeeded",
+        CodeJobStatus::Failed => "failed",
+        CodeJobStatus::Cancelled => "cancelled",
+        CodeJobStatus::Interrupted => "interrupted",
     }
 }
 

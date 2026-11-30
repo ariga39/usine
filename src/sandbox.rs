@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
 
@@ -57,10 +58,18 @@ async fn probe_command(msb: &str, arguments: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Why an active VM was stopped before its script completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunInterruption {
+    Cancelled,
+    Shutdown,
+}
+
 /// One executed sandbox phase.
 #[derive(Debug)]
 pub struct SandboxRun {
     pub timed_out: bool,
+    pub interruption: Option<RunInterruption>,
     pub success: bool,
     pub exit_code: Option<i32>,
     pub stderr: String,
@@ -78,11 +87,32 @@ pub struct SandboxRequest<'a> {
     pub script: &'a str,
 }
 
-/// Run one fresh microVM.
+/// Run one fresh microVM until it finishes, times out, or is stopped.
 ///
 /// The host timeout matches the configured maximum duration. The exact VM name
 /// is supplied by the durable job record, and no GitHub credential is passed.
-pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
+/// Dropping the killed child uses `kill_on_drop`; removing the exact VM is the
+/// caller's next step.
+pub async fn run(
+    request: SandboxRequest<'_>,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<SandboxRun> {
+    if cancel.is_cancelled() {
+        return Ok(interrupted(
+            RunInterruption::Cancelled,
+            request.name,
+            "the Task was cancelled",
+        ));
+    }
+    if shutdown.is_cancelled() {
+        return Ok(interrupted(
+            RunInterruption::Shutdown,
+            request.name,
+            "the daemon is shutting down",
+        ));
+    }
+
     let brief_mount = format!("{}:{BRIEF_GUEST_DIR}:ro", path_text(request.brief_dir)?);
     let exchange_mount = format!("{}:{EXCHANGE_GUEST_DIR}", path_text(request.exchange_dir)?);
     let duration = format!("{}s", request.max_duration_seconds);
@@ -147,27 +177,54 @@ pub async fn run(request: SandboxRequest<'_>) -> Result<SandboxRun> {
         }
         Ok::<SandboxRun, std::io::Error>(SandboxRun {
             timed_out: false,
+            interruption: None,
             success: status.success(),
             exit_code: status.code(),
             stderr,
         })
     };
+    let run = timeout(Duration::from_secs(request.max_duration_seconds), captured);
+    tokio::pin!(run);
 
-    match timeout(Duration::from_secs(request.max_duration_seconds), captured).await {
-        Ok(Ok(run)) => Ok(run),
-        Ok(Err(error)) => Err(Error::internal(format!(
-            "microsandbox {} failed to run: {error}",
-            request.name
-        ))),
-        Err(_) => Ok(SandboxRun {
-            timed_out: true,
-            success: false,
-            exit_code: None,
-            stderr: format!(
-                "microsandbox {} exceeded its maximum duration",
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(interrupted(
+            RunInterruption::Cancelled,
+            request.name,
+            "the Task was cancelled",
+        )),
+        _ = shutdown.cancelled() => Ok(interrupted(
+            RunInterruption::Shutdown,
+            request.name,
+            "the daemon is shutting down",
+        )),
+        result = &mut run => match result {
+            Ok(Ok(run)) => Ok(run),
+            Ok(Err(error)) => Err(Error::internal(format!(
+                "microsandbox {} failed to run: {error}",
                 request.name
-            ),
-        }),
+            ))),
+            Err(_) => Ok(SandboxRun {
+                timed_out: true,
+                interruption: None,
+                success: false,
+                exit_code: None,
+                stderr: format!(
+                    "microsandbox {} exceeded its maximum duration",
+                    request.name
+                ),
+            }),
+        },
+    }
+}
+
+fn interrupted(reason: RunInterruption, name: &str, message: &str) -> SandboxRun {
+    SandboxRun {
+        timed_out: false,
+        interruption: Some(reason),
+        success: false,
+        exit_code: None,
+        stderr: format!("microsandbox {name} stopped: {message}"),
     }
 }
 

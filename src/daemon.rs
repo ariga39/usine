@@ -16,6 +16,7 @@ use tokio::net::{UnixListener, UnixSocket};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::codejob::{Engine, RunOutcome};
+use crate::coordinator::Coordinator;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::sandbox;
@@ -41,6 +42,9 @@ pub async fn run(state_dir: PathBuf) -> Result<()> {
         connection,
         sandbox::executable(),
     )?);
+    let coordinator = Arc::new(Coordinator::new(Arc::clone(&engine)));
+    coordinator.recover().await?;
+    coordinator.start();
     let socket_path = state_dir.join(SOCKET_FILE);
     remove_stale_socket(&socket_path)?;
 
@@ -66,7 +70,15 @@ pub async fn run(state_dir: PathBuf) -> Result<()> {
         ))
     })?;
 
-    let result = serve(listener, router(AppState { engine })).await;
+    let result = serve(
+        listener,
+        router(AppState {
+            engine,
+            coordinator: Arc::clone(&coordinator),
+        }),
+        coordinator,
+    )
+    .await;
     drop(socket_guard);
     result
 }
@@ -175,6 +187,7 @@ impl Drop for SocketFile {
 #[derive(Clone)]
 struct AppState {
     engine: Arc<Engine>,
+    coordinator: Arc<Coordinator>,
 }
 
 impl AppState {
@@ -228,9 +241,10 @@ async fn set_repository_configuration(
     RoutePath(id): RoutePath<i64>,
     Json(configuration): Json<RepositoryConfiguration>,
 ) -> std::result::Result<Json<RepositoryConfiguration>, Error> {
-    Ok(Json(state.with(|connection| {
-        store::set_repository_configuration(connection, id, &configuration)
-    })?))
+    let configuration = state
+        .with(|connection| store::set_repository_configuration(connection, id, &configuration))?;
+    state.coordinator.wake();
+    Ok(Json(configuration))
 }
 
 #[derive(Deserialize)]
@@ -245,14 +259,16 @@ async fn admit_task(
     State(state): State<AppState>,
     Json(input): Json<AdmitTask>,
 ) -> std::result::Result<Json<Task>, Error> {
-    Ok(Json(state.with(|connection| {
+    let task = state.with(|connection| {
         store::admit_task(
             connection,
             input.repository_id,
             &input.base_sha,
             input.acceptance,
         )
-    })?))
+    })?;
+    state.coordinator.wake();
+    Ok(Json(task))
 }
 
 async fn get_task(
@@ -268,17 +284,14 @@ async fn cancel_task(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
 ) -> std::result::Result<Json<Task>, Error> {
-    Ok(Json(
-        state.with(|connection| store::cancel_task(connection, id))?,
-    ))
+    Ok(Json(state.coordinator.cancel_task(id).await?))
 }
 
 async fn run_task(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
 ) -> std::result::Result<Json<RunOutcome>, Error> {
-    let engine = state.engine.clone();
-    let handle = tokio::spawn(async move { engine.run(id).await });
+    let handle = state.coordinator.spawn_run_task(id);
     match handle.await {
         Ok(result) => Ok(Json(result?)),
         Err(error) => Err(Error::internal(format!("code job task failed: {error}"))),
@@ -315,7 +328,11 @@ impl IntoResponse for Error {
     }
 }
 
-async fn serve(listener: UnixListener, router: Router) -> Result<()> {
+async fn serve(
+    listener: UnixListener,
+    router: Router,
+    coordinator: Arc<Coordinator>,
+) -> Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())
         .map_err(|error| Error::internal(format!("cannot listen for SIGINT: {error}")))?;
     let mut terminate = signal(SignalKind::terminate())
@@ -325,6 +342,7 @@ async fn serve(listener: UnixListener, router: Router) -> Result<()> {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
         }
+        coordinator.shutdown().await;
     };
 
     axum::serve(listener, router)
