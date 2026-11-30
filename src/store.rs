@@ -166,6 +166,30 @@ CREATE TABLE IF NOT EXISTS github_check_runs (
     PRIMARY KEY (task_id, sha, name, run_id)
 );
 
+CREATE TABLE IF NOT EXISTS campaigns (
+    id            INTEGER PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories(id),
+    anchor_sha    TEXT NOT NULL,
+    goal          TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS campaign_tasks (
+    id               INTEGER PRIMARY KEY,
+    campaign_id      INTEGER NOT NULL REFERENCES campaigns(id),
+    proposal_key     TEXT NOT NULL,
+    repository_id    INTEGER NOT NULL REFERENCES repositories(id),
+    base_sha         TEXT NOT NULL,
+    acceptance       TEXT NOT NULL,
+    merge_authorized INTEGER NOT NULL DEFAULT 0,
+    dependencies     TEXT NOT NULL,
+    task_id          INTEGER REFERENCES tasks(id),
+    UNIQUE (campaign_id, proposal_key)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS campaign_tasks_one_task
+    ON campaign_tasks(task_id) WHERE task_id IS NOT NULL;
+
 CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_running_per_repository
     ON code_jobs(repository_id) WHERE status = 'running';
 
@@ -255,6 +279,51 @@ pub struct Task {
     pub delivery_pending: bool,
     pub authorization: TaskAuthorization,
     pub failure: Option<String>,
+}
+
+/// One Task proposal in an immutable Campaign Goal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCampaignTask {
+    pub key: String,
+    pub repository_id: i64,
+    pub base_sha: String,
+    pub acceptance: Vec<String>,
+    pub authorization: TaskAuthorization,
+    pub dependencies: Vec<String>,
+}
+
+/// A Goal publication request before any durable fact is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCampaign {
+    pub repository_id: i64,
+    pub anchor_sha: String,
+    pub goal: String,
+    pub proposals: Vec<NewCampaignTask>,
+}
+
+/// One immutable Task proposal with its released Task, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CampaignTask {
+    pub id: i64,
+    pub key: String,
+    pub repository_id: i64,
+    pub base_sha: String,
+    pub acceptance: Vec<String>,
+    pub authorization: TaskAuthorization,
+    pub dependencies: Vec<String>,
+    pub task_id: Option<i64>,
+    pub task_status: Option<TaskStatus>,
+}
+
+/// One published Campaign Goal and its Task proposals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Campaign {
+    pub id: i64,
+    pub repository_id: i64,
+    pub anchor_sha: String,
+    pub goal: String,
+    pub created_at_ms: i64,
+    pub proposals: Vec<CampaignTask>,
 }
 
 /// Stable task branch namespaced by state directory and Task identifier.
@@ -1293,13 +1362,31 @@ pub fn admit_task(
     acceptance: Vec<String>,
     authorization: TaskAuthorization,
 ) -> Result<Task> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = admit_task_in(
+        &transaction,
+        repository_id,
+        base_sha,
+        acceptance,
+        authorization,
+    )?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+/// Admit one Task inside an existing transaction.
+fn admit_task_in(
+    connection: &Connection,
+    repository_id: i64,
+    base_sha: &str,
+    acceptance: Vec<String>,
+    authorization: TaskAuthorization,
+) -> Result<Task> {
     validate_base_sha(base_sha)?;
     let acceptance = normalize_acceptance(acceptance)?;
     let stored_acceptance = serde_json::to_string(&acceptance)?;
-
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    get_repository(&transaction, repository_id)?;
-    transaction.execute(
+    get_repository(connection, repository_id)?;
+    connection.execute(
         "INSERT INTO tasks (repository_id, base_sha, acceptance, status, merge_authorized) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
@@ -1310,21 +1397,23 @@ pub fn admit_task(
             i64::from(authorization.merge)
         ],
     )?;
-    let task = get_task(&transaction, transaction.last_insert_rowid())?;
-    transaction.commit()?;
-    Ok(task)
+    get_task(connection, connection.last_insert_rowid())
 }
 
 fn validate_base_sha(base_sha: &str) -> Result<()> {
-    let valid = base_sha.len() == BASE_SHA_LENGTH
-        && base_sha
+    validate_exact_sha("base_sha", base_sha)
+}
+
+pub(crate) fn validate_exact_sha(field: &str, value: &str) -> Result<()> {
+    let valid = value.len() == BASE_SHA_LENGTH
+        && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
     if valid {
         Ok(())
     } else {
         Err(Error::invalid(format!(
-            "base_sha must be exactly {BASE_SHA_LENGTH} lowercase hexadecimal characters"
+            "{field} must be exactly {BASE_SHA_LENGTH} lowercase hexadecimal characters"
         )))
     }
 }
@@ -2897,6 +2986,291 @@ pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<V
     Ok(jobs)
 }
 
+/// Validate one Campaign Goal and its proposal DAG before publication.
+pub(crate) fn validate_new_campaign(campaign: &NewCampaign) -> Result<()> {
+    validate_exact_sha("anchor_sha", &campaign.anchor_sha)?;
+    validate_text("goal", &campaign.goal)?;
+    let mut proposals_by_key = std::collections::HashMap::new();
+    for proposal in &campaign.proposals {
+        validate_text("proposal key", &proposal.key)?;
+        validate_exact_sha("base_sha", &proposal.base_sha)?;
+        normalize_acceptance(proposal.acceptance.clone())?;
+        if proposals_by_key
+            .insert(proposal.key.as_str(), proposal)
+            .is_some()
+        {
+            return Err(Error::invalid(format!(
+                "proposal key {} is duplicated",
+                proposal.key
+            )));
+        }
+    }
+    for proposal in &campaign.proposals {
+        let mut seen = std::collections::HashSet::new();
+        for dependency in &proposal.dependencies {
+            validate_text("dependency", dependency)?;
+            if !seen.insert(dependency.as_str()) {
+                return Err(Error::invalid(format!(
+                    "proposal {} lists dependency {} more than once",
+                    proposal.key, dependency
+                )));
+            }
+            if dependency == &proposal.key {
+                return Err(Error::invalid(format!(
+                    "proposal {} cannot depend on itself",
+                    proposal.key
+                )));
+            }
+            if !proposals_by_key.contains_key(dependency.as_str()) {
+                return Err(Error::invalid(format!(
+                    "proposal {} depends on unknown proposal {}",
+                    proposal.key, dependency
+                )));
+            }
+        }
+    }
+    let mut visiting = std::collections::HashSet::new();
+    let mut visited = std::collections::HashSet::new();
+    for proposal in &campaign.proposals {
+        visit_campaign_proposal(
+            &proposal.key,
+            &proposals_by_key,
+            &mut visiting,
+            &mut visited,
+        )?;
+    }
+    Ok(())
+}
+
+fn visit_campaign_proposal<'a>(
+    key: &'a str,
+    proposals: &std::collections::HashMap<&'a str, &'a NewCampaignTask>,
+    visiting: &mut std::collections::HashSet<&'a str>,
+    visited: &mut std::collections::HashSet<&'a str>,
+) -> Result<()> {
+    if visited.contains(key) {
+        return Ok(());
+    }
+    if !visiting.insert(key) {
+        return Err(Error::invalid(format!(
+            "campaign dependency cycle includes proposal {key}"
+        )));
+    }
+    let proposal = proposals.get(key).ok_or_else(|| {
+        Error::internal(format!(
+            "proposal {key} disappeared during campaign validation"
+        ))
+    })?;
+    for dependency in &proposal.dependencies {
+        visit_campaign_proposal(dependency, proposals, visiting, visited)?;
+    }
+    visiting.remove(key);
+    visited.insert(key);
+    Ok(())
+}
+
+/// Publish one immutable Campaign Goal and its Task proposals.
+pub fn publish_campaign(connection: &mut Connection, campaign: &NewCampaign) -> Result<Campaign> {
+    validate_new_campaign(campaign)?;
+    let created_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    get_repository(&transaction, campaign.repository_id)?;
+    for proposal in &campaign.proposals {
+        get_repository(&transaction, proposal.repository_id)?;
+    }
+    transaction.execute(
+        "INSERT INTO campaigns (repository_id, anchor_sha, goal, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            campaign.repository_id,
+            campaign.anchor_sha,
+            campaign.goal,
+            created_at_ms
+        ],
+    )?;
+    let campaign_id = transaction.last_insert_rowid();
+    for proposal in &campaign.proposals {
+        let acceptance =
+            serde_json::to_string(&normalize_acceptance(proposal.acceptance.clone())?)?;
+        let dependencies = serde_json::to_string(&proposal.dependencies)?;
+        transaction.execute(
+            "INSERT INTO campaign_tasks \
+                 (campaign_id, proposal_key, repository_id, base_sha, acceptance, \
+                  merge_authorized, dependencies) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                campaign_id,
+                proposal.key,
+                proposal.repository_id,
+                proposal.base_sha,
+                acceptance,
+                i64::from(proposal.authorization.merge),
+                dependencies
+            ],
+        )?;
+    }
+    let campaign = load_campaign(&transaction, campaign_id)?;
+    transaction.commit()?;
+    Ok(campaign)
+}
+
+/// Load one published Campaign and the current state of its proposals.
+pub fn get_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
+    load_campaign(connection, id)
+}
+
+fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
+    let stored = connection
+        .query_row(
+            "SELECT id, repository_id, anchor_sha, goal, created_at_ms \
+             FROM campaigns WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::not_found(format!("campaign {id} does not exist")))?;
+    let mut statement = connection.prepare(
+        "SELECT ct.id, ct.proposal_key, ct.repository_id, ct.base_sha, ct.acceptance, \
+                ct.merge_authorized, ct.dependencies, ct.task_id, t.status \
+         FROM campaign_tasks ct LEFT JOIN tasks t ON t.id = ct.task_id \
+         WHERE ct.campaign_id = ?1 ORDER BY ct.id",
+    )?;
+    let rows = statement
+        .query_map([id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, bool>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let proposals = rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                key,
+                repository_id,
+                base_sha,
+                acceptance,
+                merge_authorized,
+                dependencies,
+                task_id,
+                task_status,
+            )| {
+                Ok(CampaignTask {
+                    id,
+                    key,
+                    repository_id,
+                    base_sha,
+                    acceptance: serde_json::from_str(&acceptance)?,
+                    authorization: TaskAuthorization {
+                        merge: merge_authorized,
+                    },
+                    dependencies: serde_json::from_str(&dependencies)?,
+                    task_id,
+                    task_status: task_status
+                        .map(|status| TaskStatus::parse(&status))
+                        .transpose()?,
+                })
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Campaign {
+        id: stored.0,
+        repository_id: stored.1,
+        anchor_sha: stored.2,
+        goal: stored.3,
+        created_at_ms: stored.4,
+        proposals,
+    })
+}
+
+/// Load every published Campaign for level-triggered release decisions.
+pub fn campaign_snapshots(connection: &Connection) -> Result<Vec<Campaign>> {
+    let transaction = connection.unchecked_transaction()?;
+    let mut statement = transaction.prepare("SELECT id FROM campaigns ORDER BY id")?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let campaigns = ids
+        .into_iter()
+        .map(|id| load_campaign(&transaction, id))
+        .collect::<Result<Vec<_>>>()?;
+    transaction.commit()?;
+    Ok(campaigns)
+}
+
+/// Release one ready Task proposal into a normal queued Task.
+///
+/// The transaction re-evaluates the pure Campaign decision over current durable
+/// facts so a dependency that moved after the reconcile snapshot cannot release
+/// a downstream Task early. `campaign_tasks.task_id` is the at-most-once
+/// authority for one released Task per proposal.
+pub fn release_campaign_task(
+    connection: &mut Connection,
+    campaign_task_id: i64,
+) -> Result<Option<Task>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let campaign_id = transaction
+        .query_row(
+            "SELECT campaign_id FROM campaign_tasks WHERE id = ?1",
+            [campaign_task_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            Error::not_found(format!("campaign task {campaign_task_id} does not exist"))
+        })?;
+    let campaign = load_campaign(&transaction, campaign_id)?;
+    if crate::reconcile::decide_campaign(&campaign) != Some(campaign_task_id) {
+        transaction.commit()?;
+        return Ok(None);
+    }
+    let proposal = campaign
+        .proposals
+        .iter()
+        .find(|proposal| proposal.id == campaign_task_id)
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "campaign task {campaign_task_id} disappeared from its campaign"
+            ))
+        })?;
+    if proposal.task_id.is_some() {
+        transaction.commit()?;
+        return Ok(None);
+    }
+    let task = admit_task_in(
+        &transaction,
+        proposal.repository_id,
+        &proposal.base_sha,
+        proposal.acceptance.clone(),
+        proposal.authorization,
+    )?;
+    transaction.execute(
+        "UPDATE campaign_tasks SET task_id = ?1 WHERE id = ?2 AND task_id IS NULL",
+        params![task.id, campaign_task_id],
+    )?;
+    transaction.commit()?;
+    Ok(Some(task))
+}
+
 fn now_ms() -> Result<i64> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3129,14 +3503,15 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        CheckEvidence, CheckKind, CheckStatus, CodeJobStatus, DeliverySettings, ProjectCheck,
-        PullRequestFact, RepairComment, RepairFeedback, RepositoryConfiguration, ReviewCommentFact,
-        ReviewFact, TaskAuthorization, TaskDecision, TaskStatus, admit_task, finish_code_job,
-        finish_notify_job, get_checked_task, get_task, list_code_jobs, list_notify_jobs,
-        load_delivery_task, open, reconciliation_snapshots, record_code_job_candidate,
-        record_decision, record_pull_request, register_repository, repair_feedback,
-        set_delivery_settings, set_repository_configuration, start_code_job, start_notify_job,
-        start_repair_code_job, upsert_review,
+        CheckEvidence, CheckKind, CheckStatus, CodeJobStatus, DeliverySettings, NewCampaign,
+        NewCampaignTask, ProjectCheck, PullRequestFact, RepairComment, RepairFeedback,
+        RepositoryConfiguration, ReviewCommentFact, ReviewFact, TaskAuthorization, TaskDecision,
+        TaskStatus, admit_task, finish_code_job, finish_notify_job, get_campaign, get_checked_task,
+        get_task, list_code_jobs, list_notify_jobs, load_delivery_task, open, publish_campaign,
+        reconciliation_snapshots, record_code_job_candidate, record_decision, record_pull_request,
+        register_repository, release_campaign_task, repair_feedback, set_delivery_settings,
+        set_repository_configuration, start_code_job, start_notify_job, start_repair_code_job,
+        upsert_review,
     };
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -4223,6 +4598,243 @@ mod tests {
                 .expect("payload json")
                 .len()
                 < 128 * 1024
+        );
+    }
+
+    fn proposal(key: &str, repository_id: i64, dependencies: Vec<&str>) -> NewCampaignTask {
+        NewCampaignTask {
+            key: key.to_owned(),
+            repository_id,
+            base_sha: SHA.to_owned(),
+            acceptance: vec![format!("{key} is accepted")],
+            authorization: TaskAuthorization { merge: false },
+            dependencies: dependencies.into_iter().map(str::to_owned).collect(),
+        }
+    }
+
+    fn campaign_plan(repository_id: i64, proposals: Vec<NewCampaignTask>) -> NewCampaign {
+        NewCampaign {
+            repository_id,
+            anchor_sha: SHA.to_owned(),
+            goal: "deliver the campaign goal".to_owned(),
+            proposals,
+        }
+    }
+
+    #[test]
+    fn publishes_a_campaign_and_releases_same_repository_dependents_after_merge() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-repository").expect("repo");
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![
+                    proposal("root", repository.id, Vec::new()),
+                    proposal("after", repository.id, vec!["root"]),
+                ],
+            ),
+        )
+        .expect("campaign");
+        assert_eq!(campaign.goal, "deliver the campaign goal");
+        assert_eq!(campaign.anchor_sha, SHA);
+        assert!(campaign.proposals[0].task_id.is_none());
+        assert!(campaign.proposals[1].task_id.is_none());
+        assert_eq!(
+            crate::reconcile::decide_campaign(&campaign),
+            Some(campaign.proposals[0].id)
+        );
+
+        let root = release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release root")
+            .expect("root released");
+        assert_eq!(root.status, TaskStatus::Admitted);
+        assert!(
+            release_campaign_task(&mut connection, campaign.proposals[0].id)
+                .expect("deduplicated release")
+                .is_none()
+        );
+        let job = start_code_job(&mut connection, repository.id, root.id, SHA, "namespace")
+            .expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("finish code job");
+        super::mark_task_merged(&mut connection, root.id).expect("merged");
+
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert_eq!(campaign.proposals[0].task_status, Some(TaskStatus::Merged));
+        assert_eq!(
+            crate::reconcile::decide_campaign(&campaign),
+            Some(campaign.proposals[1].id)
+        );
+        let after = release_campaign_task(&mut connection, campaign.proposals[1].id)
+            .expect("release dependent")
+            .expect("dependent released");
+        assert_eq!(after.status, TaskStatus::Admitted);
+        assert_eq!(after.acceptance, vec!["after is accepted".to_owned()]);
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert_eq!(
+            campaign.proposals[1].task_status,
+            Some(TaskStatus::Admitted)
+        );
+    }
+
+    #[test]
+    fn a_cross_repository_dependent_releases_at_reviewed_pr() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let first =
+            register_repository(&mut connection, "/tmp/usine-campaign-first").expect("first");
+        let second =
+            register_repository(&mut connection, "/tmp/usine-campaign-second").expect("second");
+        set_delivery_settings(
+            &mut connection,
+            first.id,
+            &DeliverySettings {
+                owner: "owner".to_owned(),
+                name: "repository".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: vec!["compte-rendu".to_owned()],
+                wake_command: None,
+            },
+        )
+        .expect("delivery settings");
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                first.id,
+                vec![
+                    proposal("root", first.id, Vec::new()),
+                    proposal("after", second.id, vec!["root"]),
+                ],
+            ),
+        )
+        .expect("campaign");
+        let root = release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release root")
+            .expect("root released");
+        let job =
+            start_code_job(&mut connection, first.id, root.id, SHA, "namespace").expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("finish code job");
+        super::mark_task_reviewed_pr(&mut connection, root.id).expect("reviewed PR");
+
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert_eq!(
+            campaign.proposals[0].task_status,
+            Some(TaskStatus::ReviewedPr)
+        );
+        assert_eq!(
+            crate::reconcile::decide_campaign(&campaign),
+            Some(campaign.proposals[1].id)
+        );
+        let after = release_campaign_task(&mut connection, campaign.proposals[1].id)
+            .expect("release dependent")
+            .expect("dependent released");
+        assert_eq!(after.repository_id, second.id);
+        assert_eq!(after.status, TaskStatus::Admitted);
+    }
+
+    #[test]
+    fn campaign_publication_rejects_invalid_dependency_graphs() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-invalid").expect("repo");
+
+        let cycle = campaign_plan(
+            repository.id,
+            vec![
+                proposal("first", repository.id, vec!["second"]),
+                proposal("second", repository.id, vec!["first"]),
+            ],
+        );
+        assert!(matches!(
+            publish_campaign(&mut connection, &cycle),
+            Err(crate::error::Error::Invalid(_))
+        ));
+
+        let unknown = campaign_plan(
+            repository.id,
+            vec![proposal("first", repository.id, vec!["missing"])],
+        );
+        assert!(matches!(
+            publish_campaign(&mut connection, &unknown),
+            Err(crate::error::Error::Invalid(_))
+        ));
+
+        let duplicate = campaign_plan(
+            repository.id,
+            vec![
+                proposal("first", repository.id, Vec::new()),
+                proposal("first", repository.id, Vec::new()),
+            ],
+        );
+        assert!(matches!(
+            publish_campaign(&mut connection, &duplicate),
+            Err(crate::error::Error::Invalid(_))
+        ));
+
+        let mut blank_goal = campaign_plan(repository.id, Vec::new());
+        blank_goal.goal = "   ".to_owned();
+        assert!(matches!(
+            publish_campaign(&mut connection, &blank_goal),
+            Err(crate::error::Error::Invalid(_))
+        ));
+        assert!(get_campaign(&connection, 1).is_err());
+    }
+
+    #[test]
+    fn campaign_publication_has_no_hidden_proposal_quota() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-many").expect("repo");
+        let proposals = (0..64)
+            .map(|index| proposal(&format!("task-{index}"), repository.id, Vec::new()))
+            .collect();
+        let campaign = publish_campaign(&mut connection, &campaign_plan(repository.id, proposals))
+            .expect("campaign");
+        assert_eq!(campaign.proposals.len(), 64);
+
+        let mut released = 0;
+        loop {
+            let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+            let Some(campaign_task_id) = crate::reconcile::decide_campaign(&campaign) else {
+                break;
+            };
+            assert!(
+                release_campaign_task(&mut connection, campaign_task_id)
+                    .expect("release")
+                    .is_some()
+            );
+            released += 1;
+        }
+        assert_eq!(released, 64);
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert!(
+            campaign
+                .proposals
+                .iter()
+                .all(|proposal| proposal.task_id.is_some())
         );
     }
 }

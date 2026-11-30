@@ -257,6 +257,22 @@ impl Coordinator {
     }
 
     async fn reconcile(self: &Arc<Self>) -> Result<()> {
+        let campaigns = self
+            .engine
+            .with(|connection| store::campaign_snapshots(connection))?;
+        for campaign in campaigns {
+            if self.shutdown.is_cancelled() {
+                return Ok(());
+            }
+            if let Some(campaign_task_id) = reconcile::decide_campaign(&campaign) {
+                let released = self.engine.with(|connection| {
+                    store::release_campaign_task(connection, campaign_task_id)
+                })?;
+                if released.is_some() {
+                    self.wake();
+                }
+            }
+        }
         let snapshots = self
             .engine
             .with(|connection| store::reconciliation_snapshots(connection))?;
