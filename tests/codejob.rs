@@ -222,6 +222,17 @@ case "${1:-}" in
               ;;
           esac
           ;;
+        candidate_multi_ref)
+          case "$name" in
+            *-implementer)
+              cd "$USINE_WORK/repo" || exit 44
+              git branch multi-a HEAD || exit 45
+              git branch multi-b HEAD || exit 46
+              rm -f "$USINE_EXCHANGE/candidate.bundle"
+              git bundle create "$USINE_EXCHANGE/candidate.bundle" refs/heads/multi-a refs/heads/multi-b || exit 47
+              ;;
+          esac
+          ;;
         candidate_tag)
           case "$name" in
             *-implementer)
@@ -648,6 +659,14 @@ fn git_output(path: &Path, arguments: &[&str]) -> Output {
         .expect("run git")
 }
 
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path)
+        .expect("path metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
 fn wait_for_file(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
@@ -971,6 +990,11 @@ fn rejects_a_candidate_tag_object() {
     assert_implementer_failure("candidate_tag", "is not a commit");
 }
 
+#[test]
+fn rejects_a_multi_ref_candidate_bundle() {
+    assert_implementer_failure("candidate_multi_ref", "exactly one commit");
+}
+
 fn assert_verifier_failure(scenario: &str, expected: &str) -> (Value, Vec<String>) {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
@@ -1190,6 +1214,41 @@ fn bounds_verbose_vm_capture_and_preserves_exit_status() {
         failure.len()
     );
 
+    daemon.stop();
+}
+
+#[test]
+fn keeps_run_artifacts_private_in_an_existing_public_state_directory() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let state = temporary.path().join("state");
+    fs::create_dir_all(&state).expect("state directory");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).expect("public state directory");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["implement"],
+    );
+    let first_run = spawn_task_run(&state, &task);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+
+    assert_eq!(mode(&state), 0o755);
+    assert_eq!(mode(&state.join("runs")), 0o700);
+    assert_eq!(mode(&state.join("runs").join("1")), 0o700);
+
+    fs::write(fake.data.join("release"), b"").expect("release first run");
+    let result = child_json(first_run);
+    assert_eq!(result["task"]["status"], "checked");
+    assert_eq!(mode(&state), 0o755);
     daemon.stop();
 }
 

@@ -1,10 +1,11 @@
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::error::{Error, Result};
+use crate::sandbox::{MAX_DIAGNOSTIC_BYTES, capture_bounded};
 
 const EXACT_SHA_LENGTH: usize = 40;
 
@@ -143,11 +144,31 @@ pub async fn export_ref_bundle(common_dir: &str, reference: &str, bundle: &Path)
 
 /// Verify the bundle itself before any object or ref is imported.
 pub async fn verify_bundle(common_dir: &str, bundle: &Path) -> Result<()> {
-    let output = git(common_dir, &["bundle", "verify", path_text(bundle)?]).await?;
-    if !output.status.success() {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(common_dir)
+        .args(["bundle", "verify"])
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::internal("git bundle verify has no captured stderr"))?;
+    let (stderr, status) =
+        tokio::join!(capture_bounded(stderr, MAX_DIAGNOSTIC_BYTES), child.wait());
+    let (stderr, truncated) =
+        stderr.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+    let status = status.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+    if !status.success() {
         return Err(Error::invalid(format!(
             "candidate bundle failed verification: {}",
-            stderr(&output)
+            bounded_text(&stderr, truncated)
         )));
     }
     Ok(())
@@ -155,19 +176,34 @@ pub async fn verify_bundle(common_dir: &str, bundle: &Path) -> Result<()> {
 
 /// Read the single advertised head of a candidate bundle.
 pub async fn bundle_head(bundle: &Path) -> Result<String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .args(["bundle", "list-heads"])
         .arg(bundle)
-        .output()
-        .await
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command
+        .spawn()
         .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
-    if !output.status.success() {
-        return Err(Error::invalid(format!(
-            "candidate bundle is not readable: {}",
-            stderr(&output)
-        )));
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::internal("git bundle list-heads has no captured stdout"))?;
+    let (stdout, status) =
+        tokio::join!(capture_bounded(stdout, MAX_DIAGNOSTIC_BYTES), child.wait());
+    let (stdout, truncated) =
+        stdout.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+    let status = status.map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+    if !status.success() {
+        return Err(Error::invalid("candidate bundle is not readable"));
     }
-    let text = String::from_utf8(output.stdout)
+    if truncated {
+        return Err(Error::invalid(
+            "candidate bundle must advertise exactly one commit",
+        ));
+    }
+    let text = String::from_utf8(stdout)
         .map_err(|_| Error::invalid("candidate bundle advertised a non-UTF-8 head"))?;
     let heads = text
         .lines()
@@ -189,6 +225,14 @@ pub async fn bundle_head(bundle: &Path) -> Result<String> {
         ));
     }
     Ok(sha.to_owned())
+}
+
+fn bounded_text(bytes: &[u8], truncated: bool) -> String {
+    let mut text = String::from_utf8_lossy(bytes).trim().to_owned();
+    if truncated {
+        text.push('…');
+    }
+    text
 }
 
 /// Fetch a bundle directly into a private ref without writing `FETCH_HEAD`.
