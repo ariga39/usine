@@ -668,6 +668,7 @@ fn parses_every_normal_cli_invocation() {
         &["campaign", "--help"][..],
         &["campaign", "publish", "--help"][..],
         &["campaign", "get", "--help"][..],
+        &["campaign", "abandon", "--help"][..],
     ] {
         let output = usine(&state, arguments).output().expect("run usine");
         assert!(
@@ -728,6 +729,7 @@ fn parses_every_normal_cli_invocation() {
         ][..],
         &["job", "get", "1"][..],
         &["campaign", "get", "1"][..],
+        &["campaign", "abandon", "1"][..],
     ] {
         let stderr = failure(usine(&state, arguments).output().expect("run usine"));
         assert!(

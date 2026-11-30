@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 /// Usine database file. The legacy TypeScript database is never opened.
 pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 
+const ABANDONED: &str = "abandoned";
 const ACCEPTED: &str = "accepted";
 const ADMITTED: &str = "admitted";
 const AWAITING_DECISION: &str = "awaiting_decision";
@@ -353,6 +354,7 @@ pub struct NewCampaign {
 pub enum CampaignStatus {
     Published,
     Accepted,
+    Abandoned,
 }
 
 impl CampaignStatus {
@@ -360,6 +362,7 @@ impl CampaignStatus {
         match self {
             Self::Published => PUBLISHED,
             Self::Accepted => ACCEPTED,
+            Self::Abandoned => ABANDONED,
         }
     }
 
@@ -367,6 +370,7 @@ impl CampaignStatus {
         match value {
             PUBLISHED => Ok(Self::Published),
             ACCEPTED => Ok(Self::Accepted),
+            ABANDONED => Ok(Self::Abandoned),
             other => Err(Error::internal(format!(
                 "unsupported campaign status {other} in the database"
             ))),
@@ -4061,6 +4065,57 @@ fn visit_campaign_dependencies(
     Ok(())
 }
 
+/// Record terminal Campaign abandonment and cancel its withdrawable Tasks.
+///
+/// The status change and every member Task cancellation commit in one
+/// transaction, so once abandonment is visible no new CodeJob, publication, or
+/// merge can start for the Campaign. A Task whose merge request was already
+/// dispatched cannot be withdrawn; it keeps observing the immutable outcome.
+/// Repeated abandonment returns the current terminal Campaign so an interrupted
+/// VM cleanup can be retried.
+pub fn abandon_campaign(connection: &mut Connection, campaign_id: i64) -> Result<Campaign> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let campaign = load_campaign(&transaction, campaign_id)?;
+    match campaign.status {
+        CampaignStatus::Abandoned => {
+            transaction.commit()?;
+            return Ok(campaign);
+        }
+        CampaignStatus::Accepted => {
+            return Err(Error::conflict(format!(
+                "campaign {campaign_id} is accepted and cannot be abandoned"
+            )));
+        }
+        CampaignStatus::Published => {}
+    }
+    transaction.execute(
+        "UPDATE campaigns SET status = ?1 WHERE id = ?2 AND status = ?3",
+        params![ABANDONED, campaign_id, PUBLISHED],
+    )?;
+    transaction.execute(
+        "UPDATE tasks SET status = ?1 \
+         WHERE id IN (SELECT task_id FROM campaign_tasks \
+                      WHERE campaign_id = ?2 AND task_id IS NOT NULL) \
+           AND (status IN (?3, ?4) OR (status = ?5 AND delivery_pending = 1)) \
+           AND NOT EXISTS (SELECT 1 FROM delivery_jobs dj \
+                           WHERE dj.task_id = tasks.id AND dj.kind = ?6 \
+                             AND dj.dispatched = 1 AND dj.status IN (?7, ?8))",
+        params![
+            CANCELLED,
+            campaign_id,
+            ADMITTED,
+            AWAITING_DECISION,
+            CHECKED,
+            MERGE,
+            RUNNING,
+            INTERRUPTED
+        ],
+    )?;
+    let campaign = load_campaign(&transaction, campaign_id)?;
+    transaction.commit()?;
+    Ok(campaign)
+}
+
 /// Record one explicit assessment checkpoint for the current frontier.
 pub fn checkpoint_campaign(connection: &mut Connection, campaign_id: i64) -> Result<Campaign> {
     let created_at_ms = now_ms()?;
@@ -4244,6 +4299,9 @@ fn confirm_pending_campaign_assessment(
     job: &CampaignNotifyJob,
 ) -> Result<()> {
     let campaign = load_campaign(connection, job.campaign_id)?;
+    if campaign.status != CampaignStatus::Published {
+        return Ok(());
+    }
     if crate::reconcile::campaign_evidence_hash(&campaign) != job.evidence_hash {
         return Ok(());
     }
@@ -4684,18 +4742,18 @@ mod tests {
 
     use super::{
         Campaign, CampaignStatus, CampaignVerdict, CheckEvidence, CheckFact, CheckKind,
-        CheckStatus, CodeJobStatus, DeliverySettings, NewCampaign, NewCampaignTask, ProjectCheck,
-        PullRequestFact, RepairComment, RepairFeedback, Repository, RepositoryConfiguration,
-        ReviewCommentFact, ReviewFact, Task, TaskAuthorization, TaskDecision, TaskStatus,
-        admit_task, checkpoint_campaign, finish_campaign_notify_job, finish_code_job,
-        finish_notify_job, get_campaign, get_checked_task, get_task, list_campaign_notify_jobs,
-        list_code_jobs, list_notify_jobs, load_delivery_task, open, propose_campaign_tasks,
-        publish_campaign, reconciliation_snapshots, record_campaign_assessment,
-        record_code_job_candidate, record_decision, record_published_pull_request,
-        record_pull_request, register_repository, release_campaign_task, repair_feedback,
-        replace_observations, set_delivery_settings, set_repository_configuration,
-        start_campaign_notify_job, start_code_job, start_notify_job, start_repair_code_job,
-        upsert_review,
+        CheckStatus, CodeJobStatus, DeliveryJobKind, DeliverySettings, NewCampaign,
+        NewCampaignTask, ProjectCheck, PullRequestFact, RepairComment, RepairFeedback, Repository,
+        RepositoryConfiguration, ReviewCommentFact, ReviewFact, Task, TaskAuthorization,
+        TaskDecision, TaskStatus, abandon_campaign, admit_task, checkpoint_campaign,
+        dispatch_delivery_job, finish_campaign_notify_job, finish_code_job, finish_notify_job,
+        get_campaign, get_checked_task, get_task, list_campaign_notify_jobs, list_code_jobs,
+        list_notify_jobs, load_delivery_task, open, propose_campaign_tasks, publish_campaign,
+        reconciliation_snapshots, record_campaign_assessment, record_code_job_candidate,
+        record_decision, record_published_pull_request, record_pull_request, register_repository,
+        release_campaign_task, repair_feedback, replace_observations, set_delivery_settings,
+        set_repository_configuration, start_campaign_notify_job, start_code_job,
+        start_delivery_job, start_notify_job, start_repair_code_job, upsert_review,
     };
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -7103,6 +7161,220 @@ mod tests {
                 .expect("root")
                 .task_status,
             Some(TaskStatus::Cancelled)
+        );
+    }
+
+    #[test]
+    fn abandonment_cancels_released_work_and_blocks_release_and_assessment() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-abandon").expect("repo");
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![
+                    proposal("root", repository.id, Vec::new()),
+                    proposal("child", repository.id, vec!["root"]),
+                ],
+            ),
+        )
+        .expect("campaign");
+        let root = release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release")
+            .expect("root released");
+        let child_id = campaign.proposals[1].id;
+        let independent_repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-abandon-independent")
+                .expect("independent repo");
+        let independent = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                independent_repository.id,
+                vec![proposal(
+                    "independent",
+                    independent_repository.id,
+                    Vec::new(),
+                )],
+            ),
+        )
+        .expect("independent campaign");
+        let independent_root = release_campaign_task(&mut connection, independent.proposals[0].id)
+            .expect("release")
+            .expect("independent task");
+
+        let abandoned = abandon_campaign(&mut connection, campaign.id).expect("abandoned campaign");
+        assert_eq!(abandoned.status, CampaignStatus::Abandoned);
+        assert_eq!(
+            get_campaign(&connection, independent.id)
+                .expect("independent campaign")
+                .status,
+            CampaignStatus::Published,
+            "abandonment is scoped to the selected Campaign"
+        );
+        assert_eq!(
+            get_task(&connection, independent_root.id)
+                .expect("independent task")
+                .status,
+            TaskStatus::Admitted,
+            "abandonment must not cancel unrelated Campaign work"
+        );
+        assert_eq!(
+            get_task(&connection, root.id).expect("root").status,
+            TaskStatus::Cancelled
+        );
+        assert!(!crate::reconcile::campaign_task_ready(&abandoned, child_id));
+        assert!(
+            release_campaign_task(&mut connection, child_id)
+                .expect("release decision")
+                .is_none(),
+            "abandonment must not release dependent work"
+        );
+        assert!(matches!(
+            crate::reconcile::decide_campaign(&abandoned),
+            crate::reconcile::CampaignDecision::Idle
+        ));
+        let checkpoint = checkpoint_campaign(&mut connection, campaign.id)
+            .expect_err("abandoned campaign cannot checkpoint")
+            .to_string();
+        assert!(checkpoint.contains("abandoned"), "{checkpoint}");
+        let assessment = record_campaign_assessment(
+            &mut connection,
+            campaign.id,
+            None,
+            CampaignVerdict::Satisfied,
+            "must not be recorded",
+        )
+        .expect_err("abandoned campaign cannot be assessed")
+        .to_string();
+        assert!(assessment.contains("abandoned"), "{assessment}");
+        let proposal_error = propose_campaign_tasks(
+            &mut connection,
+            campaign.id,
+            &[proposal("late", repository.id, Vec::new())],
+        )
+        .expect_err("abandoned campaign cannot admit corrective work")
+        .to_string();
+        assert!(proposal_error.contains("abandoned"), "{proposal_error}");
+        assert_eq!(
+            abandon_campaign(&mut connection, campaign.id)
+                .expect("repeated abandonment")
+                .status,
+            CampaignStatus::Abandoned
+        );
+    }
+
+    #[test]
+    fn abandonment_cancels_pending_delivery_and_preserves_a_dispatched_merge() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository = register_repository(&mut connection, "/tmp/usine-campaign-abandon-merge")
+            .expect("repo");
+        set_delivery_settings(
+            &mut connection,
+            repository.id,
+            &DeliverySettings {
+                owner: "acme".to_owned(),
+                name: "widgets".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: Vec::new(),
+                wake_command: None,
+            },
+        )
+        .expect("delivery settings");
+
+        let first = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![proposal("pending", repository.id, Vec::new())],
+            ),
+        )
+        .expect("pending campaign");
+        let pending = release_campaign_task(&mut connection, first.proposals[0].id)
+            .expect("release")
+            .expect("pending task");
+        let job = start_code_job(&mut connection, repository.id, pending.id, SHA, "namespace")
+            .expect("pending code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("pending verification");
+        abandon_campaign(&mut connection, first.id).expect("pending abandonment");
+        assert_eq!(
+            get_task(&connection, pending.id).expect("pending").status,
+            TaskStatus::Cancelled
+        );
+        let refused = start_delivery_job(
+            &mut connection,
+            repository.id,
+            pending.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(1),
+        )
+        .expect_err("cancelled pending delivery must not start")
+        .to_string();
+        assert!(refused.contains("cancelled"), "{refused}");
+
+        let second = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![proposal("dispatched", repository.id, Vec::new())],
+            ),
+        )
+        .expect("dispatched campaign");
+        let dispatched = release_campaign_task(&mut connection, second.proposals[0].id)
+            .expect("release")
+            .expect("dispatched task");
+        let job = start_code_job(
+            &mut connection,
+            repository.id,
+            dispatched.id,
+            SHA,
+            "namespace",
+        )
+        .expect("dispatched code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("dispatched verification");
+        let job = start_delivery_job(
+            &mut connection,
+            repository.id,
+            dispatched.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(2),
+        )
+        .expect("merge job");
+        dispatch_delivery_job(&mut connection, job.id).expect("merge dispatched");
+        abandon_campaign(&mut connection, second.id).expect("dispatched abandonment");
+        assert_eq!(
+            get_task(&connection, dispatched.id)
+                .expect("dispatched")
+                .status,
+            TaskStatus::Checked,
+            "an already dispatched merge cannot be withdrawn"
+        );
+        assert!(
+            super::delivery_merge_dispatched(&connection, dispatched.id)
+                .expect("merge dispatch fact")
         );
     }
 
