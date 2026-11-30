@@ -2,11 +2,13 @@ use std::env;
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const USINE: &str = env!("CARGO_BIN_EXE_usine");
@@ -500,6 +502,21 @@ impl Daemon {
     fn stop(mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    fn shutdown(mut self) -> ExitStatus {
+        let pid = Pid::from_raw(i32::try_from(self.child.id()).expect("daemon pid"));
+        kill(pid, Signal::SIGTERM).expect("signal daemon");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().expect("inspect daemon") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                panic!("daemon did not stop:\n{}", self.log_text());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 }
 
@@ -1751,4 +1768,464 @@ fn propagates_bundle_export_failure_before_launching_a_vm() {
         "the temporary export ref must be removed after a bundle failure"
     );
     daemon.stop();
+}
+
+fn wait_for_run_count(fake: &Fake, count: usize, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let runs = fake
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("run "))
+            .count();
+        if runs >= count {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "only {runs} of {count} VM runs started:\n{}",
+                fake.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn automatically_drains_tasks_serially_across_linked_worktrees() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("overlap");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    let linked = temporary.path().join("linked");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+    git(
+        &repository_path,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().expect("linked path"),
+            "HEAD",
+        ],
+    );
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let linked_repository = register(&state, &linked);
+    assert_eq!(repository["id"], linked_repository["id"]);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let tasks = (0..3)
+        .map(|index| {
+            admit(
+                &state,
+                repository_id,
+                &base_sha,
+                &[&format!("task {index}")],
+            )
+        })
+        .collect::<Vec<_>>();
+
+    for task in &tasks {
+        wait_for_task_status(&state, task, "checked", Duration::from_secs(20));
+    }
+    for index in 1..=3 {
+        let job = job_get(&state, &json!({ "id": index }));
+        assert_eq!(job["status"], "succeeded", "{job}");
+    }
+    assert!(
+        !fake.log_text().contains("overlapping implementer runs"),
+        "{}",
+        fake.log_text()
+    );
+    daemon.stop();
+}
+
+#[test]
+fn automatically_runs_independent_repositories_concurrently() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("concurrent");
+    let state = state_path(&temporary, "state");
+    let first_path = temporary.path().join("first");
+    let second_path = temporary.path().join("second");
+    init_repository(&first_path);
+    init_repository(&second_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let first_repository = register(&state, &first_path);
+    let second_repository = register(&state, &second_path);
+    let first_repository_id = first_repository["id"].as_i64().expect("repository id");
+    let second_repository_id = second_repository["id"].as_i64().expect("repository id");
+    configure(&state, first_repository_id, "true", &[], 60);
+    configure(&state, second_repository_id, "true", &[], 60);
+    let first = admit(
+        &state,
+        first_repository_id,
+        &head_sha(&first_path),
+        &["first"],
+    );
+    let second = admit(
+        &state,
+        second_repository_id,
+        &head_sha(&second_path),
+        &["second"],
+    );
+
+    let first = wait_for_task_status(&state, &first, "checked", Duration::from_secs(20));
+    let second = wait_for_task_status(&state, &second, "checked", Duration::from_secs(20));
+    assert_eq!(first["status"], "checked");
+    assert_eq!(second["status"], "checked");
+    daemon.stop();
+}
+
+#[test]
+fn preflight_failure_does_not_block_later_queued_tasks() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("commit");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let rejected = admit(
+        &state,
+        repository_id,
+        "0123456789abcdef0123456789abcdef01234567",
+        &["rejected"],
+    );
+    let accepted = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["accepted"],
+    );
+
+    let rejected = wait_for_task_status(&state, &rejected, "failed", Duration::from_secs(10));
+    assert!(
+        rejected["failure"]
+            .as_str()
+            .expect("failure")
+            .contains("is not a commit"),
+        "{rejected}"
+    );
+    let accepted = wait_for_task_status(&state, &accepted, "checked", Duration::from_secs(10));
+    assert_eq!(accepted["status"], "checked");
+    let job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(job["task_id"], accepted["id"]);
+    assert_eq!(job["status"], "succeeded");
+    daemon.stop();
+}
+
+#[test]
+fn cancels_active_implementation_and_advances_the_queue() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let first = admit(&state, repository_id, &base_sha, &["first"]);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+
+    let queued = admit(&state, repository_id, &base_sha, &["queued"]);
+    let queued_id = queued["id"].as_i64().expect("task id").to_string();
+    assert_eq!(
+        run_json(&state, &["task", "cancel", &queued_id])["status"],
+        "cancelled"
+    );
+
+    let first_id = first["id"].as_i64().expect("task id").to_string();
+    let cancelled = run_json(&state, &["task", "cancel", &first_id]);
+    assert_eq!(cancelled["status"], "cancelled");
+    let job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(job["status"], "cancelled", "{job}");
+    assert_eq!(job["cleanup_pending"], false, "{job}");
+    assert_eq!(job["task_id"], first["id"]);
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    assert_eq!(
+        fake.calls(),
+        vec![format!("run {implementer}"), format!("rm {implementer}"),],
+        "cancellation must stop and remove only the active implementer VM"
+    );
+    assert!(
+        !fake.log_text().contains(&format!("run {verifier}")),
+        "verification must not start after cancellation"
+    );
+    assert!(failure(&state, &["job", "get", "2"]).contains("does not exist"));
+
+    fake.scenario("commit");
+    let next = admit(&state, repository_id, &base_sha, &["next"]);
+    let next = wait_for_task_status(&state, &next, "checked", Duration::from_secs(10));
+    assert_eq!(next["status"], "checked");
+    assert_eq!(
+        task_get(&state, &queued)["status"],
+        "cancelled",
+        "a queued cancellation must stay terminal"
+    );
+    daemon.stop();
+}
+
+#[test]
+fn cancels_active_verification_and_advances_the_queue() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold_verify");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let first = admit(&state, repository_id, &base_sha, &["first"]);
+    wait_for_file(
+        &fake.data.join("verify-hold-started"),
+        Duration::from_secs(10),
+    );
+
+    let first_id = first["id"].as_i64().expect("task id").to_string();
+    let cancelled = run_json(&state, &["task", "cancel", &first_id]);
+    assert_eq!(cancelled["status"], "cancelled");
+    let job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(job["status"], "cancelled", "{job}");
+    assert_eq!(job["checks"].as_array().expect("checks").len(), 0);
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    assert_eq!(
+        fake.calls(),
+        vec![
+            format!("run {implementer}"),
+            format!("rm {implementer}"),
+            format!("run {verifier}"),
+            format!("rm {verifier}"),
+        ],
+        "cancellation must stop and remove the active verifier VM"
+    );
+
+    fake.scenario("commit");
+    let next = admit(&state, repository_id, &base_sha, &["next"]);
+    wait_for_task_status(&state, &next, "checked", Duration::from_secs(10));
+    daemon.stop();
+}
+
+#[test]
+fn cleanup_failure_halts_subsequent_runs_on_the_repository() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold_cleanup_fails");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let first = admit(&state, repository_id, &base_sha, &["first"]);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+
+    let first_id = first["id"].as_i64().expect("task id").to_string();
+    assert_eq!(
+        run_json(&state, &["task", "cancel", &first_id])["status"],
+        "cancelled"
+    );
+    let job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(job["status"], "cancelled", "{job}");
+    assert_eq!(
+        job["cleanup_pending"], true,
+        "a failed removal must stay durable: {job}"
+    );
+
+    fake.scenario("commit");
+    let blocked = admit(&state, repository_id, &base_sha, &["blocked"]);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        task_get(&state, &blocked)["status"],
+        "admitted",
+        "an uncleaned VM must halt later work on that repository"
+    );
+    assert!(failure(&state, &["job", "get", "2"]).contains("does not exist"));
+    daemon.stop();
+}
+
+#[test]
+fn graceful_shutdown_interrupts_active_work_and_resumes_after_restart() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", &[], 60);
+    let task = admit(&state, repository_id, &base_sha, &["resume"]);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    let job = job_get(&state, &json!({ "id": 1 }));
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+
+    assert!(
+        daemon.shutdown().success(),
+        "SIGTERM must finish interruption cleanup"
+    );
+    assert_eq!(
+        fake.calls(),
+        vec![format!("run {implementer}"), format!("rm {implementer}"),]
+    );
+
+    fs::remove_file(fake.data.join("hold-started")).expect("clear hold marker");
+    let daemon = Daemon::start(&state, &fake);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    let first_job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(first_job["status"], "interrupted", "{first_job}");
+    assert_eq!(first_job["cleanup_pending"], false, "{first_job}");
+    assert_eq!(
+        task_get(&state, &task)["status"],
+        "admitted",
+        "the interrupted Task must be retried after restart"
+    );
+
+    fs::write(fake.data.join("release"), b"").expect("release resumed run");
+    let checked = wait_for_task_status(&state, &task, "checked", Duration::from_secs(10));
+    assert_eq!(checked["status"], "checked");
+    let first_job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(first_job["status"], "interrupted");
+    let resumed = job_get(&state, &json!({ "id": 2 }));
+    assert_eq!(resumed["status"], "succeeded");
+    daemon.stop();
+}
+
+#[test]
+fn restart_recovery_removes_only_its_recorded_vms_and_resumes_work() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let first_state = state_path(&temporary, "state-first");
+    let second_state = state_path(&temporary, "state-second");
+    let first_path = temporary.path().join("first");
+    let second_path = temporary.path().join("second");
+    init_repository(&first_path);
+    init_repository(&second_path);
+    let first_sha = head_sha(&first_path);
+    let second_sha = head_sha(&second_path);
+
+    let first_daemon = Daemon::start(&first_state, &fake);
+    let first_repository = register(&first_state, &first_path);
+    let first_repository_id = first_repository["id"].as_i64().expect("repository id");
+    configure(&first_state, first_repository_id, "true", &[], 60);
+    let first_task = admit(&first_state, first_repository_id, &first_sha, &["first"]);
+
+    let second_daemon = Daemon::start(&second_state, &fake);
+    let second_repository = register(&second_state, &second_path);
+    let second_repository_id = second_repository["id"].as_i64().expect("repository id");
+    configure(&second_state, second_repository_id, "true", &[], 60);
+    let second_task = admit(
+        &second_state,
+        second_repository_id,
+        &second_sha,
+        &["second"],
+    );
+
+    wait_for_run_count(&fake, 2, Duration::from_secs(10));
+    let first_job = job_get(&first_state, &json!({ "id": 1 }));
+    let second_job = job_get(&second_state, &json!({ "id": 1 }));
+    let first_implementer = first_job["implementer_vm"]
+        .as_str()
+        .expect("implementer VM");
+    let first_verifier = first_job["verifier_vm"].as_str().expect("verifier VM");
+    let second_implementer = second_job["implementer_vm"]
+        .as_str()
+        .expect("implementer VM");
+    let second_verifier = second_job["verifier_vm"].as_str().expect("verifier VM");
+    assert_ne!(first_implementer, second_implementer);
+
+    first_daemon.stop();
+    second_daemon.stop();
+    fs::write(fake.data.join("release"), b"").expect("release interrupted runs");
+    fake.scenario("commit");
+
+    let first_daemon = Daemon::start(&first_state, &fake);
+    let first_task = wait_for_task_status(
+        &first_state,
+        &first_task,
+        "checked",
+        Duration::from_secs(10),
+    );
+    assert_eq!(first_task["status"], "checked");
+    assert_eq!(
+        job_get(&first_state, &json!({ "id": 1 }))["status"],
+        "interrupted"
+    );
+    let removed = fake
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("rm "))
+        .collect::<Vec<_>>();
+    assert!(
+        removed.contains(&format!("rm {first_implementer}")),
+        "{removed:?}"
+    );
+    assert!(
+        removed.contains(&format!("rm {first_verifier}")),
+        "{removed:?}"
+    );
+    assert!(
+        !removed.contains(&format!("rm {second_implementer}")),
+        "another state directory's VM must not be removed: {removed:?}"
+    );
+    assert!(
+        !removed.contains(&format!("rm {second_verifier}")),
+        "another state directory's VM must not be removed: {removed:?}"
+    );
+
+    let second_daemon = Daemon::start(&second_state, &fake);
+    let second_task = wait_for_task_status(
+        &second_state,
+        &second_task,
+        "checked",
+        Duration::from_secs(10),
+    );
+    assert_eq!(second_task["status"], "checked");
+    assert_eq!(
+        job_get(&second_state, &json!({ "id": 1 }))["status"],
+        "interrupted"
+    );
+    let removed = fake
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("rm "))
+        .collect::<Vec<_>>();
+    assert!(
+        removed.contains(&format!("rm {second_implementer}")),
+        "{removed:?}"
+    );
+    assert!(
+        removed.contains(&format!("rm {second_verifier}")),
+        "{removed:?}"
+    );
+
+    first_daemon.stop();
+    second_daemon.stop();
 }
