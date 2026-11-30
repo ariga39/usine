@@ -20,19 +20,15 @@ pub struct DeliveryRuntime {
 
 impl DeliveryRuntime {
     pub fn new(engine: Arc<Engine>) -> Result<Self> {
-        let push_base = std::env::var("USINE_GITHUB_PUSH_BASE")
-            .ok()
-            .map(|value| value.trim().trim_end_matches('/').to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "https://github.com".to_owned());
         Ok(Self {
             engine,
             client: GitHubClient::from_environment()?,
-            push_base,
+            push_base: "https://github.com".to_owned(),
         })
     }
 
-    pub fn with_client(engine: Arc<Engine>, client: GitHubClient, push_base: String) -> Self {
+    #[cfg(test)]
+    fn with_client(engine: Arc<Engine>, client: GitHubClient, push_base: String) -> Self {
         Self {
             engine,
             client: Some(client),
@@ -163,17 +159,34 @@ impl DeliveryRuntime {
             .await?
         {
             Some(pull) => pull,
-            None => {
-                client
-                    .create_pull_request(
-                        &settings.owner,
-                        &settings.name,
-                        &branch,
-                        &settings.base_branch,
-                        &format!("Usine task {}", task.id),
-                    )
-                    .await?
-            }
+            None => match client
+                .create_pull_request(
+                    &settings.owner,
+                    &settings.name,
+                    &branch,
+                    &settings.base_branch,
+                    &format!("Usine task {}", task.id),
+                )
+                .await
+            {
+                Ok(pull) => pull,
+                Err(error) => {
+                    // A concurrent retry may have created the pull request
+                    // between our listing and creation; converge on it.
+                    match client
+                        .find_open_pull_request(
+                            &settings.owner,
+                            &settings.name,
+                            &branch,
+                            &settings.base_branch,
+                        )
+                        .await?
+                    {
+                        Some(pull) => pull,
+                        None => return Err(error),
+                    }
+                }
+            },
         };
         self.record_pull_request(task.id, pull)
     }
@@ -490,4 +503,479 @@ fn truncate(value: String) -> String {
         end -= 1;
     }
     format!("{}…", &value[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::{get, put};
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    use super::DeliveryRuntime;
+    use crate::codejob::{Engine, RunControl};
+    use crate::github::GitHubClient;
+    use crate::store::{
+        self, CodeJobStatus, DeliverySettings, TaskAuthorization, TaskStatus, admit_task,
+        finish_code_job, record_code_job_candidate, register_repository, start_code_job,
+    };
+
+    #[derive(Clone)]
+    struct FakeGitHub {
+        base: Arc<Mutex<String>>,
+        head_sha: Arc<Mutex<String>>,
+        pulls: Arc<Mutex<Vec<Value>>>,
+        reviews: Arc<Mutex<Vec<Value>>>,
+        checks: Arc<Mutex<Vec<Value>>>,
+        creates: Arc<AtomicUsize>,
+        merges: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn list_pulls(State(state): State<FakeGitHub>) -> Json<Value> {
+        Json(Value::Array(state.pulls.lock().expect("pulls").clone()))
+    }
+
+    async fn list_reviews(State(state): State<FakeGitHub>) -> Json<Value> {
+        Json(Value::Array(state.reviews.lock().expect("reviews").clone()))
+    }
+
+    async fn list_checks(State(state): State<FakeGitHub>) -> Json<Value> {
+        Json(json!({
+            "check_runs": state.checks.lock().expect("checks").clone(),
+        }))
+    }
+
+    async fn create_pull(
+        State(state): State<FakeGitHub>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        state.creates.fetch_add(1, Ordering::SeqCst);
+        let pull = json!({
+            "number": 1,
+            "html_url": format!("{}/pull/1", state.base.lock().expect("base")),
+            "state": "open",
+            "head": {
+                "sha": state.head_sha.lock().expect("head").clone(),
+                "ref": body["head"].as_str().unwrap_or("usine/task-1"),
+            },
+            "base": {
+                "sha": state.head_sha.lock().expect("head").clone(),
+                "ref": body["base"].as_str().unwrap_or("main"),
+            },
+        });
+        *state.pulls.lock().expect("pulls") = vec![pull.clone()];
+        (StatusCode::CREATED, Json(pull))
+    }
+
+    async fn get_pull(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
+        match state.pulls.lock().expect("pulls").first().cloned() {
+            Some(pull) => (StatusCode::OK, Json(pull)),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "message": "not found" })),
+            ),
+        }
+    }
+
+    async fn merge_pull(
+        State(state): State<FakeGitHub>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        state.merges.lock().expect("merges").push(body);
+        (StatusCode::OK, Json(json!({ "merged": true })))
+    }
+
+    fn git(path: &Path, arguments: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(arguments)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {arguments:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn init_repository(path: &Path) -> (String, String) {
+        std::fs::create_dir_all(path).expect("repository directory");
+        git(path, &["init", "-q", "-b", "main"]);
+        std::fs::write(path.join("README.md"), "base\n").expect("file");
+        git(path, &["add", "."]);
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        );
+        let base = git(path, &["rev-parse", "HEAD"]);
+        std::fs::write(path.join("README.md"), "candidate\n").expect("file");
+        git(path, &["add", "."]);
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "candidate",
+            ],
+        );
+        let candidate = git(path, &["rev-parse", "HEAD"]);
+        (base, candidate)
+    }
+
+    struct Fixture {
+        _temporary: TempDir,
+        remote: Arc<Mutex<Vec<Value>>>,
+        reviews: Arc<Mutex<Vec<Value>>>,
+        checks: Arc<Mutex<Vec<Value>>>,
+        creates: Arc<AtomicUsize>,
+        merges: Arc<Mutex<Vec<Value>>>,
+        runtime: DeliveryRuntime,
+        task_id: i64,
+        candidate: String,
+        remote_path: PathBuf,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Fixture {
+        async fn new(merge: bool) -> Self {
+            let temporary = TempDir::new().expect("temp");
+            let repository_path = temporary.path().join("repository");
+            let (base, candidate) = init_repository(&repository_path);
+            let common_dir = std::fs::canonicalize(repository_path.join(".git"))
+                .expect("common dir")
+                .to_str()
+                .expect("utf8")
+                .to_owned();
+
+            let state_dir = temporary.path().join("state");
+            std::fs::create_dir_all(&state_dir).expect("state");
+            let mut connection = store::open(&state_dir).expect("database");
+            let repository = register_repository(&mut connection, &common_dir).expect("repository");
+            store::set_repository_configuration(
+                &mut connection,
+                repository.id,
+                &store::RepositoryConfiguration {
+                    image: "image".to_owned(),
+                    max_duration_seconds: 60,
+                    project_check: store::ProjectCheck {
+                        command: "true".to_owned(),
+                        timeout_ms: 1000,
+                    },
+                    acceptance_checks: Vec::new(),
+                },
+            )
+            .expect("configuration");
+            store::set_delivery_settings(
+                &mut connection,
+                repository.id,
+                &DeliverySettings {
+                    owner: "o".to_owned(),
+                    name: "r".to_owned(),
+                    base_branch: "main".to_owned(),
+                    trusted_reviewers: vec!["compte-rendu".to_owned()],
+                    checks: vec!["compte-rendu".to_owned()],
+                },
+            )
+            .expect("settings");
+            assert_eq!(base.len(), 40);
+            let task = admit_task(
+                &mut connection,
+                repository.id,
+                &base,
+                Vec::new(),
+                TaskAuthorization { merge },
+            )
+            .expect("task");
+            let job = start_code_job(
+                &mut connection,
+                repository.id,
+                task.id,
+                &base,
+                "test-namespace",
+            )
+            .expect("job");
+            record_code_job_candidate(&mut connection, job.id, &candidate).expect("candidate");
+            finish_code_job(
+                &mut connection,
+                job.id,
+                CodeJobStatus::Succeeded,
+                Some(&candidate),
+                &[],
+                None,
+                false,
+            )
+            .expect("finish");
+
+            let remote_path = temporary.path().join("remote");
+            std::fs::create_dir_all(remote_path.join("o")).expect("remote");
+            let bare = remote_path.join("o/r.git");
+            std::fs::create_dir_all(&bare).expect("bare");
+            git(&bare, &["init", "-q", "--bare"]);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+            let address = listener.local_addr().expect("address");
+            let base_url = format!("http://{address}");
+            let fake = FakeGitHub {
+                base: Arc::new(Mutex::new(base_url.clone())),
+                head_sha: Arc::new(Mutex::new(candidate.clone())),
+                pulls: Arc::new(Mutex::new(Vec::new())),
+                reviews: Arc::new(Mutex::new(Vec::new())),
+                checks: Arc::new(Mutex::new(Vec::new())),
+                creates: Arc::new(AtomicUsize::new(0)),
+                merges: Arc::new(Mutex::new(Vec::new())),
+            };
+            let router = Router::new()
+                .route("/repos/o/r/pulls", get(list_pulls).post(create_pull))
+                .route("/repos/o/r/pulls/1", get(get_pull))
+                .route("/repos/o/r/pulls/1/reviews", get(list_reviews))
+                .route("/repos/o/r/commits/{sha}/check-runs", get(list_checks))
+                .route("/repos/o/r/pulls/1/merge", put(merge_pull))
+                .with_state(fake.clone());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router).await.expect("stub server");
+            });
+
+            let engine = Arc::new(
+                Engine::new(
+                    state_dir,
+                    Arc::new(Mutex::new(connection)),
+                    "msb".to_owned(),
+                )
+                .expect("engine"),
+            );
+            let client = GitHubClient::new(base_url, "test-token".to_owned()).expect("client");
+            let runtime = DeliveryRuntime::with_client(
+                engine,
+                client,
+                remote_path.to_str().expect("utf8").to_owned(),
+            );
+            Self {
+                _temporary: temporary,
+                remote: fake.pulls,
+                reviews: fake.reviews,
+                checks: fake.checks,
+                creates: fake.creates,
+                merges: fake.merges,
+                runtime,
+                task_id: task.id,
+                candidate,
+                remote_path: bare,
+                server,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn observes_a_pending_review_until_it_is_submitted() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        *fixture.reviews.lock().expect("reviews") = vec![json!({
+            "id": 1,
+            "commit_id": fixture.candidate,
+            "state": "PENDING",
+            "body": null,
+            "user": { "login": "compte-rendu" },
+        })];
+        *fixture.checks.lock().expect("checks") = vec![json!({
+            "id": 10,
+            "name": "compte-rendu",
+            "status": "completed",
+            "conclusion": "success",
+        })];
+
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe pending");
+        let decision = fixture.decision();
+        assert_eq!(decision, crate::reconcile::Decision::Idle);
+
+        *fixture.reviews.lock().expect("reviews") = vec![json!({
+            "id": 1,
+            "commit_id": fixture.candidate,
+            "state": "APPROVED",
+            "body": "cleared",
+            "user": { "login": "compte-rendu" },
+        })];
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe approved");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::FinishReviewedPr {
+                task_id: fixture.task_id,
+                expected_sha: fixture.candidate.clone(),
+            }
+        );
+    }
+
+    impl Fixture {
+        fn decision(&self) -> crate::reconcile::Decision {
+            let snapshot = self
+                .runtime
+                .engine
+                .with(|connection| store::reconciliation_snapshots(connection))
+                .expect("snapshots")
+                .into_iter()
+                .find(|snapshot| snapshot.repository_id == 1)
+                .expect("repository snapshot");
+            crate::reconcile::decide(&snapshot)
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_reuses_the_open_pull_request_on_retry() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("first publish");
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("retry publish");
+        assert_eq!(fixture.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
+        let branch = git(
+            &fixture.remote_path,
+            &["rev-parse", "refs/heads/usine/task-1"],
+        );
+        assert_eq!(branch, fixture.candidate);
+    }
+
+    #[tokio::test]
+    async fn merge_sends_the_expected_sha_and_finishes_merged() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("merge");
+        let merges = fixture.merges.lock().expect("merges");
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0]["sha"], fixture.candidate);
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn reviewed_pr_requires_a_matching_live_head() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture
+            .runtime
+            .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("reviewed");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::ReviewedPr);
+        assert!(fixture.merges.lock().expect("merges").is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_head_divergence_fails_closed_before_merge() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["head"]["sha"] = json!("3333333333333333333333333333333333333333");
+        }
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("head mismatch");
+        assert!(fixture.merges.lock().expect("merges").is_empty());
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn live_base_branch_mismatch_fails_closed() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["base"]["ref"] = json!("release");
+        }
+        let error = fixture
+            .runtime
+            .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect_err("base mismatch");
+        assert!(error.to_string().contains("base"));
+    }
 }

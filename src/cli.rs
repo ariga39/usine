@@ -24,6 +24,9 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run the single daemon for the state directory.
+    ///
+    /// GitHub delivery credentials are read from USINE_GITHUB_TOKEN and stay
+    /// inside this host process for REST calls and host `git push`.
     Daemon,
     /// Register, configure, and inspect local Git repositories.
     Repository {

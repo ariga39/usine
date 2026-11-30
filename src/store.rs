@@ -224,22 +224,6 @@ impl DeliverySettings {
         }
         Ok(())
     }
-
-    pub fn remote_url(&self) -> String {
-        remote_url_from(&github_push_base(), &self.owner, &self.name)
-    }
-}
-
-fn github_push_base() -> String {
-    std::env::var("USINE_GITHUB_PUSH_BASE")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| value.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| "https://github.com".to_owned())
-}
-
-fn remote_url_from(base: &str, owner: &str, name: &str) -> String {
-    format!("{base}/{owner}/{name}.git")
 }
 
 /// One repository-owned command that must pass before acceptance checks run.
@@ -1279,18 +1263,14 @@ pub fn upsert_check(connection: &mut Connection, task_id: i64, check: &CheckFact
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryObservation {
     pub task_id: i64,
-    pub repository_id: i64,
-    pub common_dir: String,
     pub settings: DeliverySettings,
     pub pr_number: i64,
-    pub known_head_sha: String,
 }
 
 pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObservation>> {
     let mut statement = connection.prepare(
-        "SELECT t.id, t.repository_id, r.common_dir, p.number, p.head_sha \
+        "SELECT t.id, t.repository_id, p.number \
          FROM tasks t \
-         JOIN repositories r ON r.id = t.repository_id \
          JOIN repository_delivery d ON d.repository_id = t.repository_id \
          JOIN pull_requests p ON p.task_id = t.id \
          WHERE t.status = ?1 ORDER BY t.id",
@@ -1300,25 +1280,20 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
+                row.get::<_, i64>(2)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let mut observations = Vec::with_capacity(rows.len());
-    for (task_id, repository_id, common_dir, pr_number, known_head_sha) in rows {
+    for (task_id, repository_id, pr_number) in rows {
         let Some(settings) = get_delivery_settings(connection, repository_id)? else {
             continue;
         };
         observations.push(DeliveryObservation {
             task_id,
-            repository_id,
-            common_dir,
             settings,
             pr_number,
-            known_head_sha,
         });
     }
     Ok(observations)
@@ -1710,8 +1685,63 @@ fn delivery_job_row(row: &Row<'_>) -> rusqlite::Result<StoredDeliveryJob> {
     })
 }
 
+struct StoredCodeJob {
+    id: i64,
+    repository_id: i64,
+    task_id: i64,
+    status: String,
+    source_sha: String,
+    candidate_sha: Option<String>,
+    implementer_vm: String,
+    verifier_vm: String,
+    checks: String,
+    failure: Option<String>,
+    cleanup_pending: bool,
+    created_at_ms: i64,
+    finished_at_ms: Option<i64>,
+}
+
+impl StoredCodeJob {
+    fn into_job(self) -> Result<CodeJob> {
+        Ok(CodeJob {
+            id: self.id,
+            repository_id: self.repository_id,
+            task_id: self.task_id,
+            status: CodeJobStatus::parse(&self.status)?,
+            source_sha: self.source_sha,
+            candidate_sha: self.candidate_sha,
+            implementer_vm: self.implementer_vm,
+            verifier_vm: self.verifier_vm,
+            checks: serde_json::from_str(&self.checks)?,
+            failure: self.failure,
+            cleanup_pending: self.cleanup_pending,
+            created_at_ms: self.created_at_ms,
+            finished_at_ms: self.finished_at_ms,
+        })
+    }
+}
+
+fn stored_code_job_row(row: &Row<'_>) -> rusqlite::Result<StoredCodeJob> {
+    Ok(StoredCodeJob {
+        id: row.get(0)?,
+        repository_id: row.get(1)?,
+        task_id: row.get(2)?,
+        status: row.get(3)?,
+        source_sha: row.get(4)?,
+        candidate_sha: row.get(5)?,
+        implementer_vm: row.get(6)?,
+        verifier_vm: row.get(7)?,
+        checks: row.get(8)?,
+        failure: row.get(9)?,
+        cleanup_pending: row.get(10)?,
+        created_at_ms: row.get(11)?,
+        finished_at_ms: row.get(12)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use tempfile::TempDir;
 
     use super::{
@@ -1817,58 +1847,4 @@ mod tests {
         .expect_err("blank owner");
         assert!(matches!(error, crate::error::Error::Invalid(_)));
     }
-}
-
-struct StoredCodeJob {
-    id: i64,
-    repository_id: i64,
-    task_id: i64,
-    status: String,
-    source_sha: String,
-    candidate_sha: Option<String>,
-    implementer_vm: String,
-    verifier_vm: String,
-    checks: String,
-    failure: Option<String>,
-    cleanup_pending: bool,
-    created_at_ms: i64,
-    finished_at_ms: Option<i64>,
-}
-
-impl StoredCodeJob {
-    fn into_job(self) -> Result<CodeJob> {
-        Ok(CodeJob {
-            id: self.id,
-            repository_id: self.repository_id,
-            task_id: self.task_id,
-            status: CodeJobStatus::parse(&self.status)?,
-            source_sha: self.source_sha,
-            candidate_sha: self.candidate_sha,
-            implementer_vm: self.implementer_vm,
-            verifier_vm: self.verifier_vm,
-            checks: serde_json::from_str(&self.checks)?,
-            failure: self.failure,
-            cleanup_pending: self.cleanup_pending,
-            created_at_ms: self.created_at_ms,
-            finished_at_ms: self.finished_at_ms,
-        })
-    }
-}
-
-fn stored_code_job_row(row: &Row<'_>) -> rusqlite::Result<StoredCodeJob> {
-    Ok(StoredCodeJob {
-        id: row.get(0)?,
-        repository_id: row.get(1)?,
-        task_id: row.get(2)?,
-        status: row.get(3)?,
-        source_sha: row.get(4)?,
-        candidate_sha: row.get(5)?,
-        implementer_vm: row.get(6)?,
-        verifier_vm: row.get(7)?,
-        checks: row.get(8)?,
-        failure: row.get(9)?,
-        cleanup_pending: row.get(10)?,
-        created_at_ms: row.get(11)?,
-        finished_at_ms: row.get(12)?,
-    })
 }

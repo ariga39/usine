@@ -14,6 +14,8 @@ pub enum Decision {
     StartPublishJob { task_id: i64, expected_sha: String },
     /// Finish without merging once the exact PR head is still cleared.
     FinishReviewedPr { task_id: i64, expected_sha: String },
+    /// Confirm a pull request already merged by Usine's expected-SHA MergeJob.
+    ConfirmMerged { task_id: i64 },
     /// Merge the exact checked head with the expected SHA.
     StartMergeJob {
         task_id: i64,
@@ -70,15 +72,6 @@ fn decide_delivery(settings: &DeliverySettings, snapshot: &DeliveryTaskSnapshot)
             expected_sha: candidate_sha,
         };
     };
-    if pr.state != "open" {
-        return Decision::FailTask {
-            task_id,
-            failure: format!(
-                "pull request #{} is {} and cannot be delivered",
-                pr.number, pr.state
-            ),
-        };
-    }
     if pr.head_ref != branch {
         return Decision::FailTask {
             task_id,
@@ -94,6 +87,27 @@ fn decide_delivery(settings: &DeliverySettings, snapshot: &DeliveryTaskSnapshot)
             failure: format!(
                 "pull request #{} base branch {} does not match configured {}",
                 pr.number, pr.base_branch, settings.base_branch
+            ),
+        };
+    }
+    if pr.state == "merged" {
+        if task.authorization.merge && pr.head_sha == candidate_sha {
+            return Decision::ConfirmMerged { task_id };
+        }
+        return Decision::FailTask {
+            task_id,
+            failure: format!(
+                "pull request #{} was merged without matching authorized delivery",
+                pr.number
+            ),
+        };
+    }
+    if pr.state != "open" {
+        return Decision::FailTask {
+            task_id,
+            failure: format!(
+                "pull request #{} is {} and cannot be delivered",
+                pr.number, pr.state
             ),
         };
     }
@@ -174,7 +188,7 @@ pub fn review_verdict<'a>(
     reviews: impl Iterator<Item = &'a ReviewFact>,
     trusted_reviewers: &[String],
 ) -> ReviewVerdict {
-    let mut by_reviewer: std::collections::HashMap<&str, Option<bool>> =
+    let mut by_reviewer: std::collections::HashMap<String, Option<bool>> =
         std::collections::HashMap::new();
     let mut ordered = reviews.collect::<Vec<_>>();
     ordered.sort_by_key(|review| review.review_id);
@@ -185,15 +199,16 @@ pub fn review_verdict<'a>(
         {
             continue;
         }
+        let reviewer = review.author.to_ascii_lowercase();
         match review.state.as_str() {
             "APPROVED" => {
-                by_reviewer.insert(review.author.as_str(), Some(true));
+                by_reviewer.insert(reviewer, Some(true));
             }
             "CHANGES_REQUESTED" => {
-                by_reviewer.insert(review.author.as_str(), Some(false));
+                by_reviewer.insert(reviewer, Some(false));
             }
             "DISMISSED" => {
-                by_reviewer.insert(review.author.as_str(), None);
+                by_reviewer.insert(reviewer, None);
             }
             // A later COMMENTED review cannot shadow a prior decision.
             _ => {}
@@ -215,6 +230,7 @@ pub fn review_verdict<'a>(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::{Decision, ReviewVerdict, decide, review_verdict};
     use crate::store::{
         CheckFact, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact, QueuedTask,
@@ -488,6 +504,30 @@ mod tests {
                 pr_number: 12
             }
         );
+    }
+
+    #[test]
+    fn confirms_an_authorized_pull_request_merged_before_restart() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").task = task(true);
+        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+            state: "merged".to_owned(),
+            ..pr(CANDIDATE, "main")
+        });
+        assert_eq!(decide(&snapshot), Decision::ConfirmMerged { task_id: 7 });
+    }
+
+    #[test]
+    fn refuses_an_unauthorized_pull_request_merged_externally() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+            state: "merged".to_owned(),
+            ..pr(CANDIDATE, "main")
+        });
+        assert!(matches!(
+            decide(&snapshot),
+            Decision::FailTask { task_id: 7, .. }
+        ));
     }
 
     #[test]
