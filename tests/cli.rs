@@ -910,6 +910,165 @@ fn configures_and_updates_delivery_settings() {
 }
 
 #[test]
+fn exposes_repository_settings_and_resolves_omitted_remote_bases() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    let remote_path = temporary.path().join("remote.git");
+    init_repository(&repository_path);
+    fs::create_dir_all(&remote_path).expect("remote directory");
+    git(&remote_path, &["init", "-q", "--bare"]);
+    git(
+        &repository_path,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote_path.to_str().expect("UTF-8 remote path"),
+        ],
+    );
+    git(
+        &repository_path,
+        &["push", "-q", "origin", "HEAD:refs/heads/main"],
+    );
+    let remote_head = revision(&repository_path);
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let id = repository["id"]
+        .as_i64()
+        .expect("repository id")
+        .to_string();
+    let updated = run_json(
+        &state,
+        &[
+            "repository",
+            "update",
+            &id,
+            "--image",
+            "usine-test:latest",
+            "--max-duration-seconds",
+            "120",
+            "--project-check",
+            "true",
+            "--author-name",
+            "Usine Test",
+            "--author-email",
+            "usine@example.invalid",
+            "--owner",
+            "acme",
+            "--name",
+            "widgets",
+            "--base-branch",
+            "main",
+            "--merge-method",
+            "squash",
+            "--trusted-reviewer",
+            "compte-rendu",
+            "--check",
+            "ci",
+            "--wake-command",
+            "wake",
+        ],
+    );
+    assert_eq!(updated["image"], "usine-test:latest");
+    assert_eq!(updated["merge_method"], "squash");
+    assert_eq!(updated["author_name"], "Usine Test");
+    assert_eq!(updated["delivery"]["merge_method"], "squash");
+
+    let partial = run_json(
+        &state,
+        &["repository", "update", &id, "--max-duration-seconds", "90"],
+    );
+    assert_eq!(partial["max_duration_seconds"], 90);
+    assert_eq!(partial["image"], "usine-test:latest");
+    assert_eq!(partial["checks"], json!(["ci"]));
+    assert_eq!(partial["wake_command"], "wake");
+
+    let cleared = run_json(
+        &state,
+        &["repository", "update", &id, "--clear-wake-command"],
+    );
+    assert!(cleared["wake_command"].is_null());
+    assert_eq!(cleared["author_name"], "Usine Test");
+
+    let listed = run_json(&state, &["repository", "list"]);
+    assert_eq!(listed.as_array().expect("repositories").len(), 1);
+    assert_eq!(listed[0]["id"], repository["id"]);
+
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &id,
+            "--title",
+            "A human title",
+            "--instructions",
+            "Implement the requested behavior.",
+            "--acceptance",
+            "the behavior exists",
+            "--acceptance-check",
+            "behavior=true",
+        ],
+    );
+    assert_eq!(task["base_sha"], remote_head);
+    assert_eq!(task["title"], "A human title");
+    assert_eq!(task["instructions"], "Implement the requested behavior.");
+    assert_eq!(task["acceptance_checks"][0]["id"], "behavior");
+
+    let proposals = write_proposals(
+        temporary.path(),
+        "remote-proposals.json",
+        json!([{
+            "key": "root",
+            "repository_id": repository["id"],
+            "title": "Proposal title",
+            "instructions": "Proposal instructions",
+            "acceptance": ["done"],
+            "acceptance_checks": [{
+                "id": "proposal-check",
+                "command": "true",
+            }],
+        }]),
+    );
+    let campaign = run_json(
+        &state,
+        &[
+            "campaign",
+            "publish",
+            "--repository",
+            &id,
+            "--goal",
+            "resolve the remote target",
+            "--proposals",
+            proposals.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    assert_eq!(campaign["anchor_sha"], remote_head);
+    assert_eq!(campaign["proposals"][0]["base_sha"], remote_head);
+    assert_eq!(campaign["proposals"][0]["title"], "Proposal title");
+    assert_eq!(
+        campaign["proposals"][0]["instructions"],
+        "Proposal instructions"
+    );
+    assert_eq!(
+        campaign["proposals"][0]["acceptance_checks"][0]["id"],
+        "proposal-check"
+    );
+
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
 fn rejects_a_decision_before_the_task_awaits_one() {
     let temporary = TempDir::new().expect("temp directory");
     let state = state_directory(&temporary);
