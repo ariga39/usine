@@ -51,7 +51,10 @@ pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
     }
 }
 
-fn decide_delivery(settings: &DeliverySettings, snapshot: &DeliveryTaskSnapshot) -> Decision {
+pub(crate) fn decide_delivery(
+    settings: &DeliverySettings,
+    snapshot: &DeliveryTaskSnapshot,
+) -> Decision {
     let task = &snapshot.task;
     let task_id = task.id;
     if settings.trusted_reviewers.is_empty() {

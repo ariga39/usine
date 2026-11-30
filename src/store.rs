@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS repositories (
     common_dir TEXT NOT NULL UNIQUE
 );
 
+CREATE TABLE IF NOT EXISTS database_identity (
+    id        INTEGER PRIMARY KEY CHECK (id = 1),
+    namespace TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id            INTEGER PRIMARY KEY,
     repository_id INTEGER NOT NULL REFERENCES repositories(id),
@@ -83,6 +88,7 @@ CREATE TABLE IF NOT EXISTS delivery_jobs (
     expected_sha   TEXT NOT NULL,
     pr_number      INTEGER,
     failure        TEXT,
+    dispatched     INTEGER NOT NULL DEFAULT 0,
     created_at_ms  INTEGER NOT NULL,
     finished_at_ms INTEGER
 );
@@ -410,6 +416,7 @@ pub struct DeliveryJob {
     pub expected_sha: String,
     pub pr_number: Option<i64>,
     pub failure: Option<String>,
+    pub dispatched: bool,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
 }
@@ -552,7 +559,36 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
         "merged",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_column(
+        &connection,
+        "delivery_jobs",
+        "dispatched",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO database_identity (id, namespace) \
+             VALUES (1, lower(hex(randomblob(16))))",
+            [],
+        )
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot initialize database identity in {}: {error}",
+                path.display()
+            ))
+        })?;
     Ok(connection)
+}
+
+/// Durable identity of this SQLite database, stable across restarts.
+pub fn database_namespace(connection: &Connection) -> Result<String> {
+    connection
+        .query_row(
+            "SELECT namespace FROM database_identity WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| Error::internal(format!("cannot read database identity: {error}")))
 }
 
 /// Add a column to a database created by an earlier slice.
@@ -972,6 +1008,23 @@ pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
     if task.status == TaskStatus::Cancelled {
         return Err(Error::conflict(format!("task {id} is already cancelled")));
     }
+    let merge_dispatched: i64 = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_jobs \
+         WHERE task_id = ?1 AND kind = ?2 AND dispatched = 1 \
+           AND status IN (?3, ?4))",
+        params![
+            id,
+            DeliveryJobKind::Merge.as_str(),
+            CodeJobStatus::Running.as_str(),
+            INTERRUPTED
+        ],
+        |row| row.get(0),
+    )?;
+    if merge_dispatched != 0 {
+        return Err(Error::conflict(format!(
+            "task {id} has already dispatched a merge and cannot be cancelled"
+        )));
+    }
     if !matches!(task.status, TaskStatus::Admitted)
         && !(task.status == TaskStatus::Checked && task.delivery_pending)
     {
@@ -1043,7 +1096,21 @@ pub fn mark_task_reviewed_pr(connection: &mut Connection, id: i64) -> Result<Tas
 
 /// Record a successful expected-SHA merge.
 pub fn mark_task_merged(connection: &mut Connection, id: i64) -> Result<Task> {
-    finish_task_status(connection, id, TaskStatus::Merged)
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, id)?;
+    if !matches!(task.status, TaskStatus::Checked | TaskStatus::Cancelled) {
+        return Err(Error::conflict(format!(
+            "task {id} is {} and cannot record a merge",
+            task.status.as_str()
+        )));
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, delivery_pending = 0, failure = NULL WHERE id = ?2",
+        params![TaskStatus::Merged.as_str(), id],
+    )?;
+    let task = get_task(&transaction, id)?;
+    transaction.commit()?;
+    Ok(task)
 }
 
 fn finish_task_status(connection: &mut Connection, id: i64, status: TaskStatus) -> Result<Task> {
@@ -1125,6 +1192,60 @@ fn map_delivery_job_error(error: rusqlite::Error, repository_id: i64) -> Error {
     }
 }
 
+/// Durably record that a MergeJob is about to call the GitHub merge API.
+///
+/// The transaction refuses to dispatch after cancellation, so cancellation and
+/// dispatch cannot both win.
+pub fn dispatch_delivery_job(connection: &mut Connection, job_id: i64) -> Result<DeliveryJob> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = get_delivery_job(&transaction, job_id)?;
+    if job.status != CodeJobStatus::Running || job.kind != DeliveryJobKind::Merge {
+        return Err(Error::conflict(format!(
+            "delivery job {job_id} cannot be dispatched"
+        )));
+    }
+    let task = get_task(&transaction, job.task_id)?;
+    if task.status != TaskStatus::Checked || !task.delivery_pending {
+        return Err(Error::conflict(format!(
+            "task {} is not awaiting merge dispatch",
+            job.task_id
+        )));
+    }
+    transaction.execute(
+        "UPDATE delivery_jobs SET dispatched = 1 WHERE id = ?1",
+        [job_id],
+    )?;
+    let job = get_delivery_job(&transaction, job_id)?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+/// Clear every dispatched flag for a Task once its merge outcome is verified.
+pub fn clear_task_dispatches(connection: &mut Connection, task_id: i64) -> Result<()> {
+    connection.execute(
+        "UPDATE delivery_jobs SET dispatched = 0 WHERE task_id = ?1",
+        [task_id],
+    )?;
+    Ok(())
+}
+
+/// Whether this Task has a dispatched merge whose outcome is still unknown.
+pub fn delivery_merge_dispatched(connection: &Connection, task_id: i64) -> Result<bool> {
+    let dispatched: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_jobs \
+         WHERE task_id = ?1 AND kind = ?2 AND dispatched = 1 \
+           AND status IN (?3, ?4))",
+        params![
+            task_id,
+            DeliveryJobKind::Merge.as_str(),
+            CodeJobStatus::Running.as_str(),
+            INTERRUPTED
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(dispatched != 0)
+}
+
 pub fn finish_delivery_job(
     connection: &mut Connection,
     job_id: i64,
@@ -1143,7 +1264,10 @@ pub fn finish_delivery_job(
         )));
     }
     let task = get_task(&transaction, job.task_id)?;
-    let status = if task.status == TaskStatus::Cancelled && status == CodeJobStatus::Succeeded {
+    let status = if job.kind == DeliveryJobKind::Publish
+        && task.status == TaskStatus::Cancelled
+        && status == CodeJobStatus::Succeeded
+    {
         CodeJobStatus::Cancelled
     } else {
         status
@@ -1161,7 +1285,7 @@ pub fn get_delivery_job(connection: &Connection, id: i64) -> Result<DeliveryJob>
     let stored = connection
         .query_row(
             "SELECT id, repository_id, task_id, kind, status, expected_sha, pr_number, failure, \
-                    created_at_ms, finished_at_ms \
+                    dispatched, created_at_ms, finished_at_ms \
              FROM delivery_jobs WHERE id = ?1",
             [id],
             delivery_job_row,
@@ -1169,6 +1293,34 @@ pub fn get_delivery_job(connection: &Connection, id: i64) -> Result<DeliveryJob>
         .optional()?
         .ok_or_else(|| Error::not_found(format!("delivery job {id} does not exist")))?;
     stored.into_job()
+}
+
+/// Settle a MergeJob that was interrupted while its GitHub outcome was unknown.
+pub fn settle_interrupted_merge(
+    connection: &mut Connection,
+    job_id: i64,
+    status: CodeJobStatus,
+    failure: Option<&str>,
+) -> Result<()> {
+    if !matches!(status, CodeJobStatus::Succeeded | CodeJobStatus::Failed) {
+        return Err(Error::internal(
+            "an interrupted merge can only settle as succeeded or failed",
+        ));
+    }
+    let finished_at_ms = now_ms()?;
+    connection.execute(
+        "UPDATE delivery_jobs SET status = ?1, failure = ?2, finished_at_ms = ?3 \
+         WHERE id = ?4 AND kind = ?5 AND status = ?6",
+        params![
+            status.as_str(),
+            failure,
+            finished_at_ms,
+            job_id,
+            DeliveryJobKind::Merge.as_str(),
+            INTERRUPTED
+        ],
+    )?;
+    Ok(())
 }
 
 /// Mark every running delivery job interrupted so restart re-entry is idempotent.
@@ -1183,7 +1335,7 @@ pub fn mark_running_delivery_jobs_interrupted(
     )?;
     let mut statement = transaction.prepare(
         "SELECT id, repository_id, task_id, kind, status, expected_sha, pr_number, failure, \
-                created_at_ms, finished_at_ms \
+                dispatched, created_at_ms, finished_at_ms \
          FROM delivery_jobs WHERE status = ?1 ORDER BY id",
     )?;
     let jobs = statement
@@ -1419,7 +1571,7 @@ pub fn start_code_job(
             task.status.as_str()
         )));
     }
-    let branch = task_branch(vm_namespace, task_id);
+    let branch = task_branch(&database_namespace(&transaction)?, task_id);
     transaction.execute(
         "UPDATE tasks SET candidate_sha = NULL, delivery_pending = 0, \
              branch = COALESCE(branch, ?1) WHERE id = ?2",
@@ -1770,6 +1922,7 @@ struct StoredDeliveryJob {
     expected_sha: String,
     pr_number: Option<i64>,
     failure: Option<String>,
+    dispatched: bool,
     created_at_ms: i64,
     finished_at_ms: Option<i64>,
 }
@@ -1785,6 +1938,7 @@ impl StoredDeliveryJob {
             expected_sha: self.expected_sha,
             pr_number: self.pr_number,
             failure: self.failure,
+            dispatched: self.dispatched,
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at_ms,
         })
@@ -1801,8 +1955,9 @@ fn delivery_job_row(row: &Row<'_>) -> rusqlite::Result<StoredDeliveryJob> {
         expected_sha: row.get(5)?,
         pr_number: row.get(6)?,
         failure: row.get(7)?,
-        created_at_ms: row.get(8)?,
-        finished_at_ms: row.get(9)?,
+        dispatched: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        finished_at_ms: row.get(10)?,
     })
 }
 
@@ -1874,6 +2029,63 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     const CANDIDATE: &str = "2222222222222222222222222222222222222222";
+
+    #[test]
+    fn fresh_databases_reusing_a_path_get_distinct_task_branches() {
+        let temporary = TempDir::new().expect("temp");
+        let state = temporary.path();
+        let first_branch = {
+            let mut connection = open(state).expect("database");
+            let repository = register_repository(&mut connection, "/tmp/usine-test-repository")
+                .expect("repository");
+            let task = admit_task(
+                &mut connection,
+                repository.id,
+                SHA,
+                Vec::new(),
+                TaskAuthorization { merge: false },
+            )
+            .expect("task");
+            let job = start_code_job(&mut connection, repository.id, task.id, SHA, "namespace")
+                .expect("job");
+            assert_eq!(job.task_id, task.id);
+            get_task(&connection, task.id)
+                .expect("task")
+                .branch
+                .expect("branch")
+        };
+        let reopened_branch = {
+            let connection = open(state).expect("database");
+            get_task(&connection, 1)
+                .expect("task")
+                .branch
+                .expect("branch")
+        };
+        assert_eq!(
+            reopened_branch, first_branch,
+            "existing tasks keep their branch"
+        );
+        std::fs::remove_file(state.join(super::DATABASE_FILE)).expect("remove database");
+        let second_branch = {
+            let mut connection = open(state).expect("database");
+            let repository = register_repository(&mut connection, "/tmp/usine-test-repository")
+                .expect("repository");
+            let task = admit_task(
+                &mut connection,
+                repository.id,
+                SHA,
+                Vec::new(),
+                TaskAuthorization { merge: false },
+            )
+            .expect("task");
+            start_code_job(&mut connection, repository.id, task.id, SHA, "namespace").expect("job");
+            get_task(&connection, task.id)
+                .expect("task")
+                .branch
+                .expect("branch")
+        };
+        assert_ne!(first_branch, second_branch);
+    }
 
     #[test]
     fn enabling_delivery_after_a_local_checked_task_keeps_it_terminal() {

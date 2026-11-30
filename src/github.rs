@@ -241,10 +241,19 @@ impl GitHubClient {
             .headers(self.headers()?)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(|error| {
+                Error::ambiguous(format!("GitHub merge response was not received: {error}"))
+            })?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
+        }
+        if status.is_server_error() {
+            let error = self.status_error(response).await;
+            return Err(Error::ambiguous(format!(
+                "GitHub merge response was ambiguous: {error}"
+            )));
         }
         Err(self.status_error(response).await)
     }
