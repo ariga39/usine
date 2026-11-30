@@ -1,0 +1,483 @@
+//! Task lifecycle facts and the repository reconciliation snapshot.
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Admitted,
+    AwaitingDecision,
+    Cancelled,
+    Checked,
+    Failed,
+    ReviewedPr,
+    Merged,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => ADMITTED,
+            Self::AwaitingDecision => AWAITING_DECISION,
+            Self::Cancelled => CANCELLED,
+            Self::Checked => CHECKED,
+            Self::Failed => FAILED,
+            Self::ReviewedPr => REVIEWED_PR,
+            Self::Merged => MERGED,
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value {
+            ADMITTED => Ok(Self::Admitted),
+            AWAITING_DECISION => Ok(Self::AwaitingDecision),
+            CANCELLED => Ok(Self::Cancelled),
+            CHECKED => Ok(Self::Checked),
+            FAILED => Ok(Self::Failed),
+            REVIEWED_PR => Ok(Self::ReviewedPr),
+            MERGED => Ok(Self::Merged),
+            other => Err(Error::internal(format!(
+                "unsupported task status {other} in the database"
+            ))),
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled | Self::Failed | Self::ReviewedPr | Self::Merged
+        )
+    }
+}
+
+/// Repository delivery consent recorded on each admitted Task.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskAuthorization {
+    pub merge: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Task {
+    pub id: i64,
+    pub repository_id: i64,
+    pub base_sha: String,
+    pub acceptance: Vec<String>,
+    pub status: TaskStatus,
+    pub candidate_sha: Option<String>,
+    pub published_sha: Option<String>,
+    pub pr_number: Option<i64>,
+    pub pr_url: Option<String>,
+    pub branch: Option<String>,
+    pub delivery: Option<DeliverySettings>,
+    pub delivery_pending: bool,
+    pub authorization: TaskAuthorization,
+    pub failure: Option<String>,
+}
+
+/// Stable task branch namespaced by state directory and Task identifier.
+pub fn task_branch(namespace: &str, task_id: i64) -> String {
+    format!("{TASK_BRANCH_PREFIX}/{namespace}/task-{task_id}")
+}
+
+/// One admitted Task waiting for its repository's reconciler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedTask {
+    pub id: i64,
+    pub base_sha: String,
+}
+
+/// Durable facts that decide the next action for one repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositorySnapshot {
+    pub repository_id: i64,
+    pub configured: bool,
+    pub active_job: bool,
+    pub cleanup_pending: bool,
+    pub queued: Vec<QueuedTask>,
+    pub delivery: Option<DeliverySettings>,
+    pub delivery_task: Option<DeliveryTaskSnapshot>,
+}
+
+/// Load the facts that decide the next action for every registered repository.
+///
+/// The returned snapshots are owned domain data; reconciliation itself stays a
+/// pure decision over them.
+pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<RepositorySnapshot>> {
+    // One read snapshot keeps the Task, PR head, reviews, comments, and checks
+    // mutually coherent while a publication or observation commits.
+    let transaction = connection.unchecked_transaction()?;
+    let connection = &transaction;
+    let mut statement = connection.prepare("SELECT id FROM repositories ORDER BY id")?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+
+    let mut snapshots = Vec::with_capacity(ids.len());
+    for repository_id in ids {
+        let configured: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repository_configurations WHERE repository_id = ?1)",
+            [repository_id],
+            |row| row.get(0),
+        )?;
+        let active_job: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM code_jobs WHERE repository_id = ?1 AND status = ?2) \
+             OR EXISTS(SELECT 1 FROM delivery_jobs WHERE repository_id = ?1 AND status = ?2) \
+             OR EXISTS(SELECT 1 FROM notify_jobs WHERE repository_id = ?1 AND status = ?2)",
+            params![repository_id, RUNNING],
+            |row| row.get(0),
+        )?;
+        let cleanup_pending: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM code_jobs \
+             WHERE repository_id = ?1 AND cleanup_pending = 1)",
+            [repository_id],
+            |row| row.get(0),
+        )?;
+        let mut statement = connection.prepare(
+            "SELECT id, base_sha FROM tasks \
+             WHERE repository_id = ?1 AND status = ?2 ORDER BY id",
+        )?;
+        let queued = statement
+            .query_map(params![repository_id, ADMITTED], |row| {
+                Ok(QueuedTask {
+                    id: row.get(0)?,
+                    base_sha: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+
+        let delivery = get_delivery_settings(connection, repository_id)?;
+        let delivery_task = match get_checked_task(connection, repository_id)? {
+            Some(task) => Some(load_delivery_task(connection, task)?),
+            None => None,
+        };
+        snapshots.push(RepositorySnapshot {
+            repository_id,
+            configured: configured != 0,
+            active_job: active_job != 0,
+            cleanup_pending: cleanup_pending != 0,
+            queued,
+            delivery,
+            delivery_task,
+        });
+    }
+    transaction.commit()?;
+    Ok(snapshots)
+}
+
+pub(crate) fn get_checked_task(
+    connection: &Connection,
+    repository_id: i64,
+) -> Result<Option<Task>> {
+    connection
+        .query_row(
+            "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure, \
+                    published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
+             FROM tasks WHERE repository_id = ?1 AND status IN (?2, ?3) AND delivery_pending = 1 \
+             ORDER BY id LIMIT 1",
+            params![repository_id, CHECKED, AWAITING_DECISION],
+            stored_task_row,
+        )
+        .optional()?
+        .map(StoredTask::into_task)
+        .transpose()
+}
+
+pub fn admit_task(
+    connection: &mut Connection,
+    repository_id: i64,
+    base_sha: &str,
+    acceptance: Vec<String>,
+    authorization: TaskAuthorization,
+) -> Result<Task> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = admit_task_in(
+        &transaction,
+        repository_id,
+        base_sha,
+        acceptance,
+        authorization,
+    )?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+/// Admit one Task inside an existing transaction.
+pub(crate) fn admit_task_in(
+    connection: &Connection,
+    repository_id: i64,
+    base_sha: &str,
+    acceptance: Vec<String>,
+    authorization: TaskAuthorization,
+) -> Result<Task> {
+    validate_base_sha(base_sha)?;
+    let acceptance = normalize_acceptance(acceptance)?;
+    let stored_acceptance = serde_json::to_string(&acceptance)?;
+    get_repository(connection, repository_id)?;
+    connection.execute(
+        "INSERT INTO tasks (repository_id, base_sha, acceptance, status, merge_authorized) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            repository_id,
+            base_sha,
+            stored_acceptance,
+            TaskStatus::Admitted.as_str(),
+            i64::from(authorization.merge)
+        ],
+    )?;
+    get_task(connection, connection.last_insert_rowid())
+}
+
+fn validate_base_sha(base_sha: &str) -> Result<()> {
+    validate_exact_sha("base_sha", base_sha)
+}
+
+pub(crate) fn validate_exact_sha(field: &str, value: &str) -> Result<()> {
+    let valid = value.len() == BASE_SHA_LENGTH
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::invalid(format!(
+            "{field} must be exactly {BASE_SHA_LENGTH} lowercase hexadecimal characters"
+        )))
+    }
+}
+
+pub(crate) fn normalize_acceptance(acceptance: Vec<String>) -> Result<Vec<String>> {
+    if acceptance.iter().any(|item| item.trim().is_empty()) {
+        return Err(Error::invalid("acceptance items must not be empty"));
+    }
+    Ok(acceptance)
+}
+
+pub fn get_task(connection: &Connection, id: i64) -> Result<Task> {
+    let stored = connection
+        .query_row(
+            "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure, \
+                    published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
+             FROM tasks WHERE id = ?1",
+            [id],
+            stored_task_row,
+        )
+        .optional()?
+        .ok_or_else(|| Error::not_found(format!("task {id} does not exist")))?;
+    stored.into_task()
+}
+
+/// Cancel one Task, whether it is queued or waiting on delivery.
+pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, id)?;
+    if task.status == TaskStatus::Cancelled {
+        return Err(Error::conflict(format!("task {id} is already cancelled")));
+    }
+    let merge_dispatched: i64 = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_jobs \
+         WHERE task_id = ?1 AND kind = ?2 AND dispatched = 1 \
+           AND status IN (?3, ?4))",
+        params![
+            id,
+            DeliveryJobKind::Merge.as_str(),
+            CodeJobStatus::Running.as_str(),
+            INTERRUPTED
+        ],
+        |row| row.get(0),
+    )?;
+    if merge_dispatched != 0 {
+        return Err(Error::conflict(format!(
+            "task {id} has already dispatched a merge and cannot be cancelled"
+        )));
+    }
+    if !matches!(
+        task.status,
+        TaskStatus::Admitted | TaskStatus::AwaitingDecision
+    ) && !(task.status == TaskStatus::Checked && task.delivery_pending)
+    {
+        return Err(Error::conflict(format!(
+            "task {id} is {} and cannot be cancelled",
+            task.status.as_str()
+        )));
+    }
+
+    transaction.execute(
+        "UPDATE tasks SET status = ?1 WHERE id = ?2",
+        params![TaskStatus::Cancelled.as_str(), id],
+    )?;
+    let task = get_task(&transaction, id)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+/// Mark a queued Task terminally failed after a pre-flight rejection.
+pub fn fail_task(connection: &mut Connection, id: i64, failure: &str) -> Result<Task> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, id)?;
+    if task.status != TaskStatus::Admitted {
+        transaction.commit()?;
+        return Ok(task);
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, failure = ?2 WHERE id = ?3 AND status = ?4",
+        params![
+            TaskStatus::Failed.as_str(),
+            failure,
+            id,
+            TaskStatus::Admitted.as_str()
+        ],
+    )?;
+    let task = get_task(&transaction, id)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+/// Mark a Task terminally failed while it is queued or waiting on delivery.
+pub fn fail_delivery_task(connection: &mut Connection, id: i64, failure: &str) -> Result<Task> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, id)?;
+    if task.status.is_terminal() {
+        transaction.commit()?;
+        return Ok(task);
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
+         WHERE id = ?3 AND (status = ?4 \
+             OR (status IN (?5, ?6) AND delivery_pending = 1))",
+        params![
+            TaskStatus::Failed.as_str(),
+            failure,
+            id,
+            TaskStatus::Admitted.as_str(),
+            TaskStatus::Checked.as_str(),
+            TaskStatus::AwaitingDecision.as_str()
+        ],
+    )?;
+    let task = get_task(&transaction, id)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+/// Release a cleared Task without merging.
+pub fn mark_task_reviewed_pr(connection: &mut Connection, id: i64) -> Result<Task> {
+    finish_task_status(connection, id, TaskStatus::ReviewedPr)
+}
+
+/// Record a successful expected-SHA merge.
+pub fn mark_task_merged(connection: &mut Connection, id: i64) -> Result<Task> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, id)?;
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision | TaskStatus::Cancelled
+    ) {
+        return Err(Error::conflict(format!(
+            "task {id} is {} and cannot record a merge",
+            task.status.as_str()
+        )));
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, delivery_pending = 0, failure = NULL WHERE id = ?2",
+        params![TaskStatus::Merged.as_str(), id],
+    )?;
+    transaction.execute(
+        "UPDATE pull_requests SET state = 'closed', merged = 1 WHERE task_id = ?1",
+        [id],
+    )?;
+    let task = get_task(&transaction, id)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+fn finish_task_status(connection: &mut Connection, id: i64, status: TaskStatus) -> Result<Task> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, id)?;
+    if task.status == TaskStatus::Cancelled {
+        transaction.commit()?;
+        return Ok(task);
+    }
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) || !task.delivery_pending
+    {
+        return Err(Error::conflict(format!(
+            "task {id} is {} without pending delivery and cannot finish delivery",
+            task.status.as_str()
+        )));
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, delivery_pending = 0 WHERE id = ?2",
+        params![status.as_str(), id],
+    )?;
+    let task = get_task(&transaction, id)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+struct StoredTask {
+    id: i64,
+    repository_id: i64,
+    base_sha: String,
+    acceptance: String,
+    status: String,
+    candidate_sha: Option<String>,
+    failure: Option<String>,
+    published_sha: Option<String>,
+    pr_number: Option<i64>,
+    pr_url: Option<String>,
+    branch: Option<String>,
+    delivery: Option<String>,
+    delivery_pending: bool,
+    merge_authorized: bool,
+}
+
+impl StoredTask {
+    fn into_task(self) -> Result<Task> {
+        Ok(Task {
+            id: self.id,
+            repository_id: self.repository_id,
+            base_sha: self.base_sha,
+            acceptance: serde_json::from_str(&self.acceptance)?,
+            status: TaskStatus::parse(&self.status)?,
+            candidate_sha: self.candidate_sha,
+            published_sha: self.published_sha,
+            pr_number: self.pr_number,
+            pr_url: self.pr_url,
+            branch: self.branch,
+            delivery: self
+                .delivery
+                .map(|delivery| serde_json::from_str(&delivery))
+                .transpose()?,
+            delivery_pending: self.delivery_pending,
+            authorization: TaskAuthorization {
+                merge: self.merge_authorized,
+            },
+            failure: self.failure,
+        })
+    }
+}
+
+fn stored_task_row(row: &Row<'_>) -> rusqlite::Result<StoredTask> {
+    Ok(StoredTask {
+        id: row.get(0)?,
+        repository_id: row.get(1)?,
+        base_sha: row.get(2)?,
+        acceptance: row.get(3)?,
+        status: row.get(4)?,
+        candidate_sha: row.get(5)?,
+        failure: row.get(6)?,
+        published_sha: row.get(7)?,
+        pr_number: row.get(8)?,
+        pr_url: row.get(9)?,
+        branch: row.get(10)?,
+        delivery: row.get(11)?,
+        delivery_pending: row.get(12)?,
+        merge_authorized: row.get(13)?,
+    })
+}

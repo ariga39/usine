@@ -1,0 +1,623 @@
+//! `PublishJob` / `MergeJob` records and pull-request publication facts.
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryJobKind {
+    Publish,
+    Merge,
+}
+
+impl DeliveryJobKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Publish => PUBLISH,
+            Self::Merge => MERGE,
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value {
+            PUBLISH => Ok(Self::Publish),
+            MERGE => Ok(Self::Merge),
+            other => Err(Error::internal(format!(
+                "unsupported delivery job kind {other} in the database"
+            ))),
+        }
+    }
+}
+
+/// One single-shot `PublishJob` or `MergeJob`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeliveryJob {
+    pub id: i64,
+    pub repository_id: i64,
+    pub task_id: i64,
+    pub kind: DeliveryJobKind,
+    pub status: CodeJobStatus,
+    pub expected_sha: String,
+    pub pr_number: Option<i64>,
+    pub failure: Option<String>,
+    pub dispatched: bool,
+    pub created_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+/// Durable observed state of the Task's pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestFact {
+    pub number: i64,
+    pub url: String,
+    pub state: String,
+    pub head_sha: String,
+    pub head_ref: String,
+    pub base_branch: String,
+    pub merged: bool,
+}
+
+/// Create the durable `PublishJob` or `MergeJob` before network work starts.
+pub fn start_delivery_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    kind: DeliveryJobKind,
+    expected_sha: &str,
+    pr_number: Option<i64>,
+) -> Result<DeliveryJob> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.repository_id != repository_id {
+        return Err(Error::invalid(format!(
+            "task {task_id} does not belong to repository {repository_id}"
+        )));
+    }
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) || !task.delivery_pending
+    {
+        return Err(Error::conflict(format!(
+            "task {task_id} is {} without pending delivery and cannot start delivery",
+            task.status.as_str()
+        )));
+    }
+    if task_in_abandoned_campaign(&transaction, task_id)? {
+        return Err(Error::busy(format!(
+            "task {task_id} belongs to an abandoned campaign and cannot start new delivery work"
+        )));
+    }
+    let created_at_ms = now_ms()?;
+    if let Err(error) = transaction.execute(
+        "INSERT INTO delivery_jobs \
+             (repository_id, task_id, kind, status, expected_sha, pr_number, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            repository_id,
+            task_id,
+            kind.as_str(),
+            CodeJobStatus::Running.as_str(),
+            expected_sha,
+            pr_number,
+            created_at_ms
+        ],
+    ) {
+        return Err(map_delivery_job_error(error, repository_id));
+    }
+    let job = get_delivery_job(&transaction, transaction.last_insert_rowid())?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+fn map_delivery_job_error(error: rusqlite::Error, repository_id: i64) -> Error {
+    match &error {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Error::conflict(format!(
+                "repository {repository_id} already has an active delivery job"
+            ))
+        }
+        _ => Error::Database(error),
+    }
+}
+
+/// Durably record that a MergeJob is about to call the GitHub merge API.
+///
+/// The transaction refuses to dispatch after cancellation, so cancellation and
+/// dispatch cannot both win.
+pub fn dispatch_delivery_job(connection: &mut Connection, job_id: i64) -> Result<DeliveryJob> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = get_delivery_job(&transaction, job_id)?;
+    if job.status != CodeJobStatus::Running || job.kind != DeliveryJobKind::Merge {
+        return Err(Error::conflict(format!(
+            "delivery job {job_id} cannot be dispatched"
+        )));
+    }
+    let task = get_task(&transaction, job.task_id)?;
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) || !task.delivery_pending
+    {
+        return Err(Error::conflict(format!(
+            "task {} is not awaiting merge dispatch",
+            job.task_id
+        )));
+    }
+    transaction.execute(
+        "UPDATE delivery_jobs SET dispatched = 1 WHERE id = ?1",
+        [job_id],
+    )?;
+    let job = get_delivery_job(&transaction, job_id)?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+/// Clear every dispatched flag for a Task once its merge outcome is verified.
+pub fn clear_task_dispatches(connection: &mut Connection, task_id: i64) -> Result<()> {
+    connection.execute(
+        "UPDATE delivery_jobs SET dispatched = 0 WHERE task_id = ?1",
+        [task_id],
+    )?;
+    Ok(())
+}
+
+/// Whether this Task has a dispatched merge whose outcome is still unknown.
+pub fn delivery_merge_dispatched(connection: &Connection, task_id: i64) -> Result<bool> {
+    let dispatched: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_jobs \
+         WHERE task_id = ?1 AND kind = ?2 AND dispatched = 1 \
+           AND status IN (?3, ?4))",
+        params![
+            task_id,
+            DeliveryJobKind::Merge.as_str(),
+            CodeJobStatus::Running.as_str(),
+            INTERRUPTED
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(dispatched != 0)
+}
+
+pub fn finish_delivery_job(
+    connection: &mut Connection,
+    job_id: i64,
+    status: CodeJobStatus,
+    failure: Option<&str>,
+) -> Result<DeliveryJob> {
+    if status == CodeJobStatus::Running {
+        return Err(Error::internal("cannot finish a delivery job as running"));
+    }
+    let finished_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = get_delivery_job(&transaction, job_id)?;
+    if job.status != CodeJobStatus::Running {
+        return Err(Error::conflict(format!(
+            "delivery job {job_id} is already terminal"
+        )));
+    }
+    let task = get_task(&transaction, job.task_id)?;
+    let status = if job.kind == DeliveryJobKind::Publish
+        && task.status == TaskStatus::Cancelled
+        && status == CodeJobStatus::Succeeded
+    {
+        CodeJobStatus::Cancelled
+    } else {
+        status
+    };
+    transaction.execute(
+        "UPDATE delivery_jobs SET status = ?1, failure = ?2, finished_at_ms = ?3 WHERE id = ?4",
+        params![status.as_str(), failure, finished_at_ms, job_id],
+    )?;
+    let job = get_delivery_job(&transaction, job_id)?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+pub fn get_delivery_job(connection: &Connection, id: i64) -> Result<DeliveryJob> {
+    let stored = connection
+        .query_row(
+            "SELECT id, repository_id, task_id, kind, status, expected_sha, pr_number, failure, \
+                    dispatched, created_at_ms, finished_at_ms \
+             FROM delivery_jobs WHERE id = ?1",
+            [id],
+            delivery_job_row,
+        )
+        .optional()?
+        .ok_or_else(|| Error::not_found(format!("delivery job {id} does not exist")))?;
+    stored.into_job()
+}
+
+/// Settle a MergeJob that was interrupted while its GitHub outcome was unknown.
+pub fn settle_interrupted_merge(
+    connection: &mut Connection,
+    job_id: i64,
+    status: CodeJobStatus,
+    failure: Option<&str>,
+) -> Result<()> {
+    if !matches!(status, CodeJobStatus::Succeeded | CodeJobStatus::Failed) {
+        return Err(Error::internal(
+            "an interrupted merge can only settle as succeeded or failed",
+        ));
+    }
+    let finished_at_ms = now_ms()?;
+    connection.execute(
+        "UPDATE delivery_jobs SET status = ?1, failure = ?2, finished_at_ms = ?3 \
+         WHERE id = ?4 AND kind = ?5 AND status = ?6",
+        params![
+            status.as_str(),
+            failure,
+            finished_at_ms,
+            job_id,
+            DeliveryJobKind::Merge.as_str(),
+            INTERRUPTED
+        ],
+    )?;
+    Ok(())
+}
+
+/// Mark every running delivery job interrupted so restart re-entry is idempotent.
+pub fn mark_running_delivery_jobs_interrupted(
+    connection: &mut Connection,
+) -> Result<Vec<DeliveryJob>> {
+    let finished_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE delivery_jobs SET status = ?1, finished_at_ms = ?2 WHERE status = ?3",
+        params![INTERRUPTED, finished_at_ms, CodeJobStatus::Running.as_str()],
+    )?;
+    let mut statement = transaction.prepare(
+        "SELECT id, repository_id, task_id, kind, status, expected_sha, pr_number, failure, \
+                dispatched, created_at_ms, finished_at_ms \
+         FROM delivery_jobs WHERE status = ?1 ORDER BY id",
+    )?;
+    let jobs = statement
+        .query_map([INTERRUPTED], delivery_job_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let jobs = jobs
+        .into_iter()
+        .map(StoredDeliveryJob::into_job)
+        .collect::<Result<Vec<_>>>()?;
+    transaction.commit()?;
+    Ok(jobs)
+}
+
+pub fn record_pull_request(
+    connection: &mut Connection,
+    task_id: i64,
+    pr: &PullRequestFact,
+) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    record_pull_request_in(&transaction, task_id, pr)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub(crate) fn record_pull_request_in(
+    connection: &Connection,
+    task_id: i64,
+    pr: &PullRequestFact,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO pull_requests \
+             (task_id, number, url, state, head_sha, head_ref, base_branch, merged) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(task_id) DO UPDATE SET \
+             number = excluded.number, \
+             url = excluded.url, \
+             state = excluded.state, \
+             head_sha = excluded.head_sha, \
+             head_ref = excluded.head_ref, \
+             base_branch = excluded.base_branch, \
+             merged = excluded.merged",
+        params![
+            task_id,
+            pr.number,
+            pr.url,
+            pr.state,
+            pr.head_sha,
+            pr.head_ref,
+            pr.base_branch,
+            i64::from(pr.merged)
+        ],
+    )?;
+    connection.execute(
+        "UPDATE tasks SET pr_number = ?1, pr_url = ?2 WHERE id = ?3",
+        params![pr.number, pr.url, task_id],
+    )?;
+    Ok(())
+}
+
+/// Record a successful push and the reused pull request in one transaction.
+///
+/// A crash between these facts previously left the Task published at a new SHA
+/// while its PR row still described the old head. Re-entry now either sees the
+/// complete new state or the complete old state.
+pub fn record_published_pull_request(
+    connection: &mut Connection,
+    task_id: i64,
+    published_sha: &str,
+    pr: &PullRequestFact,
+) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute(
+        "UPDATE tasks SET published_sha = ?1 WHERE id = ?2",
+        params![published_sha, task_id],
+    )?;
+    record_pull_request_in(&transaction, task_id, pr)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Return the Task that currently owns durable delivery for a repository.
+///
+/// Terminal Tasks and Tasks without pending delivery never own the repository,
+/// so cancellation and settlement release the slot with their own durable
+/// status transition.
+pub fn repository_delivery_owner(
+    connection: &Connection,
+    repository_id: i64,
+) -> Result<Option<i64>> {
+    connection
+        .query_row(
+            "SELECT id FROM tasks \
+             WHERE repository_id = ?1 AND status IN (?2, ?3) AND delivery_pending = 1 \
+             ORDER BY id LIMIT 1",
+            params![repository_id, CHECKED, AWAITING_DECISION],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Error::from)
+}
+
+/// Tasks whose open pull request still needs GitHub review and check facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryObservation {
+    pub task_id: i64,
+    pub settings: DeliverySettings,
+    pub pr_number: i64,
+    pub published_sha: Option<String>,
+}
+
+pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObservation>> {
+    let mut statement = connection.prepare(
+        "SELECT t.id, t.repository_id, p.number, t.delivery, t.published_sha \
+         FROM tasks t \
+         JOIN repository_delivery d ON d.repository_id = t.repository_id \
+         JOIN pull_requests p ON p.task_id = t.id \
+         WHERE t.status IN (?1, ?2) AND t.delivery_pending = 1 ORDER BY t.id",
+    )?;
+    let rows = statement
+        .query_map(params![CHECKED, AWAITING_DECISION], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let mut observations = Vec::with_capacity(rows.len());
+    for (task_id, repository_id, pr_number, delivery, published_sha) in rows {
+        let Some(delivery) = delivery else {
+            continue;
+        };
+        let settings = serde_json::from_str::<DeliverySettings>(&delivery)?;
+        get_repository(connection, repository_id)?;
+        observations.push(DeliveryObservation {
+            task_id,
+            settings,
+            pr_number,
+            published_sha,
+        });
+    }
+    Ok(observations)
+}
+
+/// The still-open `reviewed_pr` deliveries that one Campaign assessment needs.
+///
+/// Merged deliveries are immutable and absent, so historical accepted work is
+/// never polled or reread.
+pub fn campaign_delivery_observations(
+    connection: &Connection,
+    campaign_id: i64,
+) -> Result<Vec<DeliveryObservation>> {
+    let mut statement = connection.prepare(
+        "SELECT t.id, t.repository_id, p.number, t.delivery, t.published_sha \
+         FROM campaign_tasks ct \
+         JOIN tasks t ON t.id = ct.task_id \
+         JOIN pull_requests p ON p.task_id = t.id \
+         WHERE ct.campaign_id = ?1 AND t.status = ?2 AND t.delivery IS NOT NULL \
+         ORDER BY t.id",
+    )?;
+    let rows = statement
+        .query_map(params![campaign_id, REVIEWED_PR], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let mut observations = Vec::with_capacity(rows.len());
+    for (task_id, repository_id, pr_number, delivery, published_sha) in rows {
+        let settings = serde_json::from_str::<DeliverySettings>(&delivery)?;
+        get_repository(connection, repository_id)?;
+        observations.push(DeliveryObservation {
+            task_id,
+            settings,
+            pr_number,
+            published_sha,
+        });
+    }
+    Ok(observations)
+}
+
+struct StoredDeliveryJob {
+    id: i64,
+    repository_id: i64,
+    task_id: i64,
+    kind: String,
+    status: String,
+    expected_sha: String,
+    pr_number: Option<i64>,
+    failure: Option<String>,
+    dispatched: bool,
+    created_at_ms: i64,
+    finished_at_ms: Option<i64>,
+}
+
+impl StoredDeliveryJob {
+    fn into_job(self) -> Result<DeliveryJob> {
+        Ok(DeliveryJob {
+            id: self.id,
+            repository_id: self.repository_id,
+            task_id: self.task_id,
+            kind: DeliveryJobKind::parse(&self.kind)?,
+            status: CodeJobStatus::parse(&self.status)?,
+            expected_sha: self.expected_sha,
+            pr_number: self.pr_number,
+            failure: self.failure,
+            dispatched: self.dispatched,
+            created_at_ms: self.created_at_ms,
+            finished_at_ms: self.finished_at_ms,
+        })
+    }
+}
+
+fn delivery_job_row(row: &Row<'_>) -> rusqlite::Result<StoredDeliveryJob> {
+    Ok(StoredDeliveryJob {
+        id: row.get(0)?,
+        repository_id: row.get(1)?,
+        task_id: row.get(2)?,
+        kind: row.get(3)?,
+        status: row.get(4)?,
+        expected_sha: row.get(5)?,
+        pr_number: row.get(6)?,
+        failure: row.get(7)?,
+        dispatched: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        finished_at_ms: row.get(10)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use tempfile::TempDir;
+
+    use crate::store::test_support::*;
+    use crate::store::*;
+
+    #[test]
+    fn enabling_delivery_after_a_local_checked_task_keeps_it_terminal() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-test-repository").expect("repository");
+        set_repository_configuration(
+            &mut connection,
+            repository.id,
+            &RepositoryConfiguration {
+                image: "image".to_owned(),
+                max_duration_seconds: 60,
+                project_check: ProjectCheck {
+                    command: "true".to_owned(),
+                    timeout_ms: 1000,
+                },
+                acceptance_checks: Vec::new(),
+            },
+        )
+        .expect("configuration");
+
+        let first = admit_task(
+            &mut connection,
+            repository.id,
+            SHA,
+            Vec::new(),
+            TaskAuthorization { merge: false },
+        )
+        .expect("first task");
+        let job = start_code_job(
+            &mut connection,
+            repository.id,
+            first.id,
+            SHA,
+            "test-namespace",
+        )
+        .expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("finish code job");
+        let first = get_task(&connection, first.id).expect("first task");
+        assert_eq!(first.status, super::TaskStatus::Checked);
+        assert!(!first.delivery_pending);
+
+        set_delivery_settings(
+            &mut connection,
+            repository.id,
+            &DeliverySettings {
+                owner: "owner".to_owned(),
+                name: "repository".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: vec!["compte-rendu".to_owned()],
+                wake_command: None,
+            },
+        )
+        .expect("delivery settings");
+        let second = admit_task(
+            &mut connection,
+            repository.id,
+            SHA,
+            Vec::new(),
+            TaskAuthorization { merge: false },
+        )
+        .expect("second task");
+
+        let snapshot = reconciliation_snapshots(&connection)
+            .expect("snapshots")
+            .into_iter()
+            .find(|snapshot| snapshot.repository_id == repository.id)
+            .expect("repository snapshot");
+        assert!(snapshot.delivery.is_some());
+        assert!(
+            snapshot.delivery_task.is_none(),
+            "a terminal local-only checked task must not become delivery work"
+        );
+        assert_eq!(
+            snapshot
+                .queued
+                .iter()
+                .map(|task| task.id)
+                .collect::<Vec<_>>(),
+            vec![second.id]
+        );
+        assert_eq!(
+            crate::reconcile::decide(&snapshot),
+            crate::reconcile::Decision::StartCodeJob { task_id: second.id }
+        );
+        assert_eq!(
+            get_task(&connection, first.id).expect("first task").status,
+            super::TaskStatus::Checked
+        );
+    }
+}

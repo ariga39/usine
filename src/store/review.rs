@@ -1,0 +1,1612 @@
+//! GitHub review/check observations, repair feedback, decisions, and orchestrator wakeups.
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+/// Durable GitHub observation for one native review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFact {
+    pub review_id: i64,
+    pub sha: String,
+    pub state: String,
+    pub author: String,
+    pub body: String,
+    pub submitted_at: Option<String>,
+}
+
+/// Durable GitHub observation for one inline review comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCommentFact {
+    pub comment_id: i64,
+    pub review_id: i64,
+    pub sha: String,
+    pub author: String,
+    pub path: String,
+    pub line: Option<i64>,
+    pub body: String,
+}
+
+/// One bounded inline comment included in a repair brief.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairComment {
+    pub path: String,
+    pub line: Option<i64>,
+    pub body: String,
+}
+
+/// The exact untrusted feedback that triggered one repair round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairFeedback {
+    pub review_id: i64,
+    pub reviewed_sha: String,
+    pub author: String,
+    pub body: String,
+    pub comments: Vec<RepairComment>,
+}
+
+/// One durable repair attempt linked to its triggering review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairAttempt {
+    pub source_sha: String,
+    pub review_id: i64,
+    pub status: CodeJobStatus,
+}
+
+/// The orchestrator's answer for one exact `(sha, review_id)` review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskDecision {
+    Repair,
+    Merge,
+}
+
+impl TaskDecision {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Repair => "repair",
+            Self::Merge => "merge",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value {
+            "repair" => Ok(Self::Repair),
+            "merge" => Ok(Self::Merge),
+            other => Err(Error::internal(format!(
+                "unsupported task decision {other} in the database"
+            ))),
+        }
+    }
+}
+
+/// One recorded decision bound to an exact reviewed commit and review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionFact {
+    pub sha: String,
+    pub review_id: i64,
+    pub decision: TaskDecision,
+    pub created_at_ms: i64,
+}
+
+/// One durable attempt to wake the responsible orchestrator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyAttempt {
+    pub sha: String,
+    pub review_id: i64,
+    pub status: CodeJobStatus,
+}
+
+/// One bounded head check included in an orchestrator wakeup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyHeadCheck {
+    pub name: String,
+    pub run_id: i64,
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+/// The bounded facts delivered to the responsible orchestrator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyPayload {
+    pub task_id: i64,
+    pub repository_id: i64,
+    pub sha: String,
+    pub review_id: i64,
+    pub base_sha: String,
+    pub branch: Option<String>,
+    pub pr_number: Option<i64>,
+    pub pr_url: Option<String>,
+    pub head_sha: Option<String>,
+    pub base_branch: String,
+    pub merge_authorized: bool,
+    pub acceptance: Vec<String>,
+    pub review_state: String,
+    pub review: RepairFeedback,
+    pub local_checks: Vec<CheckEvidence>,
+    pub head_checks: Vec<NotifyHeadCheck>,
+}
+
+/// One single-shot, deduplicated `NotifyJob`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotifyJob {
+    pub id: i64,
+    pub repository_id: i64,
+    pub task_id: i64,
+    pub sha: String,
+    pub review_id: i64,
+    pub status: CodeJobStatus,
+    pub payload: NotifyPayload,
+    pub failure: Option<String>,
+    pub created_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+/// Durable GitHub observation for one selected CI check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckFact {
+    pub sha: String,
+    pub name: String,
+    pub run_id: i64,
+    pub status: String,
+    pub conclusion: Option<String>,
+}
+
+/// Delivery facts for the one Task holding a repository's exclusivity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryTaskSnapshot {
+    pub task: Task,
+    /// The Task was published by a Campaign that has terminally abandoned.
+    /// Such a Task must not start new work; it may only observe delivery facts.
+    pub campaign_abandoned: bool,
+    pub pr: Option<PullRequestFact>,
+    pub reviews: Vec<ReviewFact>,
+    pub review_comments: Vec<ReviewCommentFact>,
+    pub checks: Vec<CheckFact>,
+    pub repairs: Vec<RepairAttempt>,
+    pub decisions: Vec<DecisionFact>,
+    pub notifications: Vec<NotifyAttempt>,
+}
+
+impl DeliveryTaskSnapshot {
+    pub fn reviews_for(&self, sha: &str) -> impl Iterator<Item = &ReviewFact> {
+        self.reviews.iter().filter(move |review| review.sha == sha)
+    }
+
+    pub fn checks_for(&self, sha: &str) -> impl Iterator<Item = &CheckFact> {
+        self.checks.iter().filter(move |check| check.sha == sha)
+    }
+
+    pub fn repair_attempt(&self, sha: &str, review_id: i64) -> Option<&RepairAttempt> {
+        self.repairs
+            .iter()
+            .find(|repair| repair.source_sha == sha && repair.review_id == review_id)
+    }
+
+    pub fn notification(&self, sha: &str, review_id: i64) -> Option<&NotifyAttempt> {
+        self.notifications
+            .iter()
+            .find(|notify| notify.sha == sha && notify.review_id == review_id)
+    }
+}
+
+pub(crate) fn load_delivery_task(
+    connection: &Connection,
+    task: Task,
+) -> Result<DeliveryTaskSnapshot> {
+    let pr = connection
+        .query_row(
+            "SELECT number, url, state, head_sha, head_ref, base_branch, merged \
+             FROM pull_requests WHERE task_id = ?1",
+            [task.id],
+            |row| {
+                Ok(PullRequestFact {
+                    number: row.get(0)?,
+                    url: row.get(1)?,
+                    state: row.get(2)?,
+                    head_sha: row.get(3)?,
+                    head_ref: row.get(4)?,
+                    base_branch: row.get(5)?,
+                    merged: row.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    let reviews = load_review_facts(connection, task.id)?;
+    let mut statement = connection.prepare(
+        "SELECT comment_id, review_id, sha, author, path, line, body \
+         FROM github_review_comments WHERE task_id = ?1 ORDER BY comment_id",
+    )?;
+    let review_comments = statement
+        .query_map([task.id], |row| {
+            Ok(ReviewCommentFact {
+                comment_id: row.get(0)?,
+                review_id: row.get(1)?,
+                sha: row.get(2)?,
+                author: row.get(3)?,
+                path: row.get(4)?,
+                line: row.get(5)?,
+                body: row.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let mut statement = connection.prepare(
+        "SELECT source_sha, repair_review_id, status FROM code_jobs \
+         WHERE task_id = ?1 AND repair_review_id IS NOT NULL ORDER BY id",
+    )?;
+    let repairs = statement
+        .query_map([task.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let repairs = repairs
+        .into_iter()
+        .map(|(source_sha, review_id, status)| {
+            Ok(RepairAttempt {
+                source_sha,
+                review_id,
+                status: CodeJobStatus::parse(&status)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let decisions = load_decision_facts(connection, task.id)?;
+    let notifications = load_notify_attempts(connection, task.id)?;
+    let mut statement = connection.prepare(
+        "SELECT sha, name, run_id, status, conclusion \
+         FROM github_check_runs WHERE task_id = ?1 ORDER BY name, run_id",
+    )?;
+    let checks = statement
+        .query_map([task.id], |row| {
+            Ok(CheckFact {
+                sha: row.get(0)?,
+                name: row.get(1)?,
+                run_id: row.get(2)?,
+                status: row.get(3)?,
+                conclusion: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    Ok(DeliveryTaskSnapshot {
+        campaign_abandoned: task_in_abandoned_campaign(connection, task.id)?,
+        task,
+        pr,
+        reviews,
+        review_comments,
+        checks,
+        repairs,
+        decisions,
+        notifications,
+    })
+}
+
+fn load_review_facts(connection: &Connection, task_id: i64) -> Result<Vec<ReviewFact>> {
+    let mut statement = connection.prepare(
+        "SELECT review_id, sha, state, author, body, submitted_at \
+         FROM github_reviews WHERE task_id = ?1 ORDER BY review_id",
+    )?;
+    let reviews = statement
+        .query_map([task_id], |row| {
+            Ok(ReviewFact {
+                review_id: row.get(0)?,
+                sha: row.get(1)?,
+                state: row.get(2)?,
+                author: row.get(3)?,
+                body: row.get(4)?,
+                submitted_at: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(reviews)
+}
+
+fn load_decision_facts(connection: &Connection, task_id: i64) -> Result<Vec<DecisionFact>> {
+    let mut statement = connection.prepare(
+        "SELECT sha, review_id, decision, created_at_ms \
+         FROM task_decisions WHERE task_id = ?1 ORDER BY created_at_ms, review_id",
+    )?;
+    let rows = statement
+        .query_map([task_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(sha, review_id, decision, created_at_ms)| {
+            Ok(DecisionFact {
+                sha,
+                review_id,
+                decision: TaskDecision::parse(&decision)?,
+                created_at_ms,
+            })
+        })
+        .collect()
+}
+
+fn load_notify_attempts(connection: &Connection, task_id: i64) -> Result<Vec<NotifyAttempt>> {
+    let mut statement = connection.prepare(
+        "SELECT sha, review_id, status FROM notify_jobs \
+         WHERE task_id = ?1 ORDER BY created_at_ms, id",
+    )?;
+    let rows = statement
+        .query_map([task_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(sha, review_id, status)| {
+            Ok(NotifyAttempt {
+                sha,
+                review_id,
+                status: CodeJobStatus::parse(&status)?,
+            })
+        })
+        .collect()
+}
+
+/// Load exactly the decision and wakeup facts that gate one delivery action.
+pub fn delivery_control_facts(
+    connection: &Connection,
+    task_id: i64,
+) -> Result<(Vec<DecisionFact>, Vec<NotifyAttempt>)> {
+    Ok((
+        load_decision_facts(connection, task_id)?,
+        load_notify_attempts(connection, task_id)?,
+    ))
+}
+
+pub fn upsert_review(connection: &mut Connection, task_id: i64, review: &ReviewFact) -> Result<()> {
+    connection.execute(
+        "INSERT INTO github_reviews \
+             (task_id, review_id, sha, state, author, body, submitted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(task_id, review_id) DO UPDATE SET \
+             sha = excluded.sha, \
+             state = excluded.state, \
+             author = excluded.author, \
+             body = excluded.body, \
+             submitted_at = excluded.submitted_at",
+        params![
+            task_id,
+            review.review_id,
+            review.sha,
+            review.state,
+            review.author,
+            review.body,
+            review.submitted_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// Replace complete GitHub observation facts for one Task and PR head.
+///
+/// Dismissed reviews and re-run checks must supersede older facts, and an
+/// observation that disappears from the current listing must not linger.
+pub fn replace_observations(
+    connection: &mut Connection,
+    task_id: i64,
+    head_sha: &str,
+    reviews: &[ReviewFact],
+    comments: &[ReviewCommentFact],
+    checks: &[CheckFact],
+) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    replace_observations_in(&transaction, task_id, head_sha, reviews, comments, checks)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn replace_observations_in(
+    connection: &Connection,
+    task_id: i64,
+    head_sha: &str,
+    reviews: &[ReviewFact],
+    comments: &[ReviewCommentFact],
+    checks: &[CheckFact],
+) -> Result<()> {
+    connection.execute("DELETE FROM github_reviews WHERE task_id = ?1", [task_id])?;
+    connection.execute(
+        "DELETE FROM github_review_comments WHERE task_id = ?1",
+        [task_id],
+    )?;
+    for review in reviews {
+        connection.execute(
+            "INSERT INTO github_reviews \
+                 (task_id, review_id, sha, state, author, body, submitted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                task_id,
+                review.review_id,
+                review.sha,
+                review.state,
+                review.author,
+                review.body,
+                review.submitted_at
+            ],
+        )?;
+    }
+    for comment in comments {
+        connection.execute(
+            "INSERT OR REPLACE INTO github_review_comments \
+                 (task_id, comment_id, review_id, sha, author, path, line, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                task_id,
+                comment.comment_id,
+                comment.review_id,
+                comment.sha,
+                comment.author,
+                comment.path,
+                comment.line,
+                comment.body
+            ],
+        )?;
+    }
+    replace_checks_in(connection, task_id, head_sha, checks)
+}
+
+fn replace_checks_in(
+    connection: &Connection,
+    task_id: i64,
+    head_sha: &str,
+    checks: &[CheckFact],
+) -> Result<()> {
+    connection.execute(
+        "DELETE FROM github_check_runs WHERE task_id = ?1 AND sha = ?2",
+        params![task_id, head_sha],
+    )?;
+    for check in checks {
+        connection.execute(
+            "INSERT OR REPLACE INTO github_check_runs \
+                 (task_id, sha, name, run_id, status, conclusion) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                task_id,
+                check.sha,
+                check.name,
+                check.run_id,
+                check.status,
+                check.conclusion
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Commit one complete GitHub observation only against the publication it saw.
+///
+/// A poll that started before a repair publication carries the old published
+/// SHA. When it finishes after the push, the task's published SHA has moved, so
+/// the whole observation is discarded instead of overwriting the newer PR head
+/// and review facts. A genuine external divergence observed after publication
+/// still commits and fails closed during reconciliation.
+#[allow(clippy::too_many_arguments)]
+pub fn record_observation(
+    connection: &mut Connection,
+    task_id: i64,
+    expected_published_sha: Option<&str>,
+    head_sha: &str,
+    reviews: &[ReviewFact],
+    comments: &[ReviewCommentFact],
+    checks: &[CheckFact],
+    pr: &PullRequestFact,
+) -> Result<bool> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) || !task.delivery_pending
+        || task.published_sha.as_deref() != expected_published_sha
+    {
+        return Ok(false);
+    }
+    replace_observations_in(&transaction, task_id, head_sha, reviews, comments, checks)?;
+    record_pull_request_in(&transaction, task_id, pr)?;
+    transaction.commit()?;
+    Ok(true)
+}
+
+/// Refresh one still-open `reviewed_pr` delivery before Campaign acceptance.
+///
+/// Only the exact observed candidate's selected checks and pull-request state
+/// are replaced. Merged deliveries are immutable and are never reread.
+pub fn refresh_campaign_observation(
+    connection: &mut Connection,
+    task_id: i64,
+    expected_published_sha: Option<&str>,
+    head_sha: &str,
+    checks: &[CheckFact],
+    pr: &PullRequestFact,
+) -> Result<bool> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.status != TaskStatus::ReviewedPr
+        || task.published_sha.as_deref() != expected_published_sha
+        || pr.head_sha != head_sha
+    {
+        return Ok(false);
+    }
+    replace_checks_in(&transaction, task_id, head_sha, checks)?;
+    record_pull_request_in(&transaction, task_id, pr)?;
+    transaction.commit()?;
+    Ok(true)
+}
+
+/// Collect only the triggering review's body and inline comments.
+///
+/// Ordinary issue comments never reach this table, and comments for another
+/// review or another commit are excluded here even when they were observed for
+/// the same pull request.
+pub fn repair_feedback(
+    connection: &Connection,
+    task_id: i64,
+    reviewed_sha: &str,
+    review_id: i64,
+    trusted_reviewers: &[String],
+    allow_commented: bool,
+) -> Result<Option<RepairFeedback>> {
+    let review = connection
+        .query_row(
+            "SELECT review_id, sha, state, author, body \
+             FROM github_reviews WHERE task_id = ?1 AND review_id = ?2 AND sha = ?3",
+            params![task_id, review_id, reviewed_sha],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((review_id, sha, state, author, body)) = review else {
+        return Ok(None);
+    };
+    let allowed = state == "CHANGES_REQUESTED" || (allow_commented && state == "COMMENTED");
+    if !allowed
+        || !trusted_reviewers
+            .iter()
+            .any(|trusted| trusted.eq_ignore_ascii_case(&author))
+    {
+        return Ok(None);
+    }
+    let mut statement = connection.prepare(
+        "SELECT path, line, body FROM github_review_comments \
+         WHERE task_id = ?1 AND review_id = ?2 AND sha = ?3 AND author = ?4 COLLATE NOCASE \
+         ORDER BY comment_id",
+    )?;
+    let rows = statement
+        .query_map(params![task_id, review_id, sha, author], |row| {
+            Ok(RepairComment {
+                path: row.get(0)?,
+                line: row.get(1)?,
+                body: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    Ok(Some(bound_repair_feedback(RepairFeedback {
+        review_id,
+        reviewed_sha: sha,
+        author,
+        body,
+        comments: rows,
+    })))
+}
+
+fn bound_repair_feedback(mut feedback: RepairFeedback) -> RepairFeedback {
+    feedback.body = truncate_text(feedback.body, MAX_REPAIR_FEEDBACK_LENGTH);
+    feedback.comments.truncate(MAX_REPAIR_COMMENTS);
+    let mut total = feedback.body.len();
+    feedback.comments = feedback
+        .comments
+        .into_iter()
+        .take_while(|comment| {
+            let body = truncate_text(comment.body.clone(), MAX_REPAIR_COMMENT_LENGTH);
+            let size = body.len() + comment.path.len() + 32;
+            if total.saturating_add(size) > MAX_REPAIR_FEEDBACK_LENGTH {
+                return false;
+            }
+            total += size;
+            true
+        })
+        .map(|mut comment| {
+            comment.body = truncate_text(comment.body, MAX_REPAIR_COMMENT_LENGTH);
+            comment
+        })
+        .collect();
+    feedback
+}
+
+pub(crate) fn truncate_text(value: String, limit: usize) -> String {
+    if value.len() <= limit {
+        return value;
+    }
+    let mut end = limit;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
+}
+
+/// Create one deduplicated `NotifyJob` and move its Task to `awaiting_decision`.
+///
+/// The transaction re-evaluates the pure delivery decision so a poll that
+/// already moved the facts cannot wake the orchestrator for a stale review.
+/// The unique `(task_id, sha, review_id)` index is the authority for
+/// at-most-once wakeup per review.
+pub fn start_notify_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+) -> Result<Option<NotifyJob>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.repository_id != repository_id {
+        return Err(Error::invalid(format!(
+            "task {task_id} does not belong to repository {repository_id}"
+        )));
+    }
+    if task_in_abandoned_campaign(&transaction, task_id)? {
+        return Ok(None);
+    }
+    let snapshot = load_delivery_task(&transaction, task)?;
+    let settings = snapshot.task.delivery.clone().ok_or_else(|| {
+        Error::invalid(format!(
+            "task {task_id} has no bound GitHub delivery settings"
+        ))
+    })?;
+    let requested = matches!(
+        crate::reconcile::decide_delivery(&settings, &snapshot),
+        crate::reconcile::Decision::StartNotifyJob {
+            task_id: decision_task,
+            sha: decision_sha,
+            review_id: decision_review,
+        } if decision_task == task_id
+            && decision_sha == sha
+            && decision_review == review_id
+    );
+    if !requested {
+        return Ok(None);
+    }
+    let review = repair_feedback(
+        &transaction,
+        task_id,
+        sha,
+        review_id,
+        &settings.trusted_reviewers,
+        true,
+    )?
+    .ok_or_else(|| {
+        Error::conflict(format!(
+            "review {review_id} is no longer a trusted COMMENTED review on {sha}"
+        ))
+    })?;
+    let payload = notify_payload(&transaction, &snapshot, &settings, review)?;
+    let payload = serde_json::to_string(&payload)?;
+    let created_at_ms = now_ms()?;
+    if let Err(error) = transaction.execute(
+        "INSERT INTO notify_jobs \
+             (repository_id, task_id, sha, review_id, status, payload, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            repository_id,
+            task_id,
+            sha,
+            review_id,
+            CodeJobStatus::Running.as_str(),
+            payload,
+            created_at_ms
+        ],
+    ) {
+        return Err(map_notify_job_error(error, sha, review_id));
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1 WHERE id = ?2 AND status = ?3",
+        params![AWAITING_DECISION, task_id, CHECKED],
+    )?;
+    let job = get_notify_job(&transaction, transaction.last_insert_rowid())?;
+    transaction.commit()?;
+    Ok(Some(job))
+}
+
+fn map_notify_job_error(error: rusqlite::Error, sha: &str, review_id: i64) -> Error {
+    match &error {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Error::conflict(format!(
+                "an orchestrator wakeup is already recorded for review {review_id} on {sha}"
+            ))
+        }
+        _ => Error::Database(error),
+    }
+}
+
+fn notify_payload(
+    connection: &Connection,
+    snapshot: &DeliveryTaskSnapshot,
+    settings: &DeliverySettings,
+    review: RepairFeedback,
+) -> Result<NotifyPayload> {
+    let mut local_checks = match latest_code_job_for_task(connection, snapshot.task.id)? {
+        Some(job) => job.checks,
+        None => Vec::new(),
+    };
+    local_checks.truncate(MAX_NOTIFY_LOCAL_CHECKS);
+    for check in &mut local_checks {
+        check.output = truncate_text(std::mem::take(&mut check.output), MAX_NOTIFY_CHECK_OUTPUT);
+    }
+    let head_checks = snapshot
+        .checks_for(&review.reviewed_sha)
+        .map(|check| NotifyHeadCheck {
+            name: check.name.clone(),
+            run_id: check.run_id,
+            status: check.status.clone(),
+            conclusion: check.conclusion.clone(),
+        })
+        .take(MAX_NOTIFY_LOCAL_CHECKS)
+        .collect();
+    Ok(NotifyPayload {
+        task_id: snapshot.task.id,
+        repository_id: snapshot.task.repository_id,
+        sha: review.reviewed_sha.clone(),
+        review_id: review.review_id,
+        base_sha: snapshot.task.base_sha.clone(),
+        branch: snapshot.task.branch.clone(),
+        pr_number: snapshot.task.pr_number,
+        pr_url: snapshot.task.pr_url.clone(),
+        head_sha: snapshot.pr.as_ref().map(|pr| pr.head_sha.clone()),
+        base_branch: settings.base_branch.clone(),
+        merge_authorized: snapshot.task.authorization.merge,
+        acceptance: snapshot.task.acceptance.clone(),
+        review_state: "COMMENTED".to_owned(),
+        review,
+        local_checks,
+        head_checks,
+    })
+}
+
+pub fn get_notify_job(connection: &Connection, id: i64) -> Result<NotifyJob> {
+    let stored = connection
+        .query_row(
+            "SELECT id, repository_id, task_id, sha, review_id, status, payload, failure, \
+                    created_at_ms, finished_at_ms \
+             FROM notify_jobs WHERE id = ?1",
+            [id],
+            stored_notify_job_row,
+        )
+        .optional()?
+        .ok_or_else(|| Error::not_found(format!("notify job {id} does not exist")))?;
+    stored.into_job()
+}
+
+pub fn list_notify_jobs(connection: &Connection, task_id: i64) -> Result<Vec<NotifyJob>> {
+    let mut statement = connection.prepare(
+        "SELECT id, repository_id, task_id, sha, review_id, status, payload, failure, \
+                created_at_ms, finished_at_ms \
+         FROM notify_jobs WHERE task_id = ?1 ORDER BY id",
+    )?;
+    let rows = statement
+        .query_map([task_id], stored_notify_job_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().map(StoredNotifyJob::into_job).collect()
+}
+
+/// Finish one `NotifyJob`; a genuine wakeup failure also fails its Task.
+pub fn finish_notify_job(
+    connection: &mut Connection,
+    job_id: i64,
+    status: CodeJobStatus,
+    failure: Option<&str>,
+) -> Result<NotifyJob> {
+    if status == CodeJobStatus::Running {
+        return Err(Error::internal("cannot finish a notify job as running"));
+    }
+    let finished_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = get_notify_job(&transaction, job_id)?;
+    if job.status != CodeJobStatus::Running {
+        return Err(Error::conflict(format!(
+            "notify job {job_id} is already terminal"
+        )));
+    }
+    transaction.execute(
+        "UPDATE notify_jobs SET status = ?1, failure = ?2, finished_at_ms = ?3 WHERE id = ?4",
+        params![status.as_str(), failure, finished_at_ms, job_id],
+    )?;
+    if status == CodeJobStatus::Failed {
+        transaction.execute(
+            "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
+             WHERE id = ?3 AND status = ?4",
+            params![
+                FAILED,
+                failure.unwrap_or("responsible orchestrator wakeup failed"),
+                job.task_id,
+                AWAITING_DECISION
+            ],
+        )?;
+    }
+    let job = get_notify_job(&transaction, job_id)?;
+    transaction.commit()?;
+    Ok(job)
+}
+
+/// Mark wakeups interrupted by a prior daemon instance.
+///
+/// Their Task stays in `awaiting_decision` until the reconciler fails it
+/// closed: an unconfirmed wakeup must never silently wait for a human.
+pub fn mark_running_notify_jobs_interrupted(connection: &mut Connection) -> Result<()> {
+    let finished_at_ms = now_ms()?;
+    connection.execute(
+        "UPDATE notify_jobs SET status = ?1, finished_at_ms = ?2 WHERE status = ?3",
+        params![INTERRUPTED, finished_at_ms, CodeJobStatus::Running.as_str()],
+    )?;
+    Ok(())
+}
+
+/// Record one `(sha, review_id)`-bound orchestrator decision.
+///
+/// The decision is accepted only after a successful wakeup for that exact
+/// trusted `COMMENTED` review on the exact current head. It cannot change the
+/// review fact, repository trust, merge authority, or selected checks.
+pub fn record_decision(
+    connection: &mut Connection,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+    decision: TaskDecision,
+) -> Result<Task> {
+    let created_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.status != TaskStatus::AwaitingDecision {
+        return Err(Error::conflict(format!(
+            "task {task_id} is {} and is not awaiting a decision",
+            task.status.as_str()
+        )));
+    }
+    if task.candidate_sha.as_deref() != Some(sha) || task.published_sha.as_deref() != Some(sha) {
+        return Err(Error::conflict(format!(
+            "decision for {sha} is stale; task {task_id} is bound to a different head"
+        )));
+    }
+    let pr = transaction
+        .query_row(
+            "SELECT state, head_sha, merged FROM pull_requests WHERE task_id = ?1",
+            [task_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            Error::conflict(format!(
+                "task {task_id} has no pull request for decision {sha}"
+            ))
+        })?;
+    if pr.0 != "open" || pr.2 || pr.1 != sha {
+        return Err(Error::conflict(format!(
+            "decision for {sha} is stale; the task pull request is not open at that head"
+        )));
+    }
+    let settings = task.delivery.clone().ok_or_else(|| {
+        Error::conflict(format!(
+            "task {task_id} has no trusted delivery settings for a decision"
+        ))
+    })?;
+    let review = transaction
+        .query_row(
+            "SELECT sha, state, author FROM github_reviews \
+             WHERE task_id = ?1 AND review_id = ?2",
+            params![task_id, review_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| {
+            Error::conflict(format!(
+                "review {review_id} does not exist for task {task_id}"
+            ))
+        })?;
+    if review.0 != sha || review.1 != "COMMENTED" {
+        return Err(Error::conflict(format!(
+            "review {review_id} is not a COMMENTED review on {sha}"
+        )));
+    }
+    if !settings
+        .trusted_reviewers
+        .iter()
+        .any(|trusted| trusted.eq_ignore_ascii_case(&review.2))
+    {
+        return Err(Error::conflict(format!(
+            "review {review_id} is not from a trusted reviewer"
+        )));
+    }
+    let reviews = load_review_facts(&transaction, task_id)?;
+    let newest = crate::reconcile::latest_commented(
+        reviews.iter().filter(|review| review.sha == sha),
+        &settings.trusted_reviewers,
+    )
+    .ok_or_else(|| {
+        Error::conflict(format!(
+            "task {task_id} has no trusted COMMENTED review on {sha}"
+        ))
+    })?;
+    if newest.review_id != review_id {
+        return Err(Error::conflict(format!(
+            "review {review_id} was superseded by COMMENTED review {} on {sha}",
+            newest.review_id
+        )));
+    }
+    let wakeup: i64 = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notify_jobs \
+         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND status = ?4)",
+        params![task_id, sha, review_id, CodeJobStatus::Succeeded.as_str()],
+        |row| row.get(0),
+    )?;
+    if wakeup == 0 {
+        return Err(Error::conflict(format!(
+            "responsible orchestrator wakeup for review {review_id} on {sha} is not confirmed"
+        )));
+    }
+    if let Err(error) = transaction.execute(
+        "INSERT INTO task_decisions (task_id, sha, review_id, decision, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![task_id, sha, review_id, decision.as_str(), created_at_ms],
+    ) {
+        return Err(match &error {
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Error::conflict(format!(
+                    "a decision is already recorded for review {review_id} on {sha}"
+                ))
+            }
+            _ => Error::Database(error),
+        });
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1 WHERE id = ?2 AND status = ?3",
+        params![CHECKED, task_id, AWAITING_DECISION],
+    )?;
+    let task = get_task(&transaction, task_id)?;
+    transaction.commit()?;
+    Ok(task)
+}
+
+/// Whether an exact repair decision exists for this review.
+pub fn repair_decision_exists(
+    connection: &Connection,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+) -> Result<bool> {
+    let found: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_decisions \
+         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND decision = ?4)",
+        params![task_id, sha, review_id, TaskDecision::Repair.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(found != 0)
+}
+
+struct StoredNotifyJob {
+    id: i64,
+    repository_id: i64,
+    task_id: i64,
+    sha: String,
+    review_id: i64,
+    status: String,
+    payload: String,
+    failure: Option<String>,
+    created_at_ms: i64,
+    finished_at_ms: Option<i64>,
+}
+
+impl StoredNotifyJob {
+    fn into_job(self) -> Result<NotifyJob> {
+        Ok(NotifyJob {
+            id: self.id,
+            repository_id: self.repository_id,
+            task_id: self.task_id,
+            sha: self.sha,
+            review_id: self.review_id,
+            status: CodeJobStatus::parse(&self.status)?,
+            payload: serde_json::from_str(&self.payload)?,
+            failure: self.failure,
+            created_at_ms: self.created_at_ms,
+            finished_at_ms: self.finished_at_ms,
+        })
+    }
+}
+
+fn stored_notify_job_row(row: &Row<'_>) -> rusqlite::Result<StoredNotifyJob> {
+    Ok(StoredNotifyJob {
+        id: row.get(0)?,
+        repository_id: row.get(1)?,
+        task_id: row.get(2)?,
+        sha: row.get(3)?,
+        review_id: row.get(4)?,
+        status: row.get(5)?,
+        payload: row.get(6)?,
+        failure: row.get(7)?,
+        created_at_ms: row.get(8)?,
+        finished_at_ms: row.get(9)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use tempfile::TempDir;
+
+    use crate::store::test_support::*;
+    use crate::store::*;
+
+    #[test]
+    fn pending_review_updates_when_it_is_submitted() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-test-repository").expect("repository");
+        set_delivery_settings(
+            &mut connection,
+            repository.id,
+            &DeliverySettings {
+                owner: "owner".to_owned(),
+                name: "repository".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: vec!["compte-rendu".to_owned()],
+                wake_command: None,
+            },
+        )
+        .expect("delivery settings");
+        let task = admit_task(
+            &mut connection,
+            repository.id,
+            SHA,
+            Vec::new(),
+            TaskAuthorization { merge: true },
+        )
+        .expect("task");
+        assert!(task.authorization.merge);
+        connection
+            .execute(
+                "UPDATE tasks SET status = 'checked', candidate_sha = ?1, published_sha = ?1, \
+                 delivery_pending = 1 WHERE id = ?2",
+                rusqlite::params![SHA, task.id],
+            )
+            .expect("checked task");
+
+        upsert_review(
+            &mut connection,
+            task.id,
+            &ReviewFact {
+                review_id: 9,
+                sha: SHA.to_owned(),
+                state: "PENDING".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: String::new(),
+                submitted_at: None,
+            },
+        )
+        .expect("pending review");
+        let checked = crate::store::task::get_checked_task(&connection, repository.id)
+            .expect("checked")
+            .expect("task");
+        let snapshot = load_delivery_task(&connection, checked).expect("snapshot");
+        assert_eq!(snapshot.reviews[0].state, "PENDING");
+        assert!(snapshot.reviews[0].submitted_at.is_none());
+
+        upsert_review(
+            &mut connection,
+            task.id,
+            &ReviewFact {
+                review_id: 9,
+                sha: SHA.to_owned(),
+                state: "APPROVED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "cleared".to_owned(),
+                submitted_at: Some("2026-01-02T03:04:05Z".to_owned()),
+            },
+        )
+        .expect("submitted review");
+        let checked = crate::store::task::get_checked_task(&connection, repository.id)
+            .expect("checked")
+            .expect("task");
+        let snapshot = load_delivery_task(&connection, checked).expect("snapshot");
+        assert_eq!(snapshot.reviews.len(), 1);
+        assert_eq!(snapshot.reviews[0].state, "APPROVED");
+        assert_eq!(
+            snapshot.reviews[0].submitted_at.as_deref(),
+            Some("2026-01-02T03:04:05Z")
+        );
+
+        let reloaded = get_task(&connection, task.id).expect("task");
+        assert!(reloaded.authorization.merge);
+    }
+
+    #[test]
+    fn repair_feedback_keeps_only_the_triggering_review_on_the_reviewed_sha() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 5,
+                sha: CANDIDATE.to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "please fix the boundary".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+            },
+        )
+        .expect("triggering review");
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+                author: "bystander".to_owned(),
+                body: "ignore this review".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:02Z".to_owned()),
+            },
+        )
+        .expect("bystander review");
+        comment(
+            &mut connection,
+            task_id,
+            100,
+            5,
+            CANDIDATE,
+            "fix the edge case",
+        );
+        comment(
+            &mut connection,
+            task_id,
+            101,
+            6,
+            CANDIDATE,
+            "bystander comment",
+        );
+        comment(
+            &mut connection,
+            task_id,
+            102,
+            5,
+            STALE,
+            "comment on an older head",
+        );
+        comment_by(
+            &mut connection,
+            task_id,
+            103,
+            5,
+            CANDIDATE,
+            "bystander",
+            "same review id and commit, different author",
+        );
+
+        let feedback = repair_feedback(
+            &connection,
+            task_id,
+            CANDIDATE,
+            5,
+            &["compte-rendu".to_owned()],
+            false,
+        )
+        .expect("feedback")
+        .expect("triggering feedback");
+        assert_eq!(feedback.review_id, 5);
+        assert_eq!(feedback.reviewed_sha, CANDIDATE);
+        assert_eq!(feedback.body, "please fix the boundary");
+        assert_eq!(
+            feedback.comments,
+            vec![RepairComment {
+                path: "src/lib.rs".to_owned(),
+                line: Some(7),
+                body: "fix the edge case".to_owned(),
+            }],
+            "only the triggering review's comments on the reviewed head may be used"
+        );
+    }
+
+    #[test]
+    fn repair_feedback_requires_a_trusted_changes_requested_review() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 5,
+                sha: CANDIDATE.to_owned(),
+                state: "APPROVED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "cleared".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+            },
+        )
+        .expect("approved review");
+        assert!(
+            repair_feedback(
+                &connection,
+                task_id,
+                CANDIDATE,
+                5,
+                &["compte-rendu".to_owned()],
+                false,
+            )
+            .expect("feedback")
+            .is_none()
+        );
+        assert!(
+            repair_feedback(
+                &connection,
+                task_id,
+                CANDIDATE,
+                5,
+                &["someone-else".to_owned()],
+                false,
+            )
+            .expect("feedback")
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn observed_review_comments_are_replaced_with_the_latest_facts() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        super::replace_observations(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[],
+            &[
+                ReviewCommentFact {
+                    comment_id: 1,
+                    review_id: 5,
+                    sha: CANDIDATE.to_owned(),
+                    author: "compte-rendu".to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    line: Some(3),
+                    body: "old".to_owned(),
+                },
+                ReviewCommentFact {
+                    comment_id: 2,
+                    review_id: 5,
+                    sha: CANDIDATE.to_owned(),
+                    author: "compte-rendu".to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    line: Some(4),
+                    body: "removed".to_owned(),
+                },
+            ],
+            &[],
+        )
+        .expect("first observations");
+        super::replace_observations(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[],
+            &[ReviewCommentFact {
+                comment_id: 1,
+                review_id: 5,
+                sha: CANDIDATE.to_owned(),
+                author: "compte-rendu".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                line: Some(3),
+                body: "updated".to_owned(),
+            }],
+            &[],
+        )
+        .expect("second observations");
+        let task = get_task(&connection, task_id).expect("task");
+        let snapshot = load_delivery_task(&connection, task).expect("snapshot");
+        assert_eq!(snapshot.review_comments.len(), 1);
+        assert_eq!(snapshot.review_comments[0].body, "updated");
+    }
+
+    #[test]
+    fn commented_review_transitions_to_awaiting_decision_and_deduplicates_wakeups() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        local_check_evidence(&connection, task_id);
+
+        let job = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("notify started");
+        assert_eq!(job.payload.review.review_id, 5);
+        assert_eq!(job.payload.review.body, "consider the boundary");
+        assert_eq!(job.payload.sha, CANDIDATE);
+        assert_eq!(job.payload.head_sha.as_deref(), Some(CANDIDATE));
+        assert_eq!(job.payload.local_checks.len(), 1);
+        assert_eq!(job.payload.local_checks[0].id, "acceptance");
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision
+        );
+
+        assert!(
+            start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+                .expect("deduplicated wakeup is not an error")
+                .is_none()
+        );
+        finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("notify finished");
+        assert!(
+            start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+                .expect("completed wakeup is not repeated")
+                .is_none()
+        );
+        assert_eq!(
+            list_notify_jobs(&connection, task_id).expect("jobs").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_decision_is_bound_to_its_sha_and_preserves_the_commented_fact() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        wake(&mut connection, task_id, repository_id);
+
+        let task = record_decision(&mut connection, task_id, CANDIDATE, 5, TaskDecision::Merge)
+            .expect("decision");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+        let snapshot =
+            load_delivery_task(&connection, get_task(&connection, task_id).expect("task"))
+                .expect("snapshot");
+        assert_eq!(snapshot.reviews[0].state, "COMMENTED");
+        assert_eq!(snapshot.decisions.len(), 1);
+        assert_eq!(snapshot.decisions[0].sha, CANDIDATE);
+        assert_eq!(snapshot.decisions[0].review_id, 5);
+        assert_eq!(snapshot.decisions[0].decision, TaskDecision::Merge);
+        assert!(matches!(
+            record_decision(&mut connection, task_id, CANDIDATE, 5, TaskDecision::Merge),
+            Err(crate::error::Error::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn stale_and_unauthorized_decisions_are_rejected() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+
+        let stale = record_decision(&mut connection, task_id, STALE, 5, TaskDecision::Merge)
+            .expect_err("stale head");
+        assert!(matches!(stale, crate::error::Error::Conflict(_)));
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::Checked,
+            "a rejected decision must not move the Task"
+        );
+
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "COMMENTED".to_owned(),
+                author: "bystander".to_owned(),
+                body: "untrusted".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:02Z".to_owned()),
+            },
+        )
+        .expect("bystander review");
+        wake(&mut connection, task_id, repository_id);
+        let unauthorized =
+            record_decision(&mut connection, task_id, CANDIDATE, 6, TaskDecision::Merge)
+                .expect_err("untrusted reviewer");
+        assert!(matches!(unauthorized, crate::error::Error::Conflict(_)));
+
+        let stale_review = record_decision(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            99,
+            TaskDecision::Repair,
+        )
+        .expect_err("unknown review");
+        assert!(matches!(stale_review, crate::error::Error::Conflict(_)));
+    }
+
+    #[test]
+    fn a_decision_for_a_superseded_commented_review_is_rejected() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        wake(&mut connection, task_id, repository_id);
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "COMMENTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "newer feedback".to_owned(),
+                submitted_at: Some("2026-01-02T00:00:00Z".to_owned()),
+            },
+        )
+        .expect("newer COMMENTED review");
+        let job = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 6)
+            .expect("notify newer review")
+            .expect("newer review notified");
+        finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("newer notification finished");
+
+        let superseded =
+            record_decision(&mut connection, task_id, CANDIDATE, 5, TaskDecision::Merge)
+                .expect_err("a superseded review cannot decide the head");
+        assert!(matches!(superseded, crate::error::Error::Conflict(_)));
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision,
+            "the Task must keep waiting for the newest review's decision"
+        );
+
+        let task = record_decision(&mut connection, task_id, CANDIDATE, 6, TaskDecision::Merge)
+            .expect("newest decision");
+        assert_eq!(task.status, TaskStatus::Checked);
+        let snapshot = load_delivery_task(&connection, task).expect("snapshot");
+        assert_eq!(snapshot.decisions.len(), 1);
+        assert_eq!(snapshot.decisions[0].review_id, 6);
+    }
+
+    #[test]
+    fn changes_requested_while_awaiting_decision_inserts_an_executable_repair() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        wake(&mut connection, task_id, repository_id);
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision
+        );
+        upsert_review(
+            &mut connection,
+            task_id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "blocking change".to_owned(),
+                submitted_at: Some("2026-01-02T00:00:00Z".to_owned()),
+            },
+        )
+        .expect("newer changes requested");
+        let feedback = repair_feedback(
+            &connection,
+            task_id,
+            CANDIDATE,
+            6,
+            &["compte-rendu".to_owned()],
+            false,
+        )
+        .expect("feedback")
+        .expect("changes requested feedback");
+        let job = start_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &feedback,
+            "namespace",
+        )
+        .expect("repair")
+        .expect("repair job inserted");
+        assert_eq!(job.repair_review_id, Some(6));
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+    }
+
+    #[test]
+    fn a_decision_before_a_confirmed_wakeup_is_rejected() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        let job = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("notify started");
+        assert!(matches!(
+            record_decision(&mut connection, task_id, CANDIDATE, 5, TaskDecision::Repair),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        finish_notify_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Failed,
+            Some("wake failed"),
+        )
+        .expect("failed notify");
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::Failed
+        );
+    }
+
+    #[test]
+    fn the_orchestrator_payload_is_bounded() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+        connection
+            .execute(
+                "UPDATE github_reviews SET body = ?1 WHERE task_id = ?2 AND review_id = 5",
+                rusqlite::params!["x".repeat(super::MAX_REPAIR_FEEDBACK_LENGTH * 2), task_id],
+            )
+            .expect("large review body");
+        for comment_id in 0i64..100 {
+            comment(
+                &mut connection,
+                task_id,
+                comment_id,
+                5,
+                CANDIDATE,
+                &"y".repeat(10_000),
+            );
+        }
+        let job = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("notify started");
+        assert!(
+            job.payload.review.body.len() <= super::MAX_REPAIR_FEEDBACK_LENGTH + 4,
+            "review feedback must be bounded"
+        );
+        assert!(job.payload.review.comments.len() <= super::MAX_REPAIR_COMMENTS);
+        assert!(
+            serde_json::to_string(&job.payload)
+                .expect("payload json")
+                .len()
+                < 128 * 1024
+        );
+    }
+}
