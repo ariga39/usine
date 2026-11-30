@@ -32,6 +32,7 @@ enum Claim {
 struct CoordinatorState {
     runs: HashMap<i64, ActiveRun>,
     manual: std::collections::HashSet<i64>,
+    campaign_releases: std::collections::HashSet<i64>,
 }
 
 /// Owns automatic per-repository execution and its cancellation lifecycle.
@@ -56,6 +57,7 @@ impl Coordinator {
             state: Mutex::new(CoordinatorState {
                 runs: HashMap::new(),
                 manual: std::collections::HashSet::new(),
+                campaign_releases: std::collections::HashSet::new(),
             }),
             wake: Arc::new(Notify::new()),
             shutdown: CancellationToken::new(),
@@ -265,14 +267,14 @@ impl Coordinator {
             if self.shutdown.is_cancelled() {
                 return Ok(());
             }
-            if let Some(campaign_task_id) = reconcile::decide_campaign(&campaign) {
-                match campaign::release(&self.engine, campaign_task_id, &self.shutdown).await {
-                    Ok(Some(_)) => self.wake(),
-                    Ok(None) => {}
-                    Err(error) => {
-                        eprintln!("usine: cannot release campaign task {campaign_task_id}: {error}")
-                    }
-                }
+            let ready = campaign
+                .proposals
+                .iter()
+                .filter(|proposal| reconcile::campaign_task_ready(&campaign, proposal.id))
+                .map(|proposal| proposal.id)
+                .collect::<Vec<_>>();
+            for campaign_task_id in ready {
+                self.start_campaign_release(campaign_task_id);
             }
         }
         let snapshots = self
@@ -399,6 +401,46 @@ impl Coordinator {
             }
             coordinator.finish_run(task_id, true);
         });
+    }
+
+    fn start_campaign_release(self: &Arc<Self>, campaign_task_id: i64) {
+        if !self.claim_campaign_release(campaign_task_id) {
+            return;
+        }
+        let coordinator = Arc::clone(self);
+        self.tracker.spawn(async move {
+            let result =
+                campaign::release(&coordinator.engine, campaign_task_id, &coordinator.shutdown)
+                    .await;
+            let released = match result {
+                Ok(released) => released.is_some(),
+                Err(error) => {
+                    eprintln!("usine: cannot release campaign task {campaign_task_id}: {error}");
+                    false
+                }
+            };
+            coordinator.finish_campaign_release(campaign_task_id);
+            if released {
+                coordinator.wake();
+            }
+        });
+    }
+
+    fn claim_campaign_release(&self, campaign_task_id: i64) -> bool {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return false,
+        };
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        state.campaign_releases.insert(campaign_task_id)
+    }
+
+    fn finish_campaign_release(&self, campaign_task_id: i64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.campaign_releases.remove(&campaign_task_id);
+        }
     }
 
     fn start_delivery(self: &Arc<Self>, repository_id: i64, task_id: i64, action: DeliveryAction) {

@@ -11,6 +11,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use usine::store::{self, CodeJobStatus};
 
 const USINE: &str = env!("CARGO_BIN_EXE_usine");
 
@@ -447,6 +448,20 @@ case "$scenario" in
         ;;
     esac
     ;;
+  stalled_campaign_fetch)
+    case " $* " in
+      *" fetch "*)
+        case " $* " in
+          *"acme/widgets.git"*)
+            : > "$dir/campaign-fetch-started"
+            while [ ! -f "$dir/campaign-fetch-release" ]; do
+              sleep 0.05
+            done
+            ;;
+        esac
+        ;;
+    esac
+    ;;
 esac
 exec "${FAKE_REAL_GIT:?}" "$@"
 "#;
@@ -718,6 +733,45 @@ fn configure_delivery(
             "compte-rendu",
         ],
     )
+}
+
+fn write_proposals(directory: &Path, name: &str, proposals: Value) -> PathBuf {
+    let path = directory.join(name);
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&proposals).expect("proposal JSON"),
+    )
+    .expect("proposals file");
+    path
+}
+
+fn campaign_get(state: &Path, campaign_id: i64) -> Value {
+    run_json(state, &["campaign", "get", &campaign_id.to_string()])
+}
+
+fn wait_for_campaign_proposal(
+    state: &Path,
+    campaign_id: i64,
+    key: &str,
+    predicate: impl Fn(&Value) -> bool,
+    timeout: Duration,
+) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let campaign = campaign_get(state, campaign_id);
+        let proposal = campaign["proposals"]
+            .as_array()
+            .and_then(|proposals| proposals.iter().find(|proposal| proposal["key"] == key))
+            .unwrap_or_else(|| panic!("{key} must exist in campaign {campaign_id}"))
+            .clone();
+        if predicate(&proposal) {
+            return proposal;
+        }
+        if Instant::now() >= deadline {
+            panic!("campaign proposal {key} did not reach the expected state: {proposal}");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn admit(state: &Path, repository: i64, base_sha: &str, acceptance: &[&str]) -> Value {
@@ -2991,4 +3045,180 @@ fn recovery_continues_when_an_unavailable_repository_still_has_pending_cleanup()
         daemon.log_text()
     );
     daemon.shutdown();
+}
+
+#[test]
+fn stalled_campaign_base_fetch_does_not_block_independent_release_or_code_job() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let state = state_path(&temporary, "state");
+    let campaign_path = temporary.path().join("campaign");
+    let campaign_remote = temporary.path().join("campaign.git");
+    let independent_path = temporary.path().join("independent");
+    init_repository(&campaign_path);
+    init_repository(&independent_path);
+    let campaign_base = head_sha(&campaign_path);
+    let independent_base = head_sha(&independent_path);
+    fs::create_dir_all(&campaign_remote).expect("remote directory");
+    git(&campaign_remote, &["init", "-q", "--bare"]);
+    let campaign_remote_text = campaign_remote.to_str().expect("UTF-8 remote path");
+    git(
+        &campaign_path,
+        &["push", "-q", campaign_remote_text, "HEAD:refs/heads/main"],
+    );
+    git(
+        &campaign_path,
+        &[
+            "config",
+            &format!("url.{campaign_remote_text}.insteadOf"),
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+
+    let daemon = Daemon::start(&state, &fake);
+    let campaign_repository = register(&state, &campaign_path);
+    let campaign_repository_id = campaign_repository["id"]
+        .as_i64()
+        .expect("campaign repository id");
+    let independent_repository = register(&state, &independent_path);
+    let independent_repository_id = independent_repository["id"]
+        .as_i64()
+        .expect("independent repository id");
+    configure(&state, independent_repository_id, "true", &[], 60);
+    configure_delivery(&state, campaign_repository_id, "acme", "widgets", "main");
+    let proposals = write_proposals(
+        temporary.path(),
+        "stalled.json",
+        json!([
+            {
+                "key": "blocked_root",
+                "repository_id": campaign_repository_id,
+                "base_sha": campaign_base,
+                "merge": true,
+            },
+            {
+                "key": "blocked_child",
+                "repository_id": campaign_repository_id,
+                "base_sha": campaign_base,
+                "depends_on": ["blocked_root"],
+            },
+            {
+                "key": "independent",
+                "repository_id": independent_repository_id,
+                "base_sha": independent_base,
+                "depends_on": ["blocked_root"],
+            },
+        ]),
+    );
+    let campaign = run_json(
+        &state,
+        &[
+            "campaign",
+            "publish",
+            "--repository",
+            &campaign_repository_id.to_string(),
+            "--anchor",
+            &campaign_base,
+            "--goal",
+            "prove stalled fetch isolation",
+            "--proposals",
+            proposals.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    let campaign_id = campaign["id"].as_i64().expect("campaign id");
+    let root = wait_for_campaign_proposal(
+        &state,
+        campaign_id,
+        "blocked_root",
+        |proposal| proposal["task_id"].is_number(),
+        Duration::from_secs(10),
+    );
+    let root_task = root["task_id"].as_i64().expect("root task id");
+    assert!(daemon.shutdown().success());
+
+    git(&campaign_path, &["checkout", "-q", "-b", "unverified"]);
+    fs::write(
+        campaign_path.join("unverified.txt"),
+        "not merged on the authorized branch\n",
+    )
+    .expect("unverified file");
+    git(&campaign_path, &["add", "."]);
+    git(
+        &campaign_path,
+        &[
+            "-c",
+            "user.name=Usine Test",
+            "-c",
+            "user.email=usine@example.invalid",
+            "commit",
+            "-qm",
+            "unverified candidate",
+        ],
+    );
+    let unverified = head_sha(&campaign_path);
+    {
+        let mut connection = store::open(&state).expect("database");
+        let job = store::start_code_job(
+            &mut connection,
+            campaign_repository_id,
+            root_task,
+            &campaign_base,
+            "test",
+        )
+        .expect("code job");
+        store::record_code_job_candidate(&mut connection, job.id, &unverified).expect("candidate");
+        store::finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(&unverified),
+            &[],
+            None,
+            false,
+        )
+        .expect("finish code job");
+        store::mark_task_merged(&mut connection, root_task).expect("merged");
+    }
+
+    fake.scenario("stalled_campaign_fetch");
+    let daemon = Daemon::start(&state, &fake);
+    wait_for_file(
+        &fake.data.join("campaign-fetch-started"),
+        Duration::from_secs(10),
+    );
+    let independent = wait_for_campaign_proposal(
+        &state,
+        campaign_id,
+        "independent",
+        |proposal| proposal["task_id"].is_number(),
+        Duration::from_secs(10),
+    );
+    let independent_task = independent["task_id"]
+        .as_i64()
+        .expect("independent task id");
+    let task = wait_for_task_status(
+        &state,
+        &json!({ "id": independent_task }),
+        "checked",
+        Duration::from_secs(10),
+    );
+    assert_eq!(task["base_sha"], independent_base);
+    let campaign = campaign_get(&state, campaign_id);
+    let blocked_child = campaign["proposals"]
+        .as_array()
+        .and_then(|proposals| {
+            proposals
+                .iter()
+                .find(|proposal| proposal["key"] == "blocked_child")
+        })
+        .expect("blocked child");
+    assert!(
+        blocked_child["task_id"].is_null(),
+        "the stalled branch must not admit its dependent"
+    );
+    assert!(
+        !fake.data.join("campaign-fetch-release").exists(),
+        "the campaign fetch must still be stalled when independent work completes"
+    );
+    assert!(daemon.shutdown().success());
 }

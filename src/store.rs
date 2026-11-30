@@ -3254,7 +3254,7 @@ pub fn campaign_release(
             Error::not_found(format!("campaign task {campaign_task_id} does not exist"))
         })?;
     let campaign = load_campaign(connection, campaign_id)?;
-    if crate::reconcile::decide_campaign(&campaign) != Some(campaign_task_id) {
+    if !crate::reconcile::campaign_task_ready(&campaign, campaign_task_id) {
         return Ok(None);
     }
     let proposal = campaign
@@ -4747,10 +4747,10 @@ mod tests {
         assert_eq!(campaign.anchor_sha, SHA);
         assert!(campaign.proposals[0].task_id.is_none());
         assert!(campaign.proposals[1].task_id.is_none());
-        assert_eq!(
-            crate::reconcile::decide_campaign(&campaign),
-            Some(campaign.proposals[0].id)
-        );
+        assert!(crate::reconcile::campaign_task_ready(
+            &campaign,
+            campaign.proposals[0].id
+        ));
 
         let root = release_campaign_task(&mut connection, campaign.proposals[0].id)
             .expect("release root")
@@ -4782,10 +4782,10 @@ mod tests {
             .expect("dependent is ready");
         assert_eq!(release.base_sha, SHA);
         assert_eq!(release.same_repository_candidates, vec![CANDIDATE]);
-        assert_eq!(
-            crate::reconcile::decide_campaign(&campaign),
-            Some(campaign.proposals[1].id)
-        );
+        assert!(crate::reconcile::campaign_task_ready(
+            &campaign,
+            campaign.proposals[1].id
+        ));
         assert!(matches!(
             release_campaign_task(&mut connection, campaign.proposals[1].id),
             Err(crate::error::Error::Invalid(_))
@@ -4865,10 +4865,10 @@ mod tests {
             campaign.proposals[0].task_status,
             Some(TaskStatus::ReviewedPr)
         );
-        assert_eq!(
-            crate::reconcile::decide_campaign(&campaign),
-            Some(campaign.proposals[1].id)
-        );
+        assert!(crate::reconcile::campaign_task_ready(
+            &campaign,
+            campaign.proposals[1].id
+        ));
         let after = release_campaign_task(&mut connection, campaign.proposals[1].id)
             .expect("release dependent")
             .expect("dependent released");
@@ -4945,7 +4945,12 @@ mod tests {
         let mut released = 0;
         loop {
             let campaign = get_campaign(&connection, campaign.id).expect("campaign");
-            let Some(campaign_task_id) = crate::reconcile::decide_campaign(&campaign) else {
+            let Some(campaign_task_id) = campaign
+                .proposals
+                .iter()
+                .find(|proposal| crate::reconcile::campaign_task_ready(&campaign, proposal.id))
+                .map(|proposal| proposal.id)
+            else {
                 break;
             };
             assert!(
@@ -4962,6 +4967,39 @@ mod tests {
                 .proposals
                 .iter()
                 .all(|proposal| proposal.task_id.is_some())
+        );
+    }
+
+    #[test]
+    fn releases_an_independent_ready_proposal_without_ordering_rank() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-order").expect("repo");
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![
+                    proposal("first", repository.id, Vec::new()),
+                    proposal("second", repository.id, Vec::new()),
+                ],
+            ),
+        )
+        .expect("campaign");
+        let release = super::campaign_release(&connection, campaign.proposals[1].id)
+            .expect("release facts")
+            .expect("the selected proposal is independently ready");
+        assert_eq!(release.campaign_task_id, campaign.proposals[1].id);
+        let task = release_campaign_task(&mut connection, campaign.proposals[1].id)
+            .expect("release second")
+            .expect("second released");
+        assert_eq!(task.acceptance, vec!["second is accepted".to_owned()]);
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert!(campaign.proposals[0].task_id.is_none());
+        assert_eq!(
+            campaign.proposals[1].task_status,
+            Some(TaskStatus::Admitted)
         );
     }
 }
