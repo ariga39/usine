@@ -2133,10 +2133,6 @@ fn replace_observations_in(
         "DELETE FROM github_review_comments WHERE task_id = ?1",
         [task_id],
     )?;
-    connection.execute(
-        "DELETE FROM github_check_runs WHERE task_id = ?1 AND sha = ?2",
-        params![task_id, head_sha],
-    )?;
     for review in reviews {
         connection.execute(
             "INSERT INTO github_reviews \
@@ -2170,6 +2166,19 @@ fn replace_observations_in(
             ],
         )?;
     }
+    replace_checks_in(connection, task_id, head_sha, checks)
+}
+
+fn replace_checks_in(
+    connection: &Connection,
+    task_id: i64,
+    head_sha: &str,
+    checks: &[CheckFact],
+) -> Result<()> {
+    connection.execute(
+        "DELETE FROM github_check_runs WHERE task_id = ?1 AND sha = ?2",
+        params![task_id, head_sha],
+    )?;
     for check in checks {
         connection.execute(
             "INSERT OR REPLACE INTO github_check_runs \
@@ -2217,6 +2226,32 @@ pub fn record_observation(
         return Ok(false);
     }
     replace_observations_in(&transaction, task_id, head_sha, reviews, comments, checks)?;
+    record_pull_request_in(&transaction, task_id, pr)?;
+    transaction.commit()?;
+    Ok(true)
+}
+
+/// Refresh one still-open `reviewed_pr` delivery before Campaign acceptance.
+///
+/// Only the exact observed candidate's selected checks and pull-request state
+/// are replaced. Merged deliveries are immutable and are never reread.
+pub fn refresh_campaign_observation(
+    connection: &mut Connection,
+    task_id: i64,
+    expected_published_sha: Option<&str>,
+    head_sha: &str,
+    checks: &[CheckFact],
+    pr: &PullRequestFact,
+) -> Result<bool> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.status != TaskStatus::ReviewedPr
+        || task.published_sha.as_deref() != expected_published_sha
+        || pr.head_sha != head_sha
+    {
+        return Ok(false);
+    }
+    replace_checks_in(&transaction, task_id, head_sha, checks)?;
     record_pull_request_in(&transaction, task_id, pr)?;
     transaction.commit()?;
     Ok(true)
@@ -2370,6 +2405,48 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
         let Some(delivery) = delivery else {
             continue;
         };
+        let settings = serde_json::from_str::<DeliverySettings>(&delivery)?;
+        get_repository(connection, repository_id)?;
+        observations.push(DeliveryObservation {
+            task_id,
+            settings,
+            pr_number,
+            published_sha,
+        });
+    }
+    Ok(observations)
+}
+
+/// The still-open `reviewed_pr` deliveries that one Campaign assessment needs.
+///
+/// Merged deliveries are immutable and absent, so historical accepted work is
+/// never polled or reread.
+pub fn campaign_delivery_observations(
+    connection: &Connection,
+    campaign_id: i64,
+) -> Result<Vec<DeliveryObservation>> {
+    let mut statement = connection.prepare(
+        "SELECT t.id, t.repository_id, p.number, t.delivery, t.published_sha \
+         FROM campaign_tasks ct \
+         JOIN tasks t ON t.id = ct.task_id \
+         JOIN pull_requests p ON p.task_id = t.id \
+         WHERE ct.campaign_id = ?1 AND t.status = ?2 AND t.delivery IS NOT NULL \
+         ORDER BY t.id",
+    )?;
+    let rows = statement
+        .query_map(params![campaign_id, REVIEWED_PR], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let mut observations = Vec::with_capacity(rows.len());
+    for (task_id, repository_id, pr_number, delivery, published_sha) in rows {
         let settings = serde_json::from_str::<DeliverySettings>(&delivery)?;
         get_repository(connection, repository_id)?;
         observations.push(DeliveryObservation {
@@ -3623,37 +3700,43 @@ pub fn campaign_release(
     }
     let mut same_repository_candidates = Vec::new();
     for dependency in &proposal.dependencies {
-        let predecessor = crate::reconcile::campaign_effective_predecessor(&campaign, dependency)
-            .ok_or_else(|| {
-            Error::internal(format!(
+        let predecessors = crate::reconcile::campaign_effective_predecessors(
+            &campaign,
+            dependency,
+            proposal.repository_id,
+        );
+        if predecessors.is_empty() {
+            return Err(Error::internal(format!(
                 "proposal {} has no delivered predecessor for {dependency}",
                 proposal.key
-            ))
-        })?;
-        if predecessor.repository_id != proposal.repository_id {
-            continue;
+            )));
         }
-        let task_id = predecessor.task_id.ok_or_else(|| {
-            Error::internal(format!(
-                "same-repository predecessor {} is not released",
-                predecessor.key
-            ))
-        })?;
-        let candidate_sha = connection
-            .query_row(
-                "SELECT candidate_sha FROM tasks WHERE id = ?1",
-                [task_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-            .ok_or_else(|| {
-                Error::invalid(format!(
-                    "merged same-repository predecessor {} has no candidate SHA",
+        for predecessor in predecessors {
+            if predecessor.repository_id != proposal.repository_id {
+                continue;
+            }
+            let task_id = predecessor.task_id.ok_or_else(|| {
+                Error::internal(format!(
+                    "same-repository predecessor {} is not released",
                     predecessor.key
                 ))
             })?;
-        same_repository_candidates.push(candidate_sha);
+            let candidate_sha = connection
+                .query_row(
+                    "SELECT candidate_sha FROM tasks WHERE id = ?1",
+                    [task_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "merged same-repository predecessor {} has no candidate SHA",
+                        predecessor.key
+                    ))
+                })?;
+            same_repository_candidates.push(candidate_sha);
+        }
     }
     same_repository_candidates.sort();
     same_repository_candidates.dedup();
@@ -3798,55 +3881,65 @@ pub fn propose_campaign_tasks(
                 proposal.key
             )));
         }
-        if let Some(target_key) = &proposal.resolves {
-            validate_text("resolves", target_key)?;
-            if target_key == &proposal.key {
-                return Err(Error::invalid(format!(
-                    "proposal {} cannot resolve itself",
+        let target_key = proposal.resolves.as_ref().ok_or_else(|| {
+            Error::invalid(format!(
+                "corrective proposal {} must resolve one original proposal",
+                proposal.key
+            ))
+        })?;
+        validate_text("resolves", target_key)?;
+        if target_key == &proposal.key {
+            return Err(Error::invalid(format!(
+                "proposal {} cannot resolve itself",
+                proposal.key
+            )));
+        }
+        let target = campaign
+            .proposals
+            .iter()
+            .find(|candidate| &candidate.key == target_key)
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "proposal {} resolves unknown proposal {target_key}",
                     proposal.key
-                )));
-            }
-            let target = campaign
-                .proposals
-                .iter()
-                .find(|candidate| &candidate.key == target_key)
-                .ok_or_else(|| {
-                    Error::invalid(format!(
-                        "proposal {} resolves unknown proposal {target_key}",
-                        proposal.key
-                    ))
-                })?;
-            if target.task_status != Some(TaskStatus::Failed) {
-                return Err(Error::conflict(format!(
-                    "proposal {} can only resolve a failed proposal; {target_key} is {}",
-                    proposal.key,
-                    target
-                        .task_status
-                        .map_or("unreleased".to_owned(), |status| status.as_str().to_owned())
-                )));
-            }
-            if target.repository_id != proposal.repository_id {
-                return Err(Error::invalid(format!(
-                    "proposal {} must resolve {target_key} in its original repository",
-                    proposal.key
-                )));
-            }
-            if proposal
-                .dependencies
-                .iter()
-                .any(|dependency| dependency == target_key)
-            {
-                return Err(Error::invalid(format!(
-                    "proposal {} cannot depend on the gap it resolves",
-                    proposal.key
-                )));
-            }
-            if proposal.authorization.merge && !target.authorization.merge {
-                return Err(Error::invalid(format!(
-                    "proposal {} expands merge authority beyond {target_key}",
-                    proposal.key
-                )));
-            }
+                ))
+            })?;
+        if target.corrective {
+            return Err(Error::invalid(format!(
+                "proposal {} must resolve an original proposal, not corrective attempt {target_key}",
+                proposal.key
+            )));
+        }
+        if target.task_status != Some(TaskStatus::Failed) {
+            return Err(Error::conflict(format!(
+                "proposal {} can only resolve a failed proposal; {target_key} is {}",
+                proposal.key,
+                target
+                    .task_status
+                    .map_or("unreleased".to_owned(), |status| status.as_str().to_owned())
+            )));
+        }
+        if target.repository_id != proposal.repository_id {
+            return Err(Error::invalid(format!(
+                "proposal {} must resolve {target_key} in its original repository",
+                proposal.key
+            )));
+        }
+        if proposal
+            .dependencies
+            .iter()
+            .any(|dependency| dependency == target_key)
+        {
+            return Err(Error::invalid(format!(
+                "proposal {} cannot depend on the gap it resolves",
+                proposal.key
+            )));
+        }
+        if proposal.authorization.merge && !target.authorization.merge {
+            return Err(Error::invalid(format!(
+                "proposal {} expands merge authority beyond {target_key}",
+                proposal.key
+            )));
         }
         let mut seen = std::collections::HashSet::new();
         for dependency in &proposal.dependencies {
@@ -6256,6 +6349,61 @@ mod tests {
             ),
             Err(crate::error::Error::Conflict(_))
         ));
+
+        replace_observations(&mut connection, task.id, CANDIDATE, &[], &[], &passing)
+            .expect("restored passing check");
+        let refreshed = super::refresh_campaign_observation(
+            &mut connection,
+            task.id,
+            Some(CANDIDATE),
+            SHA,
+            &[CheckFact {
+                sha: SHA.to_owned(),
+                name: "old-check".to_owned(),
+                run_id: 2,
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+            }],
+            &PullRequestFact {
+                number: 9,
+                url: "https://github.com/acme/widgets/pull/9".to_owned(),
+                state: "open".to_owned(),
+                head_sha: SHA.to_owned(),
+                head_ref: "usine/test".to_owned(),
+                base_branch: "main".to_owned(),
+                merged: false,
+            },
+        )
+        .expect("refresh reviewed PR");
+        assert!(refreshed);
+        assert!(
+            !crate::reconcile::campaign_evidence_satisfied(
+                &get_campaign(&connection, campaign.id).expect("refreshed campaign")
+            ),
+            "a moved reviewed PR head is not accepted evidence"
+        );
+        assert!(matches!(
+            record_campaign_assessment(
+                &mut connection,
+                campaign.id,
+                Some(&trigger),
+                CampaignVerdict::Satisfied,
+                "the pull request moved",
+            ),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        connection
+            .execute(
+                "UPDATE tasks SET status = ?1 WHERE id = ?2",
+                params![TaskStatus::Merged.as_str(), task.id],
+            )
+            .expect("merged task");
+        assert!(
+            super::campaign_delivery_observations(&connection, campaign.id)
+                .expect("campaign observations")
+                .is_empty(),
+            "merged deliveries are immutable and are not reread"
+        );
     }
 
     #[test]
@@ -6448,5 +6596,129 @@ mod tests {
                 .task_status,
             Some(TaskStatus::Checked)
         );
+    }
+
+    #[test]
+    fn a_merged_correction_supplies_the_integrated_base_for_a_same_repository_dependent() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-merged-base").expect("repo");
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![
+                    proposal("root", repository.id, Vec::new()),
+                    proposal("child", repository.id, vec!["root"]),
+                ],
+            ),
+        )
+        .expect("campaign");
+        let root = release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release")
+            .expect("root released");
+        let job = start_code_job(&mut connection, repository.id, root.id, SHA, "namespace")
+            .expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Failed,
+            None,
+            &[],
+            Some("implementer failed"),
+            false,
+        )
+        .expect("failed root");
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        let crate::reconcile::CampaignDecision::StartAssessment { trigger, .. } =
+            crate::reconcile::decide_campaign(&campaign)
+        else {
+            panic!("assessment required");
+        };
+        let job = start_campaign_notify_job(&mut connection, campaign.id, &trigger)
+            .expect("notify")
+            .expect("wakeup");
+        finish_campaign_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup succeeded");
+        record_campaign_assessment(
+            &mut connection,
+            campaign.id,
+            Some(&trigger),
+            CampaignVerdict::Gaps,
+            "root failed",
+        )
+        .expect("gaps assessment");
+        let mut reviewed = proposal("reviewed-fix", repository.id, Vec::new());
+        reviewed.resolves = Some("root".to_owned());
+        let mut merged = proposal("merged-fix", repository.id, Vec::new());
+        merged.resolves = Some("root".to_owned());
+        let campaign = propose_campaign_tasks(&mut connection, campaign.id, &[reviewed, merged])
+            .expect("corrective attempts");
+        let reviewed_id = campaign
+            .proposals
+            .iter()
+            .find(|proposal| proposal.key == "reviewed-fix")
+            .map(|proposal| proposal.id)
+            .expect("reviewed correction");
+        let merged_id = campaign
+            .proposals
+            .iter()
+            .find(|proposal| proposal.key == "merged-fix")
+            .map(|proposal| proposal.id)
+            .expect("merged correction");
+        let child_id = campaign
+            .proposals
+            .iter()
+            .find(|proposal| proposal.key == "child")
+            .map(|proposal| proposal.id)
+            .expect("child");
+        let reviewed_task = release_campaign_task(&mut connection, reviewed_id)
+            .expect("release")
+            .expect("reviewed correction released");
+        let merged_task = release_campaign_task(&mut connection, merged_id)
+            .expect("release")
+            .expect("merged correction released");
+        for (task_id, candidate) in [(reviewed_task.id, REPAIRED), (merged_task.id, CANDIDATE)] {
+            let job = start_code_job(&mut connection, repository.id, task_id, SHA, "namespace")
+                .expect("code job");
+            finish_code_job(
+                &mut connection,
+                job.id,
+                CodeJobStatus::Succeeded,
+                Some(candidate),
+                &[],
+                None,
+                false,
+            )
+            .expect("verified correction");
+        }
+        connection
+            .execute(
+                "UPDATE tasks SET status = ?1 WHERE id = ?2",
+                params![TaskStatus::ReviewedPr.as_str(), reviewed_task.id],
+            )
+            .expect("reviewed correction status");
+        connection
+            .execute(
+                "UPDATE tasks SET status = ?1 WHERE id = ?2",
+                params![TaskStatus::Merged.as_str(), merged_task.id],
+            )
+            .expect("merged correction status");
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert!(crate::reconcile::campaign_task_ready(&campaign, child_id));
+        let release = super::campaign_release(&connection, child_id)
+            .expect("release facts")
+            .expect("child ready");
+        assert_eq!(
+            release.same_repository_candidates,
+            vec![CANDIDATE.to_owned()],
+            "the earlier reviewed_pr attempt must not shadow the merged correction"
+        );
+        let child = super::release_campaign_task_at(&mut connection, child_id, Some(CANDIDATE))
+            .expect("release child")
+            .expect("child released");
+        assert_eq!(child.status, TaskStatus::Admitted);
+        assert_eq!(child.base_sha, CANDIDATE);
     }
 }

@@ -1619,6 +1619,7 @@ fn wakes_campaign_assessment_once_and_accepts_matching_exact_sha_evidence() {
             "key": "only",
             "repository_id": repository_id,
             "base_sha": base,
+            "merge": true,
         }]),
     );
     let campaign = run_json(
@@ -1693,15 +1694,15 @@ fn wakes_campaign_assessment_once_and_accepts_matching_exact_sha_evidence() {
             &PullRequestFact {
                 number: 7,
                 url: "https://github.com/acme/widgets/pull/7".to_owned(),
-                state: "open".to_owned(),
+                state: "closed".to_owned(),
                 head_sha: candidate.clone(),
                 head_ref: branch,
                 base_branch: "main".to_owned(),
-                merged: false,
+                merged: true,
             },
         )
         .expect("published pull request");
-        store::mark_task_reviewed_pr(&mut connection, task_id).expect("reviewed PR");
+        store::mark_task_merged(&mut connection, task_id).expect("merged");
     }
 
     let daemon = Daemon::start(&state);
@@ -1819,6 +1820,7 @@ fn verified_corrective_work_resolves_the_assessed_failed_proposal() {
             "key": "root",
             "repository_id": repository_id,
             "base_sha": base,
+            "merge": true,
         }]),
     );
     let campaign = run_json(
@@ -1901,6 +1903,7 @@ fn verified_corrective_work_resolves_the_assessed_failed_proposal() {
             "repository_id": repository_id,
             "base_sha": base,
             "acceptance": ["the corrective Task repairs the failed root"],
+            "merge": true,
             "resolves": "root",
         }]),
     );
@@ -1967,16 +1970,15 @@ fn verified_corrective_work_resolves_the_assessed_failed_proposal() {
             &PullRequestFact {
                 number: 8,
                 url: "https://github.com/acme/widgets/pull/8".to_owned(),
-                state: "open".to_owned(),
+                state: "closed".to_owned(),
                 head_sha: candidate.clone(),
                 head_ref: branch,
                 base_branch: "main".to_owned(),
-                merged: false,
+                merged: true,
             },
         )
         .expect("corrective publication");
-        store::mark_task_reviewed_pr(&mut connection, corrective_task_id)
-            .expect("corrective reviewed PR");
+        store::mark_task_merged(&mut connection, corrective_task_id).expect("corrective merged");
     }
 
     let daemon = Daemon::start(&state);
@@ -2023,10 +2025,7 @@ fn verified_corrective_work_resolves_the_assessed_failed_proposal() {
     assert_eq!(accepted["status"], json!("accepted"));
     assert_eq!(accepted["assessment"]["accepted"], json!(true));
     assert_eq!(accepted["proposals"][0]["task_status"], json!("failed"));
-    assert_eq!(
-        accepted["proposals"][1]["task_status"],
-        json!("reviewed_pr")
-    );
+    assert_eq!(accepted["proposals"][1]["task_status"], json!("merged"));
     assert_eq!(accepted["proposals"][1]["resolves"], json!("root"));
     assert!(daemon.shutdown().success());
 }
