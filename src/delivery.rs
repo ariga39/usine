@@ -275,6 +275,14 @@ impl DeliveryRuntime {
         if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
             return Err(interrupted_error(control));
         }
+        if self
+            .engine
+            .with(|connection| store::delivery_merge_dispatched(connection, task_id))?
+        {
+            return Err(Error::busy(format!(
+                "merge outcome for task {task_id} is still being observed"
+            )));
+        }
         let job = self.engine.with(|connection| {
             store::start_delivery_job(
                 connection,
@@ -449,8 +457,6 @@ impl DeliveryRuntime {
             self.release_ownership(task.id);
             Err(Error::conflict(failure))
         } else {
-            self.engine
-                .with(|connection| store::clear_task_dispatches(connection, task.id))?;
             self.engine.with(|connection| {
                 store::finish_delivery_job(
                     connection,
@@ -675,8 +681,8 @@ impl DeliveryRuntime {
                     .with(|connection| store::clear_task_dispatches(connection, task.id))?;
                 self.release_ownership(task.id);
             } else {
-                self.engine
-                    .with(|connection| store::clear_task_dispatches(connection, task.id))?;
+                // A dispatched merge with an open PR may still merge; keep the
+                // dispatch so cancellation and another merge remain blocked.
             }
         }
         Ok(())
@@ -1473,7 +1479,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ambiguous_merge_keeps_delivery_pending_until_retry() {
+    async fn ambiguous_open_merge_preserves_dispatch_until_late_observation() {
         let fixture = Fixture::new(true).await;
         let control = RunControl::detached();
         fixture
@@ -1496,19 +1502,64 @@ mod tests {
             .expect("task");
         assert_eq!(task.status, TaskStatus::Checked);
         assert!(task.delivery_pending);
-
-        fixture.merge_5xx.store(false, Ordering::SeqCst);
-        fixture
+        assert!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch"),
+            "an ambiguous merge keeps its dispatch for observation"
+        );
+        let error = fixture
+            .runtime
+            .engine
+            .with(|connection| store::cancel_task(connection, fixture.task_id))
+            .expect_err("dispatched ambiguous merge cannot be cancelled");
+        assert!(matches!(error, crate::error::Error::Conflict(_)));
+        let error = fixture
             .runtime
             .merge(fixture.task_id, &fixture.candidate, 1, &control)
             .await
-            .expect("retry merge");
+            .expect_err("another merge must wait for observation");
+        assert!(matches!(error, crate::error::Error::Busy(_)));
+        assert_eq!(fixture.merges.lock().expect("merges").len(), 1);
+
+        fixture.merge_5xx.store(false, Ordering::SeqCst);
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["state"] = json!("closed");
+            pulls[0]["merged"] = json!(true);
+        }
+        fixture.runtime.observe_all().await.expect("observe merge");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::ConfirmMerged {
+                task_id: fixture.task_id
+            }
+        );
+        fixture
+            .runtime
+            .confirm_merged(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("confirm late merge");
         let task = fixture
             .runtime
             .engine
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
         assert_eq!(task.status, TaskStatus::Merged);
+        assert!(
+            !fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch"),
+            "verified merge clears the dispatch"
+        );
     }
 
     #[tokio::test]
@@ -1675,6 +1726,50 @@ mod tests {
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
         assert_eq!(task.status, TaskStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn cancel_before_delivery_claim_releases_this_tasks_ownership() {
+        let fixture = Fixture::new(false).await;
+        let first = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let repository = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_repository(connection, first.repository_id))
+            .expect("repository");
+        let second = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                admit_task(
+                    connection,
+                    first.repository_id,
+                    &first.base_sha,
+                    Vec::new(),
+                    TaskAuthorization { merge: false },
+                )
+            })
+            .expect("second task");
+        let owner = crate::git::delivery_owner_id(fixture.runtime.engine.namespace(), second.id);
+        crate::git::claim_delivery_owner(&repository.common_dir, &owner).expect("claim");
+        assert!(
+            crate::git::delivery_owner(&repository.common_dir)
+                .expect("owner")
+                .is_some()
+        );
+
+        let coordinator = crate::coordinator::Coordinator::new(Arc::clone(&fixture.runtime.engine));
+        let cancelled = coordinator.cancel_task(second.id).await.expect("cancel");
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        assert!(
+            crate::git::delivery_owner(&repository.common_dir)
+                .expect("owner")
+                .is_none()
+        );
     }
 
     #[tokio::test]

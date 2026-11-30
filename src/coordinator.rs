@@ -113,9 +113,6 @@ impl Coordinator {
 
     /// Cancel one Task immediately, whether queued or awaiting delivery.
     pub async fn cancel_task(&self, task_id: i64) -> Result<Task> {
-        let before = self
-            .engine
-            .with(|connection| store::get_task(connection, task_id))?;
         let cancelled = self
             .engine
             .with(|connection| store::cancel_task(connection, task_id));
@@ -125,12 +122,10 @@ impl Coordinator {
                     run.cancel.cancel();
                     run.finished.cancelled().await;
                 }
-                if before.delivery_pending {
-                    if let Err(error) = self.engine.release_delivery_ownership(task_id) {
-                        eprintln!(
-                            "usine: cannot release delivery ownership for task {task_id}: {error}"
-                        );
-                    }
+                if let Err(error) = self.engine.release_delivery_ownership(task_id) {
+                    eprintln!(
+                        "usine: cannot release delivery ownership for task {task_id}: {error}"
+                    );
                 }
             }
             Err(Error::Conflict(_))

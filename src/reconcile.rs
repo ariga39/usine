@@ -455,6 +455,36 @@ mod tests {
     }
 
     #[test]
+    fn bot_login_matches_exactly_without_alias_normalization() {
+        let reviews = [
+            review(1, CANDIDATE, "APPROVED", "compte-rendu[bot]"),
+            review(2, CANDIDATE, "APPROVED", "compte-rendu"),
+        ];
+        assert_eq!(
+            review_verdict(reviews.iter(), &["Compte-Rendu[BOT]".to_owned()]),
+            ReviewVerdict {
+                approved: true,
+                changes_requested: false
+            }
+        );
+        assert_eq!(
+            review_verdict(reviews.iter(), &["compte-rendu".to_owned()]),
+            ReviewVerdict {
+                approved: true,
+                changes_requested: false
+            },
+            "the configured human login matches only the human record"
+        );
+        let bot_only = [review(1, CANDIDATE, "APPROVED", "compte-rendu[bot]")];
+        assert!(!review_verdict(bot_only.iter(), &["compte-rendu".to_owned()]).approved);
+        let human_only = [review(2, CANDIDATE, "APPROVED", "compte-rendu")];
+        assert!(
+            !review_verdict(human_only.iter(), &["Compte-Rendu[BOT]".to_owned()]).approved,
+            "a similarly named human must not satisfy the bot login"
+        );
+    }
+
+    #[test]
     fn dismissed_later_approval_does_not_erase_unresolved_changes_requested() {
         let reviews = [
             review(1, CANDIDATE, "CHANGES_REQUESTED", "reviewer-a"),
