@@ -228,14 +228,11 @@ pub enum CampaignCommand {
         #[arg(long)]
         trigger: Option<String>,
         /// What the responsible orchestrator concluded about the Goal.
-        #[arg(long, value_enum, alias = "decision")]
+        #[arg(long, value_enum)]
         verdict: AssessmentVerdictArgument,
         /// Bounded explanation of the verdict.
         #[arg(long, default_value = "")]
         summary: String,
-        /// Optional JSON array of corrective Task proposals.
-        #[arg(long, value_name = "PATH")]
-        proposals: Option<PathBuf>,
     },
     /// Append authorized corrective Task proposals without rewriting the Goal.
     Propose {
@@ -460,23 +457,15 @@ async fn execute(cli: &Cli) -> Result<()> {
                 trigger,
                 verdict,
                 summary,
-                proposals,
-            } => {
-                let proposals = match proposals {
-                    Some(path) => read_proposals_array(&path)?,
-                    None => Value::Array(Vec::new()),
-                };
-                (
-                    Method::POST,
-                    format!("/campaigns/{campaign_id}/assess"),
-                    Some(json!({
-                        "trigger": trigger,
-                        "verdict": crate::store::CampaignVerdict::from(*verdict),
-                        "summary": summary,
-                        "proposals": proposals,
-                    })),
-                )
-            }
+            } => (
+                Method::POST,
+                format!("/campaigns/{campaign_id}/assess"),
+                Some(json!({
+                    "trigger": trigger,
+                    "verdict": crate::store::CampaignVerdict::from(*verdict),
+                    "summary": summary,
+                })),
+            ),
             CampaignCommand::Propose {
                 campaign_id,
                 proposals,
@@ -484,7 +473,7 @@ async fn execute(cli: &Cli) -> Result<()> {
                 Method::POST,
                 format!("/campaigns/{campaign_id}/proposals"),
                 Some(json!({
-                    "proposals": read_proposals_array(&proposals)?,
+                    "proposals": read_proposals_array(proposals)?,
                 })),
             ),
         },

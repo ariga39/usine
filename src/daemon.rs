@@ -222,7 +222,6 @@ fn router(state: AppState) -> Router {
         .route("/campaigns/{id}", get(get_campaign))
         .route("/campaigns/{id}/checkpoint", post(checkpoint_campaign))
         .route("/campaigns/{id}/assess", post(assess_campaign))
-        .route("/campaigns/{id}/decide", post(assess_campaign))
         .route("/campaigns/{id}/proposals", post(propose_campaign))
         .with_state(state)
 }
@@ -398,8 +397,6 @@ struct AssessCampaign {
     verdict: CampaignVerdict,
     #[serde(default)]
     summary: String,
-    #[serde(default)]
-    proposals: Vec<campaign::ProposalRequest>,
 }
 
 async fn assess_campaign(
@@ -414,11 +411,6 @@ async fn assess_campaign(
         input.verdict,
         &input.summary,
     )?;
-    let campaign = if input.proposals.is_empty() {
-        campaign
-    } else {
-        campaign::propose(&state.engine, id, input.proposals).await?
-    };
     state.coordinator.wake();
     Ok(Json(campaign))
 }

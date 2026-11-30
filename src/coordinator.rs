@@ -72,7 +72,7 @@ impl Coordinator {
         self.engine.recover_interrupted_jobs().await?;
         self.delivery.recover_interrupted_jobs().await?;
         self.engine
-            .with(|connection| store::mark_running_campaign_notify_jobs_interrupted(connection))?;
+            .with(store::mark_running_campaign_notify_jobs_interrupted)?;
         self.engine.recover_delivery_ownership().await?;
         self.wake();
         Ok(())

@@ -3437,7 +3437,7 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
                         "campaign proposal {proposal_id} references missing task {task_id}"
                     ))
                 })?;
-            let entry = delivery.get_or_insert_with(|| CampaignDeliveryEvidence {
+            let entry = delivery.get_or_insert(CampaignDeliveryEvidence {
                 branch: None,
                 published_sha: None,
                 pr_number: None,
