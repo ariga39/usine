@@ -65,6 +65,15 @@ pub struct CheckEvidence {
     pub output: String,
 }
 
+impl CheckEvidence {
+    pub fn kind_text(&self) -> &'static str {
+        match self.kind {
+            CheckKind::Project => "project check",
+            CheckKind::Acceptance => "acceptance check",
+        }
+    }
+}
+
 /// One single-shot `CodeJob` attempt.
 #[derive(Debug, Serialize)]
 pub struct CodeJob {

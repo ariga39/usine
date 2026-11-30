@@ -1431,6 +1431,7 @@ fn refuses_campaign_release_without_a_verified_authorized_base() {
         trusted_reviewers: vec!["compte-rendu".to_owned()],
         checks: vec!["compte-rendu".to_owned()],
         wake_command: None,
+        merge_method: Default::default(),
     };
     {
         let mut connection = store::open(&state).expect("database");

@@ -388,7 +388,7 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
     let mut statement = connection.prepare(
         "SELECT t.id, t.repository_id, p.number, t.delivery, t.published_sha \
          FROM tasks t \
-         JOIN repository_delivery d ON d.repository_id = t.repository_id \
+         JOIN repositories d ON d.id = t.repository_id \
          JOIN pull_requests p ON p.task_id = t.id \
          WHERE t.status IN (?1, ?2) AND t.delivery_pending = 1 ORDER BY t.id",
     )?;
@@ -536,7 +536,6 @@ mod tests {
                     command: "true".to_owned(),
                     timeout_ms: 1000,
                 },
-                acceptance_checks: Vec::new(),
             },
         )
         .expect("configuration");
@@ -581,6 +580,7 @@ mod tests {
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: vec!["compte-rendu".to_owned()],
                 wake_command: None,
+                merge_method: Default::default(),
             },
         )
         .expect("delivery settings");
