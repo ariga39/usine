@@ -192,6 +192,7 @@ pub struct Task {
     pub published_sha: Option<String>,
     pub pr_number: Option<i64>,
     pub pr_url: Option<String>,
+    pub delivery_pending: bool,
     pub authorization: TaskAuthorization,
     pub failure: Option<String>,
 }
@@ -524,6 +525,12 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
     ensure_column(
         &connection,
         "tasks",
+        "delivery_pending",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        &connection,
+        "tasks",
         "merge_authorized",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
@@ -816,8 +823,9 @@ fn get_checked_task(connection: &Connection, repository_id: i64) -> Result<Optio
     connection
         .query_row(
             "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure, \
-                    published_sha, pr_number, pr_url, merge_authorized \
-             FROM tasks WHERE repository_id = ?1 AND status = ?2 ORDER BY id LIMIT 1",
+                    published_sha, pr_number, pr_url, delivery_pending, merge_authorized \
+             FROM tasks WHERE repository_id = ?1 AND status = ?2 AND delivery_pending = 1 \
+             ORDER BY id LIMIT 1",
             params![repository_id, CHECKED],
             stored_task_row,
         )
@@ -938,7 +946,7 @@ pub fn get_task(connection: &Connection, id: i64) -> Result<Task> {
     let stored = connection
         .query_row(
             "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure, \
-                    published_sha, pr_number, pr_url, merge_authorized \
+                    published_sha, pr_number, pr_url, delivery_pending, merge_authorized \
              FROM tasks WHERE id = ?1",
             [id],
             stored_task_row,
@@ -955,7 +963,9 @@ pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
     if task.status == TaskStatus::Cancelled {
         return Err(Error::conflict(format!("task {id} is already cancelled")));
     }
-    if !matches!(task.status, TaskStatus::Admitted | TaskStatus::Checked) {
+    if !matches!(task.status, TaskStatus::Admitted)
+        && !(task.status == TaskStatus::Checked && task.delivery_pending)
+    {
         return Err(Error::conflict(format!(
             "task {id} is {} and cannot be cancelled",
             task.status.as_str()
@@ -1002,7 +1012,8 @@ pub fn fail_delivery_task(connection: &mut Connection, id: i64, failure: &str) -
         return Ok(task);
     }
     transaction.execute(
-        "UPDATE tasks SET status = ?1, failure = ?2 WHERE id = ?3 AND status IN (?4, ?5)",
+        "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
+         WHERE id = ?3 AND (status = ?4 OR (status = ?5 AND delivery_pending = 1))",
         params![
             TaskStatus::Failed.as_str(),
             failure,
@@ -1033,14 +1044,14 @@ fn finish_task_status(connection: &mut Connection, id: i64, status: TaskStatus) 
         transaction.commit()?;
         return Ok(task);
     }
-    if task.status != TaskStatus::Checked {
+    if task.status != TaskStatus::Checked || !task.delivery_pending {
         return Err(Error::conflict(format!(
-            "task {id} is {} and cannot finish delivery",
+            "task {id} is {} without pending delivery and cannot finish delivery",
             task.status.as_str()
         )));
     }
     transaction.execute(
-        "UPDATE tasks SET status = ?1 WHERE id = ?2",
+        "UPDATE tasks SET status = ?1, delivery_pending = 0 WHERE id = ?2",
         params![status.as_str(), id],
     )?;
     let task = get_task(&transaction, id)?;
@@ -1064,9 +1075,9 @@ pub fn start_delivery_job(
             "task {task_id} does not belong to repository {repository_id}"
         )));
     }
-    if task.status != TaskStatus::Checked {
+    if task.status != TaskStatus::Checked || !task.delivery_pending {
         return Err(Error::conflict(format!(
-            "task {task_id} is {} and cannot start delivery",
+            "task {task_id} is {} without pending delivery and cannot start delivery",
             task.status.as_str()
         )));
     }
@@ -1277,7 +1288,7 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
          FROM tasks t \
          JOIN repository_delivery d ON d.repository_id = t.repository_id \
          JOIN pull_requests p ON p.task_id = t.id \
-         WHERE t.status = ?1 ORDER BY t.id",
+         WHERE t.status = ?1 AND t.delivery_pending = 1 ORDER BY t.id",
     )?;
     let rows = statement
         .query_map([CHECKED], |row| {
@@ -1329,7 +1340,7 @@ pub fn start_code_job(
         )));
     }
     transaction.execute(
-        "UPDATE tasks SET candidate_sha = NULL WHERE id = ?1",
+        "UPDATE tasks SET candidate_sha = NULL, delivery_pending = 0 WHERE id = ?1",
         [task_id],
     )?;
 
@@ -1466,13 +1477,24 @@ pub fn finish_code_job(
         } else {
             None
         };
+        let delivery_pending = if task_status == TaskStatus::Checked {
+            transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM repository_delivery WHERE repository_id = ?1)",
+                [job.repository_id],
+                |row| row.get::<_, i64>(0),
+            )? != 0
+        } else {
+            false
+        };
         transaction.execute(
             "UPDATE tasks SET status = ?1, candidate_sha = COALESCE(?2, candidate_sha), \
-                 failure = COALESCE(?3, failure) WHERE id = ?4 AND status = ?5",
+                 failure = COALESCE(?3, failure), delivery_pending = ?4 \
+             WHERE id = ?5 AND status = ?6",
             params![
                 task_status.as_str(),
                 candidate_sha,
                 task_failure,
+                i64::from(delivery_pending),
                 job.task_id,
                 TaskStatus::Admitted.as_str()
             ],
@@ -1605,6 +1627,7 @@ struct StoredTask {
     published_sha: Option<String>,
     pr_number: Option<i64>,
     pr_url: Option<String>,
+    delivery_pending: bool,
     merge_authorized: bool,
 }
 
@@ -1620,6 +1643,7 @@ impl StoredTask {
             published_sha: self.published_sha,
             pr_number: self.pr_number,
             pr_url: self.pr_url,
+            delivery_pending: self.delivery_pending,
             authorization: TaskAuthorization {
                 merge: self.merge_authorized,
             },
@@ -1640,7 +1664,8 @@ fn stored_task_row(row: &Row<'_>) -> rusqlite::Result<StoredTask> {
         published_sha: row.get(7)?,
         pr_number: row.get(8)?,
         pr_url: row.get(9)?,
-        merge_authorized: row.get(10)?,
+        delivery_pending: row.get(10)?,
+        merge_authorized: row.get(11)?,
     })
 }
 
@@ -1749,11 +1774,114 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        DeliverySettings, ReviewFact, TaskAuthorization, admit_task, get_checked_task, get_task,
-        load_delivery_task, open, register_repository, set_delivery_settings, upsert_review,
+        CodeJobStatus, DeliverySettings, ProjectCheck, RepositoryConfiguration, ReviewFact,
+        TaskAuthorization, admit_task, finish_code_job, get_checked_task, get_task,
+        load_delivery_task, open, reconciliation_snapshots, register_repository,
+        set_delivery_settings, set_repository_configuration, start_code_job, upsert_review,
     };
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const CANDIDATE: &str = "2222222222222222222222222222222222222222";
+
+    #[test]
+    fn enabling_delivery_after_a_local_checked_task_keeps_it_terminal() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-test-repository").expect("repository");
+        set_repository_configuration(
+            &mut connection,
+            repository.id,
+            &RepositoryConfiguration {
+                image: "image".to_owned(),
+                max_duration_seconds: 60,
+                project_check: ProjectCheck {
+                    command: "true".to_owned(),
+                    timeout_ms: 1000,
+                },
+                acceptance_checks: Vec::new(),
+            },
+        )
+        .expect("configuration");
+
+        let first = admit_task(
+            &mut connection,
+            repository.id,
+            SHA,
+            Vec::new(),
+            TaskAuthorization { merge: false },
+        )
+        .expect("first task");
+        let job = start_code_job(
+            &mut connection,
+            repository.id,
+            first.id,
+            SHA,
+            "test-namespace",
+        )
+        .expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("finish code job");
+        let first = get_task(&connection, first.id).expect("first task");
+        assert_eq!(first.status, super::TaskStatus::Checked);
+        assert!(!first.delivery_pending);
+
+        set_delivery_settings(
+            &mut connection,
+            repository.id,
+            &DeliverySettings {
+                owner: "owner".to_owned(),
+                name: "repository".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: vec!["compte-rendu".to_owned()],
+            },
+        )
+        .expect("delivery settings");
+        let second = admit_task(
+            &mut connection,
+            repository.id,
+            SHA,
+            Vec::new(),
+            TaskAuthorization { merge: false },
+        )
+        .expect("second task");
+
+        let snapshot = reconciliation_snapshots(&connection)
+            .expect("snapshots")
+            .into_iter()
+            .find(|snapshot| snapshot.repository_id == repository.id)
+            .expect("repository snapshot");
+        assert!(snapshot.delivery.is_some());
+        assert!(
+            snapshot.delivery_task.is_none(),
+            "a terminal local-only checked task must not become delivery work"
+        );
+        assert_eq!(
+            snapshot
+                .queued
+                .iter()
+                .map(|task| task.id)
+                .collect::<Vec<_>>(),
+            vec![second.id]
+        );
+        assert_eq!(
+            crate::reconcile::decide(&snapshot),
+            crate::reconcile::Decision::StartCodeJob { task_id: second.id }
+        );
+        assert_eq!(
+            get_task(&connection, first.id).expect("first task").status,
+            super::TaskStatus::Checked
+        );
+    }
 
     #[test]
     fn pending_review_updates_when_it_is_submitted() {
@@ -1784,8 +1912,8 @@ mod tests {
         assert!(task.authorization.merge);
         connection
             .execute(
-                "UPDATE tasks SET status = 'checked', candidate_sha = ?1, published_sha = ?1 \
-                 WHERE id = ?2",
+                "UPDATE tasks SET status = 'checked', candidate_sha = ?1, published_sha = ?1, \
+                 delivery_pending = 1 WHERE id = ?2",
                 rusqlite::params![SHA, task.id],
             )
             .expect("checked task");

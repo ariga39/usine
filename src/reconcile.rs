@@ -276,6 +276,7 @@ mod tests {
             published_sha: Some(CANDIDATE.to_owned()),
             pr_number: Some(12),
             pr_url: Some("https://example.invalid/pull/12".to_owned()),
+            delivery_pending: true,
             authorization: TaskAuthorization { merge },
             failure: None,
         }
