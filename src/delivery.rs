@@ -3038,7 +3038,7 @@ mod tests {
     #[tokio::test]
     async fn a_merge_decision_merges_the_expected_head_without_an_approved_review() {
         let fixture = commented_delivery(true).await;
-        fixture.configure_wake(Some("true".to_owned()));
+        fixture.configure_wake(Some("cat >/dev/null".to_owned()));
         let control = RunControl::detached();
         fixture
             .runtime
@@ -3095,7 +3095,7 @@ mod tests {
     #[tokio::test]
     async fn a_merge_decision_without_authority_releases_reviewed_pr() {
         let fixture = commented_delivery(false).await;
-        fixture.configure_wake(Some("true".to_owned()));
+        fixture.configure_wake(Some("cat >/dev/null".to_owned()));
         let control = RunControl::detached();
         fixture
             .runtime
@@ -3139,7 +3139,7 @@ mod tests {
     #[tokio::test]
     async fn a_repair_decision_routes_to_a_commented_review_repair() {
         let fixture = commented_delivery(false).await;
-        fixture.configure_wake(Some("true".to_owned()));
+        fixture.configure_wake(Some("cat >/dev/null".to_owned()));
         let control = RunControl::detached();
         fixture
             .runtime
@@ -3213,7 +3213,7 @@ mod tests {
     #[tokio::test]
     async fn a_newer_changes_requested_overrides_a_recorded_merge_decision() {
         let fixture = commented_delivery(true).await;
-        fixture.configure_wake(Some("true".to_owned()));
+        fixture.configure_wake(Some("cat >/dev/null".to_owned()));
         let control = RunControl::detached();
         fixture
             .runtime
