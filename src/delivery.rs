@@ -776,6 +776,63 @@ impl DeliveryRuntime {
         Ok(())
     }
 
+    /// Refresh one Campaign's still-open `reviewed_pr` deliveries.
+    ///
+    /// This is scoped to the Campaign being assessed: merged deliveries are
+    /// immutable and historical Campaigns are not polled continuously.
+    pub async fn refresh_campaign(&self, campaign_id: i64) -> Result<()> {
+        let observations = self
+            .engine
+            .with(|connection| store::campaign_delivery_observations(connection, campaign_id))?;
+        if observations.is_empty() {
+            return Ok(());
+        }
+        let client = self.client()?;
+        for observation in observations {
+            self.observe_campaign(client, &observation).await?;
+        }
+        Ok(())
+    }
+
+    async fn observe_campaign(
+        &self,
+        client: &GitHubClient,
+        observation: &DeliveryObservation,
+    ) -> Result<()> {
+        let pull = client
+            .get_pull_request(
+                &observation.settings.owner,
+                &observation.settings.name,
+                observation.pr_number,
+            )
+            .await?;
+        let head_sha = pull.head_sha.clone();
+        let runs = client
+            .list_check_runs(
+                &observation.settings.owner,
+                &observation.settings.name,
+                &head_sha,
+            )
+            .await?;
+        let checks = selected_checks(&observation.settings, &head_sha, &runs);
+        let recorded = self.engine.with(|connection| {
+            store::refresh_campaign_observation(
+                connection,
+                observation.task_id,
+                observation.published_sha.as_deref(),
+                &head_sha,
+                &checks,
+                &pull_fact(&pull),
+            )
+        })?;
+        if !recorded {
+            // The Task left `reviewed_pr` or its published SHA moved while the
+            // refresh was in flight. The newer durable facts stand.
+            return Ok(());
+        }
+        Ok(())
+    }
+
     /// Wake the responsible orchestrator exactly once for one `COMMENTED` review.
     ///
     /// The bounded payload is written to the configured host command's stdin.

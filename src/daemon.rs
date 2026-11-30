@@ -404,6 +404,9 @@ async fn assess_campaign(
     RoutePath(id): RoutePath<i64>,
     Json(input): Json<AssessCampaign>,
 ) -> std::result::Result<Json<Campaign>, Error> {
+    if input.verdict == CampaignVerdict::Satisfied {
+        state.coordinator.refresh_campaign(id).await?;
+    }
     let campaign = campaign::assess(
         &state.engine,
         id,

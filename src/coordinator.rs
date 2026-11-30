@@ -118,6 +118,11 @@ impl Coordinator {
         self.wake.notify_one();
     }
 
+    /// Refresh still-open `reviewed_pr` delivery facts before Campaign acceptance.
+    pub async fn refresh_campaign(&self, campaign_id: i64) -> Result<()> {
+        self.delivery.refresh_campaign(campaign_id).await
+    }
+
     /// Cancel one Task immediately, whether queued or awaiting delivery.
     pub async fn cancel_task(&self, task_id: i64) -> Result<Task> {
         let cancelled = self

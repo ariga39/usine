@@ -149,9 +149,13 @@ pub fn campaign_evidence_satisfied(campaign: &Campaign) -> bool {
     if campaign.proposals.is_empty() {
         return false;
     }
-    campaign.proposals.iter().all(|proposal| {
-        proposal_satisfied(proposal) || resolved_by_satisfied_corrective(campaign, proposal)
-    })
+    campaign
+        .proposals
+        .iter()
+        .filter(|proposal| !proposal.corrective)
+        .all(|proposal| {
+            proposal_satisfied(proposal) || resolved_by_satisfied_corrective(campaign, proposal)
+        })
 }
 
 fn resolved_by_satisfied_corrective(
@@ -159,7 +163,8 @@ fn resolved_by_satisfied_corrective(
     proposal: &crate::store::CampaignTask,
 ) -> bool {
     campaign.proposals.iter().any(|candidate| {
-        candidate.resolves.as_deref() == Some(proposal.key.as_str())
+        candidate.corrective
+            && candidate.resolves.as_deref() == Some(proposal.key.as_str())
             && proposal_satisfied(candidate)
     })
 }
@@ -321,47 +326,44 @@ fn proposal_ready(campaign: &Campaign, proposal: &crate::store::CampaignTask) ->
         return false;
     }
     for dependency in &proposal.dependencies {
-        let Some(predecessor) = campaign_effective_predecessor(campaign, dependency) else {
-            return false;
-        };
-        let satisfied = match predecessor.task_status {
-            Some(TaskStatus::Merged) => true,
-            Some(TaskStatus::ReviewedPr) => predecessor.repository_id != proposal.repository_id,
-            _ => false,
-        };
-        if !satisfied {
+        if campaign_effective_predecessors(campaign, dependency, proposal.repository_id).is_empty()
+        {
             return false;
         }
     }
     true
 }
 
-/// The delivered proposal that stands in for one dependency key.
+/// Every delivered proposal that can stand in for one dependency key.
 ///
 /// A failed original stays in the immutable history. Its verified corrective
-/// proposal satisfies dependent work only after that corrective itself reaches
-/// a delivered state.
-pub(crate) fn campaign_effective_predecessor<'a>(
+/// attempts stand in only after delivery, and only when they satisfy the
+/// dependent's own rule: a same-repository predecessor must be merged while a
+/// cross-repository predecessor may be `reviewed_pr`.
+pub(crate) fn campaign_effective_predecessors<'a>(
     campaign: &'a Campaign,
     key: &str,
-) -> Option<&'a crate::store::CampaignTask> {
-    let original = campaign
+    dependent_repository_id: i64,
+) -> Vec<&'a crate::store::CampaignTask> {
+    let Some(original) = campaign
         .proposals
         .iter()
-        .find(|candidate| candidate.key == key)?;
-    if matches!(
-        original.task_status,
-        Some(TaskStatus::Merged | TaskStatus::ReviewedPr)
-    ) {
-        return Some(original);
-    }
-    campaign.proposals.iter().find(|candidate| {
-        candidate.resolves.as_deref() == Some(key)
-            && matches!(
-                candidate.task_status,
-                Some(TaskStatus::Merged | TaskStatus::ReviewedPr)
-            )
-    })
+        .find(|candidate| !candidate.corrective && candidate.key == key)
+    else {
+        return Vec::new();
+    };
+    std::iter::once(original)
+        .chain(
+            campaign.proposals.iter().filter(|candidate| {
+                candidate.corrective && candidate.resolves.as_deref() == Some(key)
+            }),
+        )
+        .filter(|candidate| match candidate.task_status {
+            Some(TaskStatus::Merged) => true,
+            Some(TaskStatus::ReviewedPr) => candidate.repository_id != dependent_repository_id,
+            _ => false,
+        })
+        .collect()
 }
 
 pub(crate) fn decide_delivery(
@@ -716,8 +718,8 @@ pub fn latest_unresolved_changes_requested<'a>(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::{
-        Decision, ReviewVerdict, campaign_evidence_satisfied, campaign_task_ready, decide,
-        review_verdict,
+        Decision, ReviewVerdict, campaign_effective_predecessors, campaign_evidence_satisfied,
+        campaign_task_ready, decide, review_verdict,
     };
     use crate::store::{
         CampaignStatus, CheckFact, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact,
@@ -1804,15 +1806,58 @@ mod tests {
             "an unrelated failed proposal must not be excused"
         );
 
+        let mut failed_attempt = campaign_proposal(
+            5,
+            "failed-root-attempt",
+            1,
+            Some(TaskStatus::Failed),
+            Vec::new(),
+        );
+        failed_attempt.corrective = true;
+        failed_attempt.resolves = Some("root".to_owned());
         let campaign = campaign(vec![
             failed(),
             campaign_proposal(2, "other", 1, Some(TaskStatus::Failed), Vec::new()),
             correction(3, "fix-root", "root"),
             correction(4, "fix-other", "other"),
+            failed_attempt,
         ]);
         assert!(
             campaign_evidence_satisfied(&campaign),
-            "each failed proposal is resolved by verified corrective work"
+            "a failed attempt does not block a later verified correction of the same gap"
+        );
+    }
+
+    #[test]
+    fn a_merged_correction_is_not_shadowed_by_an_earlier_reviewed_pr() {
+        let failed = || {
+            let mut proposal =
+                campaign_proposal(1, "root", 1, Some(TaskStatus::Failed), Vec::new());
+            proposal.task_candidate_sha = None;
+            proposal
+        };
+        let correction = |id: i64, key: &str, status: TaskStatus| {
+            let mut proposal = campaign_proposal(id, key, 1, Some(status), Vec::new());
+            proposal.corrective = true;
+            proposal.resolves = Some("root".to_owned());
+            proposal
+        };
+        let child = campaign_proposal(4, "child", 1, None, vec!["root"]);
+        let campaign = campaign(vec![
+            failed(),
+            correction(2, "reviewed-fix", TaskStatus::ReviewedPr),
+            correction(3, "merged-fix", TaskStatus::Merged),
+            child,
+        ]);
+        assert!(campaign_task_ready(&campaign, 4));
+        let selected = campaign_effective_predecessors(&campaign, "root", 1)
+            .into_iter()
+            .map(|proposal| proposal.key.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selected,
+            vec!["merged-fix"],
+            "a same-repository dependent must use the merged correction"
         );
     }
 
