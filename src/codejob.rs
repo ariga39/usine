@@ -82,6 +82,69 @@ impl Engine {
         operation(&mut connection)
     }
 
+    pub(crate) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// Retry delivery ownership after restart.
+    ///
+    /// Pending delivery Tasks keep the repository claimed across restarts. A
+    /// stale marker from this state directory is replaced or removed, while a
+    /// marker owned by another state directory is left untouched.
+    pub async fn recover_delivery_ownership(&self) -> Result<()> {
+        let facts = self.with(|connection| store::delivery_ownership_facts(connection))?;
+        for (repository_id, pending_task_id) in facts {
+            let repository =
+                self.with(|connection| store::get_repository(connection, repository_id))?;
+            let _lock = match git::lock_repository(&repository.common_dir) {
+                Ok(lock) => lock,
+                Err(Error::Conflict(_)) => continue,
+                Err(error) => {
+                    eprintln!(
+                        "usine: cannot recover delivery ownership for repository {repository_id}: {error}"
+                    );
+                    continue;
+                }
+            };
+            let expected =
+                pending_task_id.map(|task_id| git::delivery_owner_id(&self.namespace, task_id));
+            let existing = match git::delivery_owner(&repository.common_dir) {
+                Ok(owner) => owner,
+                Err(error) => {
+                    eprintln!(
+                        "usine: cannot recover delivery ownership for repository {repository_id}: {error}"
+                    );
+                    continue;
+                }
+            };
+            match (expected.as_deref(), existing.as_deref()) {
+                (Some(expected), Some(existing)) if existing == expected => {}
+                (expected, Some(existing))
+                    if git::delivery_owner_namespace(existing) == Some(self.namespace.as_str()) =>
+                {
+                    git::release_delivery_owner(&repository.common_dir, existing)?;
+                    if let Some(expected) = expected {
+                        git::claim_delivery_owner(&repository.common_dir, expected)?;
+                    }
+                }
+                (Some(expected), None) => {
+                    git::claim_delivery_owner(&repository.common_dir, expected)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Release this state directory's delivery claim for one Task.
+    pub fn release_delivery_ownership(&self, task_id: i64) -> Result<()> {
+        let task = self.with(|connection| store::get_task(connection, task_id))?;
+        let repository =
+            self.with(|connection| store::get_repository(connection, task.repository_id))?;
+        let owner = git::delivery_owner_id(&self.namespace, task_id);
+        git::release_delivery_owner(&repository.common_dir, &owner)
+    }
+
     /// Retry exact VM removal for jobs left pending by a prior daemon instance.
     ///
     /// Running jobs are first made durably `interrupted`. Failed or cancelled
@@ -192,6 +255,12 @@ impl Engine {
             )));
         }
         let repository_lock = git::lock_repository(&repository.common_dir)?;
+        if git::delivery_owner(&repository.common_dir)?.is_some() {
+            return Err(Error::conflict(format!(
+                "repository {} has an active delivery Task",
+                repository.id
+            )));
+        }
         if self.with(|connection| store::repository_cleanup_pending(connection, repository.id))?
             || git::cleanup_pending_owner(&repository.common_dir)?.is_some()
         {
@@ -250,7 +319,15 @@ impl Engine {
                 completion.cleanup_pending,
             )
         })?;
-        let task = self.with(|connection| store::get_task(connection, task_id))?;
+        let mut task = self.with(|connection| store::get_task(connection, task_id))?;
+        if task.delivery_pending {
+            let owner = git::delivery_owner_id(&self.namespace, task_id);
+            if let Err(error) = git::claim_delivery_owner(&prepared.repository.common_dir, &owner) {
+                let failure = format!("cannot claim repository delivery ownership: {error}");
+                task = self
+                    .with(|connection| store::fail_delivery_task(connection, task_id, &failure))?;
+            }
+        }
         Ok(RunOutcome { task, job })
     }
 

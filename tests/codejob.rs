@@ -436,6 +436,18 @@ if [ "$delay" -eq 1 ]; then
     sleep 0.05
   done
 fi
+case "$scenario" in
+  delayed_delivery_push)
+    case " $* " in
+      *" push "*)
+        : > "$dir/delivery-push-started"
+        while [ ! -f "$dir/delivery-push-release" ]; do
+          sleep 0.05
+        done
+        ;;
+    esac
+    ;;
+esac
 exec "${FAKE_REAL_GIT:?}" "$@"
 "#;
 
@@ -677,6 +689,34 @@ fn configure(
         command.arg("--acceptance-check").arg(check);
     }
     success(command.output().expect("configure repository"))
+}
+
+fn configure_delivery(
+    state: &Path,
+    repository: i64,
+    owner: &str,
+    name: &str,
+    base_branch: &str,
+) -> Value {
+    let repository = repository.to_string();
+    run_json(
+        state,
+        &[
+            "repository",
+            "configure-delivery",
+            &repository,
+            "--owner",
+            owner,
+            "--name",
+            name,
+            "--base-branch",
+            base_branch,
+            "--trusted-reviewer",
+            "compte-rendu",
+            "--check",
+            "compte-rendu",
+        ],
+    )
 }
 
 fn admit(state: &Path, repository: i64, base_sha: &str, acceptance: &[&str]) -> Value {
@@ -1480,6 +1520,91 @@ fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
     assert_eq!(second_result["job"]["status"], "succeeded");
 
     first_daemon.stop();
+    second_daemon.stop();
+}
+
+#[test]
+fn delivery_pending_keeps_repository_exclusive_across_state_directories_and_restart() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("delayed_delivery_push");
+    let first_state = state_path(&temporary, "state-first");
+    let second_state = state_path(&temporary, "state-second");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let first_daemon = Daemon::start(&first_state, &fake);
+    let repository = register(&first_state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&first_state, repository_id, "true", &[], 60);
+    configure_delivery(&first_state, repository_id, "acme", "widgets", "main");
+    let first = admit(&first_state, repository_id, &base_sha, &["first"]);
+    let outcome = run_task(&first_state, &first);
+    assert_eq!(outcome["task"]["status"], "checked");
+    assert_eq!(outcome["task"]["delivery_pending"], true);
+    wait_for_file(
+        &fake.data.join("delivery-push-started"),
+        Duration::from_secs(10),
+    );
+
+    let second = admit(&first_state, repository_id, &base_sha, &["second"]);
+    failure(
+        &first_state,
+        &[
+            "task",
+            "run",
+            &second["id"].as_i64().expect("task id").to_string(),
+        ],
+    );
+    assert_eq!(task_get(&first_state, &second)["status"], "admitted");
+
+    let second_daemon = Daemon::start(&second_state, &fake);
+    let second_repository = register(&second_state, &repository_path);
+    assert_eq!(repository["common_dir"], second_repository["common_dir"]);
+    let second_repository_id = second_repository["id"].as_i64().expect("repository id");
+    configure(&second_state, second_repository_id, "true", &[], 60);
+    configure_delivery(
+        &second_state,
+        second_repository_id,
+        "acme",
+        "widgets",
+        "main",
+    );
+    let third = admit(&second_state, second_repository_id, &base_sha, &["third"]);
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(task_get(&second_state, &third)["status"], "admitted");
+    assert!(
+        failure(&second_state, &["job", "get", "1"]).contains("does not exist"),
+        "a second state directory must not start a CodeJob during delivery"
+    );
+    failure(
+        &second_state,
+        &[
+            "task",
+            "run",
+            &third["id"].as_i64().expect("task id").to_string(),
+        ],
+    );
+    assert_eq!(task_get(&second_state, &third)["status"], "admitted");
+    assert!(
+        failure(&second_state, &["job", "get", "1"]).contains("does not exist"),
+        "a rejected manual run must not record a CodeJob"
+    );
+
+    assert!(first_daemon.shutdown().success());
+    let restarted = Daemon::start(&first_state, &fake);
+    failure(
+        &first_state,
+        &[
+            "task",
+            "run",
+            &second["id"].as_i64().expect("task id").to_string(),
+        ],
+    );
+    assert_eq!(task_get(&first_state, &first)["status"], "checked");
+    assert_eq!(task_get(&first_state, &second)["status"], "admitted");
+    restarted.stop();
     second_daemon.stop();
 }
 
