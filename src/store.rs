@@ -911,6 +911,9 @@ pub struct PullRequestFact {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryTaskSnapshot {
     pub task: Task,
+    /// The Task was published by a Campaign that has terminally abandoned.
+    /// Such a Task must not start new work; it may only observe delivery facts.
+    pub campaign_abandoned: bool,
     pub pr: Option<PullRequestFact>,
     pub reviews: Vec<ReviewFact>,
     pub review_comments: Vec<ReviewCommentFact>,
@@ -1478,6 +1481,7 @@ pub(crate) fn load_delivery_task(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     Ok(DeliveryTaskSnapshot {
+        campaign_abandoned: task_in_abandoned_campaign(connection, task.id)?,
         task,
         pr,
         reviews,
@@ -1829,6 +1833,11 @@ pub fn start_delivery_job(
         return Err(Error::conflict(format!(
             "task {task_id} is {} without pending delivery and cannot start delivery",
             task.status.as_str()
+        )));
+    }
+    if task_in_abandoned_campaign(&transaction, task_id)? {
+        return Err(Error::busy(format!(
+            "task {task_id} belongs to an abandoned campaign and cannot start new delivery work"
         )));
     }
     let created_at_ms = now_ms()?;
@@ -2496,6 +2505,9 @@ pub fn start_notify_job(
             "task {task_id} does not belong to repository {repository_id}"
         )));
     }
+    if task_in_abandoned_campaign(&transaction, task_id)? {
+        return Ok(None);
+    }
     let snapshot = load_delivery_task(&transaction, task)?;
     let settings = snapshot.task.delivery.clone().ok_or_else(|| {
         Error::invalid(format!(
@@ -2909,6 +2921,9 @@ pub fn start_repair_code_job(
         return Err(Error::invalid(format!(
             "task {task_id} does not belong to repository {repository_id}"
         )));
+    }
+    if task_in_abandoned_campaign(&transaction, task_id)? {
+        return Ok(None);
     }
     let snapshot = load_delivery_task(&transaction, task)?;
     let settings = snapshot.task.delivery.clone().ok_or_else(|| {
@@ -4065,14 +4080,30 @@ fn visit_campaign_dependencies(
     Ok(())
 }
 
+/// Whether one Task belongs to a terminally abandoned Campaign.
+///
+/// A Task in this state may keep observing its already dispatched delivery
+/// outcome, but every new CodeJob, repair, wakeup, publication, or merge is
+/// refused.
+pub fn task_in_abandoned_campaign(connection: &Connection, task_id: i64) -> Result<bool> {
+    let abandoned: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM campaign_tasks ct \
+         JOIN campaigns c ON c.id = ct.campaign_id \
+         WHERE ct.task_id = ?1 AND c.status = ?2)",
+        params![task_id, ABANDONED],
+        |row| row.get(0),
+    )?;
+    Ok(abandoned != 0)
+}
+
 /// Record terminal Campaign abandonment and cancel its withdrawable Tasks.
 ///
 /// The status change and every member Task cancellation commit in one
 /// transaction, so once abandonment is visible no new CodeJob, publication, or
 /// merge can start for the Campaign. A Task whose merge request was already
 /// dispatched cannot be withdrawn; it keeps observing the immutable outcome.
-/// Repeated abandonment returns the current terminal Campaign so an interrupted
-/// VM cleanup can be retried.
+/// Repeated abandonment returns the current terminal Campaign without changing
+/// any durable fact.
 pub fn abandon_campaign(connection: &mut Connection, campaign_id: i64) -> Result<Campaign> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let campaign = load_campaign(&transaction, campaign_id)?;
@@ -7354,6 +7385,25 @@ mod tests {
             false,
         )
         .expect("dispatched verification");
+        let branch = get_task(&connection, dispatched.id)
+            .expect("dispatched task")
+            .branch
+            .expect("dispatched branch");
+        record_published_pull_request(
+            &mut connection,
+            dispatched.id,
+            CANDIDATE,
+            &PullRequestFact {
+                number: 2,
+                url: "https://github.com/acme/widgets/pull/2".to_owned(),
+                state: "open".to_owned(),
+                head_sha: CANDIDATE.to_owned(),
+                head_ref: branch,
+                base_branch: "main".to_owned(),
+                merged: false,
+            },
+        )
+        .expect("dispatched publication");
         let job = start_delivery_job(
             &mut connection,
             repository.id,
@@ -7375,6 +7425,70 @@ mod tests {
         assert!(
             super::delivery_merge_dispatched(&connection, dispatched.id)
                 .expect("merge dispatch fact")
+        );
+        upsert_review(
+            &mut connection,
+            dispatched.id,
+            &ReviewFact {
+                review_id: 5,
+                sha: CANDIDATE.to_owned(),
+                state: "CHANGES_REQUESTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "please change the dispatched work".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:05Z".to_owned()),
+            },
+        )
+        .expect("changes requested review");
+        let snapshot = load_delivery_task(
+            &connection,
+            get_task(&connection, dispatched.id).expect("dispatched"),
+        )
+        .expect("delivery snapshot");
+        assert!(snapshot.campaign_abandoned);
+        assert_eq!(
+            crate::reconcile::decide_delivery(
+                snapshot.task.delivery.as_ref().expect("delivery settings"),
+                &snapshot
+            ),
+            crate::reconcile::Decision::Idle,
+            "an abandoned Campaign Task may only observe its merge outcome"
+        );
+        assert!(
+            start_repair_code_job(
+                &mut connection,
+                repository.id,
+                dispatched.id,
+                &RepairFeedback {
+                    review_id: 5,
+                    reviewed_sha: CANDIDATE.to_owned(),
+                    author: "compte-rendu".to_owned(),
+                    body: "please change the dispatched work".to_owned(),
+                    comments: Vec::new(),
+                },
+                "namespace",
+            )
+            .expect("repair decision")
+            .is_none(),
+            "a later changes-requested review must not start a repair"
+        );
+        for kind in [DeliveryJobKind::Publish, DeliveryJobKind::Merge] {
+            let refused = start_delivery_job(
+                &mut connection,
+                repository.id,
+                dispatched.id,
+                kind,
+                CANDIDATE,
+                Some(2),
+            )
+            .expect_err("abandoned delivery work must not start")
+            .to_string();
+            assert!(refused.contains("abandoned campaign"), "{refused}");
+        }
+        assert_eq!(
+            super::mark_task_merged(&mut connection, dispatched.id)
+                .expect("merge observation")
+                .status,
+            TaskStatus::Merged
         );
     }
 

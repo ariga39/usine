@@ -605,8 +605,12 @@ impl DeliveryRuntime {
         let (decisions, notifications) = self
             .engine
             .with(|connection| store::delivery_control_facts(connection, task.id))?;
+        let campaign_abandoned = self
+            .engine
+            .with(|connection| store::task_in_abandoned_campaign(connection, task.id))?;
         let snapshot = DeliveryTaskSnapshot {
             task: task.clone(),
+            campaign_abandoned,
             pr: Some(pull_fact(pull)),
             reviews: reviews.to_vec(),
             review_comments: Vec::new(),

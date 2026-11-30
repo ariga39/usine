@@ -174,16 +174,23 @@ impl Coordinator {
         let campaign = self
             .engine
             .with(|connection| store::abandon_campaign(connection, campaign_id))?;
-        for task_id in campaign
+        let cancelled = campaign
             .proposals
             .iter()
             .filter(|proposal| proposal.task_status == Some(TaskStatus::Cancelled))
             .filter_map(|proposal| proposal.task_id)
-        {
-            if let Some(run) = self.active_run(task_id) {
-                run.cancel.cancel();
-                run.finished.cancelled().await;
-            }
+            .collect::<Vec<_>>();
+        let runs = cancelled
+            .iter()
+            .filter_map(|task_id| self.active_run(*task_id))
+            .collect::<Vec<_>>();
+        for run in &runs {
+            run.cancel.cancel();
+        }
+        for run in &runs {
+            run.finished.cancelled().await;
+        }
+        for task_id in cancelled {
             if let Err(error) = self.engine.release_delivery_ownership(task_id) {
                 eprintln!("usine: cannot release delivery ownership for task {task_id}: {error}");
             }

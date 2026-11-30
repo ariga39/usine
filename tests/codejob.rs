@@ -69,6 +69,15 @@ case "${1:-}" in
         esac
         ;;
     esac
+    if [ -f "$dir/cleanup-stall" ]; then
+      : > "$dir/cleanup-stall-started"
+      attempts=0
+      while [ ! -f "$dir/cleanup-release" ]; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -ge 600 ] && exit 8
+        sleep 0.05
+      done
+    fi
     exit 0
     ;;
   run)
@@ -2381,6 +2390,117 @@ fn abandoning_a_campaign_removes_its_active_vm_and_blocks_dependent_work() {
         fake.calls(),
         calls,
         "a restarted daemon must not resume abandoned campaign work"
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn campaign_abandonment_signals_every_active_run_before_waiting_for_cleanup() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let state = state_path(&temporary, "state");
+    let first_path = temporary.path().join("first");
+    let second_path = temporary.path().join("second");
+    init_repository(&first_path);
+    init_repository(&second_path);
+    let first_base = head_sha(&first_path);
+    let second_base = head_sha(&second_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let first = register(&state, &first_path);
+    let second = register(&state, &second_path);
+    let first_id = first["id"].as_i64().expect("first repository id");
+    let second_id = second["id"].as_i64().expect("second repository id");
+    configure(&state, first_id, "true", &[], 60);
+    configure(&state, second_id, "true", &[], 60);
+    let proposals = write_proposals(
+        temporary.path(),
+        "parallel-abandon.json",
+        json!([
+            {
+                "key": "first",
+                "repository_id": first_id,
+                "base_sha": first_base,
+            },
+            {
+                "key": "second",
+                "repository_id": second_id,
+                "base_sha": second_base,
+            },
+        ]),
+    );
+    let campaign = run_json(
+        &state,
+        &[
+            "campaign",
+            "publish",
+            "--repository",
+            &first_id.to_string(),
+            "--anchor",
+            &first_base,
+            "--goal",
+            "abandon parallel active work",
+            "--proposals",
+            proposals.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    let campaign_id = campaign["id"].as_i64().expect("campaign id");
+    for key in ["first", "second"] {
+        wait_for_campaign_proposal(
+            &state,
+            campaign_id,
+            key,
+            |proposal| proposal["task_id"].is_number(),
+            Duration::from_secs(10),
+        );
+    }
+    wait_for_run_count(&fake, 2, Duration::from_secs(10));
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|call| call.starts_with("run ") && call.ends_with("-implementer"))
+            .count(),
+        2,
+        "both repositories must hold an active implementer VM:\n{}",
+        fake.log_text()
+    );
+
+    fs::write(fake.data.join("cleanup-stall"), b"").expect("stall cleanup");
+    let abandon = usine(&state, &["campaign", "abandon", &campaign_id.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn campaign abandon");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let removals = fake
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("rm "))
+            .count();
+        if removals >= 2 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            fs::write(fake.data.join("cleanup-release"), b"").expect("release cleanup");
+            panic!(
+                "abandonment awaited one cleanup before signalling the other run:\n{}",
+                fake.log_text()
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    fs::write(fake.data.join("cleanup-release"), b"").expect("release cleanup");
+    let abandoned = success(abandon.wait_with_output().expect("wait for abandon"));
+    assert_eq!(abandoned["status"], json!("abandoned"));
+    assert!(
+        abandoned["proposals"]
+            .as_array()
+            .expect("proposals")
+            .iter()
+            .all(|proposal| proposal["task_status"] == "cancelled"),
+        "{abandoned}"
     );
     assert!(daemon.shutdown().success());
 }

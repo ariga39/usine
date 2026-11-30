@@ -436,6 +436,9 @@ pub(crate) fn decide_delivery(
         };
     };
     let Some(pr) = &snapshot.pr else {
+        if snapshot.campaign_abandoned {
+            return Decision::Idle;
+        }
         return Decision::StartPublishJob {
             task_id,
             expected_sha: candidate_sha,
@@ -489,6 +492,12 @@ pub(crate) fn decide_delivery(
                 pr.number, pr.head_sha
             ),
         };
+    }
+    if snapshot.campaign_abandoned {
+        // An abandoned Campaign Task may only observe the outcome of a merge
+        // that was already dispatched. It never publishes, repairs, wakes the
+        // orchestrator, or dispatches another merge.
+        return Decision::Idle;
     }
     if task.published_sha.as_deref() != Some(candidate_sha.as_str()) {
         return Decision::StartPublishJob {
@@ -871,6 +880,7 @@ mod tests {
         snapshot.delivery = Some(settings());
         snapshot.delivery_task = Some(DeliveryTaskSnapshot {
             task: task(false),
+            campaign_abandoned: false,
             pr: Some(pr(CANDIDATE, "main")),
             reviews: vec![review(1, CANDIDATE, "APPROVED", "compte-rendu")],
             review_comments: Vec::new(),
@@ -924,6 +934,7 @@ mod tests {
         task.published_sha = None;
         snapshot.delivery_task = Some(DeliveryTaskSnapshot {
             task,
+            campaign_abandoned: false,
             pr: None,
             reviews: Vec::new(),
             review_comments: Vec::new(),
@@ -1360,6 +1371,61 @@ mod tests {
                 review_id: 5,
             },
             "unchanged facts must converge on the same repair"
+        );
+    }
+
+    #[test]
+    fn an_abandoned_campaign_task_only_observes_its_delivery_outcome() {
+        let mut review_snapshot = changes_requested_snapshot(vec![review(
+            5,
+            CANDIDATE,
+            "CHANGES_REQUESTED",
+            "compte-rendu",
+        )]);
+        review_snapshot
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .campaign_abandoned = true;
+        assert_eq!(
+            decide(&review_snapshot),
+            Decision::Idle,
+            "a later review must not repair or publish abandoned Campaign work"
+        );
+
+        let mut unpublished = changes_requested_snapshot(Vec::new());
+        unpublished
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .campaign_abandoned = true;
+        unpublished.delivery_task.as_mut().expect("task").pr = None;
+        unpublished
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .task
+            .published_sha = None;
+        assert_eq!(
+            decide(&unpublished),
+            Decision::Idle,
+            "an abandoned Campaign Task must not start a publication"
+        );
+
+        let mut merged = approved_snapshot();
+        {
+            let delivery = merged.delivery_task.as_mut().expect("task");
+            delivery.campaign_abandoned = true;
+            delivery.task.authorization.merge = true;
+            delivery.pr = Some(pr(CANDIDATE, "main"));
+            let pull = delivery.pr.as_mut().expect("pull request");
+            pull.state = "closed".to_owned();
+            pull.merged = true;
+        }
+        assert_eq!(
+            decide(&merged),
+            Decision::ConfirmMerged { task_id: 7 },
+            "a dispatched merge outcome remains observable"
         );
     }
 
