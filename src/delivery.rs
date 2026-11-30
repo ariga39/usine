@@ -852,6 +852,97 @@ impl DeliveryRuntime {
         }
     }
 
+    /// Wake the responsible orchestrator once for one Campaign evidence frontier.
+    ///
+    /// Campaign assessment reuses T6's deduplicated notify channel and host
+    /// wake command. A missing command or failed wakeup never accepts a Goal.
+    pub async fn notify_campaign(
+        &self,
+        campaign_id: i64,
+        trigger: &str,
+        control: &RunControl,
+    ) -> Result<()> {
+        let Some(job) = self
+            .engine
+            .with(|connection| store::start_campaign_notify_job(connection, campaign_id))?
+        else {
+            return Ok(());
+        };
+        if job.trigger != trigger {
+            return Ok(());
+        }
+        let Some(command) = self
+            .engine
+            .with(|connection| store::campaign_wake_command(connection, campaign_id))?
+        else {
+            let failure = "campaign assessment wakeup is not configured; \
+                 set a wake command in the repository delivery settings"
+                .to_owned();
+            self.engine.with(|connection| {
+                store::finish_campaign_notify_job(
+                    connection,
+                    job.id,
+                    CodeJobStatus::Failed,
+                    Some(&failure),
+                )
+            })?;
+            return Err(Error::unavailable(failure));
+        };
+        let payload = serde_json::to_string(&job.payload)?;
+        match run_campaign_wake_command(&command, &payload, campaign_id, &job.trigger, control)
+            .await
+        {
+            WakeRun::Succeeded => {
+                self.engine.with(|connection| {
+                    store::finish_campaign_notify_job(
+                        connection,
+                        job.id,
+                        CodeJobStatus::Succeeded,
+                        None,
+                    )
+                })?;
+                Ok(())
+            }
+            WakeRun::Failed(failure) => {
+                self.engine.with(|connection| {
+                    store::finish_campaign_notify_job(
+                        connection,
+                        job.id,
+                        CodeJobStatus::Failed,
+                        Some(&truncate(failure.clone())),
+                    )
+                })?;
+                Err(Error::unavailable(failure))
+            }
+            WakeRun::Cancelled => {
+                self.engine.with(|connection| {
+                    store::finish_campaign_notify_job(
+                        connection,
+                        job.id,
+                        CodeJobStatus::Cancelled,
+                        None,
+                    )
+                })?;
+                Err(Error::conflict(
+                    "cancellation stopped the campaign assessment wakeup",
+                ))
+            }
+            WakeRun::Interrupted => {
+                self.engine.with(|connection| {
+                    store::finish_campaign_notify_job(
+                        connection,
+                        job.id,
+                        CodeJobStatus::Interrupted,
+                        None,
+                    )
+                })?;
+                Err(Error::conflict(
+                    "daemon shutdown interrupted the campaign assessment wakeup",
+                ))
+            }
+        }
+    }
+
     async fn observe(
         &self,
         client: &GitHubClient,
@@ -1001,7 +1092,7 @@ enum WakeRun {
     Interrupted,
 }
 
-/// Run one configured host wake command with the bounded payload on stdin.
+/// Run one configured host wake command for a `COMMENTED` review.
 async fn run_wake_command(
     command: &str,
     payload: &str,
@@ -1010,18 +1101,57 @@ async fn run_wake_command(
     review_id: i64,
     control: &RunControl,
 ) -> WakeRun {
+    run_wake_command_with_environment(
+        command,
+        payload,
+        &[
+            ("USINE_TASK_ID", task_id.to_string()),
+            ("USINE_NOTIFY_SHA", sha.to_owned()),
+            ("USINE_NOTIFY_REVIEW_ID", review_id.to_string()),
+        ],
+        control,
+    )
+    .await
+}
+
+/// Run one configured host wake command for a Campaign evidence frontier.
+async fn run_campaign_wake_command(
+    command: &str,
+    payload: &str,
+    campaign_id: i64,
+    trigger: &str,
+    control: &RunControl,
+) -> WakeRun {
+    run_wake_command_with_environment(
+        command,
+        payload,
+        &[
+            ("USINE_CAMPAIGN_ID", campaign_id.to_string()),
+            ("USINE_CAMPAIGN_TRIGGER", trigger.to_owned()),
+        ],
+        control,
+    )
+    .await
+}
+
+async fn run_wake_command_with_environment(
+    command: &str,
+    payload: &str,
+    environment: &[(&str, String)],
+    control: &RunControl,
+) -> WakeRun {
     if control.cancel.is_cancelled() {
         return WakeRun::Cancelled;
     }
     if control.shutdown.is_cancelled() {
         return WakeRun::Interrupted;
     }
-    let mut child = match Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .env("USINE_TASK_ID", task_id.to_string())
-        .env("USINE_NOTIFY_SHA", sha)
-        .env("USINE_NOTIFY_REVIEW_ID", review_id.to_string())
+    let mut process = Command::new("sh");
+    process.arg("-c").arg(command);
+    for (name, value) in environment {
+        process.env(name, value);
+    }
+    let mut child = match process
         .env_remove("USINE_GITHUB_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

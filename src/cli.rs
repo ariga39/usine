@@ -215,6 +215,53 @@ pub enum CampaignCommand {
         /// Durable Campaign identifier.
         campaign_id: i64,
     },
+    /// Request one fresh assessment of the current Campaign evidence frontier.
+    Checkpoint {
+        /// Durable Campaign identifier.
+        campaign_id: i64,
+    },
+    /// Record the responsible orchestrator's assessment for one confirmed wakeup.
+    Assess {
+        /// Durable Campaign identifier.
+        campaign_id: i64,
+        /// Exact wakeup trigger from the assessment payload.
+        #[arg(long)]
+        trigger: Option<String>,
+        /// What the responsible orchestrator concluded about the Goal.
+        #[arg(long, value_enum, alias = "decision")]
+        verdict: AssessmentVerdictArgument,
+        /// Bounded explanation of the verdict.
+        #[arg(long, default_value = "")]
+        summary: String,
+        /// Optional JSON array of corrective Task proposals.
+        #[arg(long, value_name = "PATH")]
+        proposals: Option<PathBuf>,
+    },
+    /// Append authorized corrective Task proposals without rewriting the Goal.
+    Propose {
+        /// Durable Campaign identifier.
+        campaign_id: i64,
+        /// JSON array of Task proposals.
+        #[arg(long, value_name = "PATH")]
+        proposals: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum AssessmentVerdictArgument {
+    Satisfied,
+    Gaps,
+    Inconclusive,
+}
+
+impl From<AssessmentVerdictArgument> for crate::store::CampaignVerdict {
+    fn from(value: AssessmentVerdictArgument) -> Self {
+        match value {
+            AssessmentVerdictArgument::Satisfied => Self::Satisfied,
+            AssessmentVerdictArgument::Gaps => Self::Gaps,
+            AssessmentVerdictArgument::Inconclusive => Self::Inconclusive,
+        }
+    }
 }
 
 pub async fn run(cli: Cli) -> ExitCode {
@@ -403,11 +450,70 @@ async fn execute(cli: &Cli) -> Result<()> {
             CampaignCommand::Get { campaign_id } => {
                 (Method::GET, format!("/campaigns/{campaign_id}"), None)
             }
+            CampaignCommand::Checkpoint { campaign_id } => (
+                Method::POST,
+                format!("/campaigns/{campaign_id}/checkpoint"),
+                None,
+            ),
+            CampaignCommand::Assess {
+                campaign_id,
+                trigger,
+                verdict,
+                summary,
+                proposals,
+            } => {
+                let proposals = match proposals {
+                    Some(path) => read_proposals_array(&path)?,
+                    None => Value::Array(Vec::new()),
+                };
+                (
+                    Method::POST,
+                    format!("/campaigns/{campaign_id}/assess"),
+                    Some(json!({
+                        "trigger": trigger,
+                        "verdict": crate::store::CampaignVerdict::from(*verdict),
+                        "summary": summary,
+                        "proposals": proposals,
+                    })),
+                )
+            }
+            CampaignCommand::Propose {
+                campaign_id,
+                proposals,
+            } => (
+                Method::POST,
+                format!("/campaigns/{campaign_id}/proposals"),
+                Some(json!({
+                    "proposals": read_proposals_array(&proposals)?,
+                })),
+            ),
         },
     };
 
     let value = request(state_dir, method, &path, body).await?;
     print_json(&value)
+}
+
+fn read_proposals_array(path: &Path) -> Result<Value> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        Error::invalid(format!(
+            "cannot read proposals file {}: {error}",
+            path.display()
+        ))
+    })?;
+    let proposals: Value = serde_json::from_str(&text).map_err(|error| {
+        Error::invalid(format!(
+            "proposals file {} must contain a JSON array: {error}",
+            path.display()
+        ))
+    })?;
+    if !proposals.is_array() {
+        return Err(Error::invalid(format!(
+            "proposals file {} must contain a JSON array",
+            path.display()
+        )));
+    }
+    Ok(proposals)
 }
 
 fn seconds_to_millis(seconds: u64, field: &str) -> Result<u64> {

@@ -1,6 +1,8 @@
+use sha2::Digest;
+
 use crate::store::{
-    Campaign, CheckFact, DeliverySettings, DeliveryTaskSnapshot, RepositorySnapshot, ReviewFact,
-    TaskDecision, TaskStatus,
+    Campaign, CampaignStatus, CheckFact, CheckStatus, DeliverySettings, DeliveryTaskSnapshot,
+    RepositorySnapshot, ReviewFact, TaskDecision, TaskStatus,
 };
 
 /// The single next action for one repository.
@@ -36,6 +38,218 @@ pub enum Decision {
     },
     /// Stop the Task because delivery facts no longer match safely.
     FailTask { task_id: i64, failure: String },
+}
+
+/// The single next Campaign assessment action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CampaignDecision {
+    /// Nothing can start until a durable fact changes.
+    Idle,
+    /// Wake the responsible orchestrator once for one exact evidence frontier.
+    StartAssessment { campaign_id: i64, trigger: String },
+}
+
+/// One stable digest of every proposal's exact-SHA delivery and check evidence.
+///
+/// The digest deliberately excludes notification, checkpoint, and assessment
+/// rows so repeated reconciliation over unchanged Task facts converges on the
+/// same deduplication key.
+pub fn campaign_evidence_hash(campaign: &Campaign) -> String {
+    let mut evidence = Vec::with_capacity(campaign.proposals.len());
+    for proposal in &campaign.proposals {
+        evidence.push(format!(
+            "{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
+            proposal.id,
+            proposal.key,
+            proposal.repository_id,
+            proposal.base_sha,
+            proposal.task_status,
+            proposal.task_id.unwrap_or_default(),
+            proposal.task_candidate_sha.as_deref().unwrap_or("-"),
+            proposal.task_failure.as_deref().unwrap_or("-"),
+            proposal.delivery_configured,
+            proposal
+                .delivery
+                .as_ref()
+                .and_then(|delivery| delivery.published_sha.as_deref())
+                .unwrap_or("-"),
+            proposal
+                .delivery
+                .as_ref()
+                .and_then(|delivery| delivery.pr_head_sha.as_deref())
+                .unwrap_or("-"),
+            proposal
+                .delivery
+                .as_ref()
+                .and_then(|delivery| delivery.pr_state.as_deref())
+                .unwrap_or("-"),
+            proposal
+                .delivery
+                .as_ref()
+                .is_some_and(|delivery| delivery.pr_merged),
+            proposal.checks.len(),
+            proposal
+                .checks
+                .iter()
+                .map(|check| (&check.id, check.status))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    let digest = sha2::Sha256::digest(evidence.join("\n").as_bytes());
+    format!("{digest:x}")
+}
+
+/// Whether every released frontier Task has settled into a terminal state.
+///
+/// Proposals that have not been released yet are not on the current frontier,
+/// so downstream work does not postpone the assessment wakeup for its
+/// predecessors.
+pub fn campaign_frontier_settled(campaign: &Campaign) -> bool {
+    let mut released = 0usize;
+    for proposal in &campaign.proposals {
+        if proposal.task_id.is_none() {
+            continue;
+        }
+        released += 1;
+        if !proposal
+            .task_status
+            .is_some_and(|status| settlement_status(status))
+        {
+            return false;
+        }
+    }
+    released > 0
+}
+
+fn settlement_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Merged
+            | TaskStatus::ReviewedPr
+            | TaskStatus::Checked
+            | TaskStatus::Failed
+            | TaskStatus::Cancelled
+    )
+}
+
+/// Deterministic acceptance over the exact evidence delivered to the orchestrator.
+///
+/// A Goal is only satisfied when every proposal has an exact candidate SHA and
+/// a settled Task whose delivery and local check evidence agree. The
+/// orchestrator's verdict cannot substitute for any of these facts.
+pub fn campaign_evidence_satisfied(campaign: &Campaign) -> bool {
+    if campaign.proposals.is_empty() {
+        return false;
+    }
+    campaign.proposals.iter().all(proposal_satisfied)
+}
+
+fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
+    let Some(status) = proposal.task_status else {
+        return false;
+    };
+    let Some(candidate) = proposal.task_candidate_sha.as_deref() else {
+        return false;
+    };
+    if !is_exact_sha(candidate) || proposal.task_failure.is_some() {
+        return false;
+    }
+    if proposal
+        .checks
+        .iter()
+        .any(|check| check.status != CheckStatus::Passed)
+    {
+        return false;
+    }
+    if !proposal.delivery_configured {
+        return status == TaskStatus::Checked;
+    }
+    if !matches!(status, TaskStatus::Merged | TaskStatus::ReviewedPr) {
+        return false;
+    }
+    let Some(delivery) = proposal.delivery.as_ref() else {
+        return false;
+    };
+    if delivery.published_sha.as_deref() != Some(candidate) {
+        return false;
+    }
+    if delivery
+        .pr_head_sha
+        .as_deref()
+        .is_some_and(|head| head != candidate)
+    {
+        return false;
+    }
+    match status {
+        TaskStatus::Merged => {
+            if delivery.pr_state.is_some() && !delivery.pr_merged {
+                return false;
+            }
+        }
+        TaskStatus::ReviewedPr => {
+            if delivery.pr_merged {
+                return false;
+            }
+            if delivery
+                .pr_state
+                .as_deref()
+                .is_some_and(|state| state != "open")
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn is_exact_sha(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+/// Decide whether this Campaign needs one new orchestrator assessment wakeup.
+pub fn decide_campaign(campaign: &Campaign) -> CampaignDecision {
+    if campaign.status != CampaignStatus::Published {
+        return CampaignDecision::Idle;
+    }
+    if campaign
+        .notifications
+        .iter()
+        .any(|notification| notification.status == crate::store::CodeJobStatus::Running)
+    {
+        return CampaignDecision::Idle;
+    }
+    let evidence_hash = campaign_evidence_hash(campaign);
+    for checkpoint in &campaign.checkpoints {
+        let prefix = format!("checkpoint:{checkpoint}:");
+        if !campaign
+            .notifications
+            .iter()
+            .any(|notification| notification.trigger.starts_with(&prefix))
+        {
+            return CampaignDecision::StartAssessment {
+                campaign_id: campaign.id,
+                trigger: format!("{prefix}{evidence_hash}"),
+            };
+        }
+    }
+    if !campaign_frontier_settled(campaign) {
+        return CampaignDecision::Idle;
+    }
+    if campaign
+        .notifications
+        .iter()
+        .any(|notification| notification.evidence_hash == evidence_hash)
+    {
+        return CampaignDecision::Idle;
+    }
+    CampaignDecision::StartAssessment {
+        campaign_id: campaign.id,
+        trigger: format!("frontier:{evidence_hash}"),
+    }
 }
 
 /// Decide the next action from the current durable snapshot.
@@ -456,8 +670,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::{Decision, ReviewVerdict, campaign_task_ready, decide, review_verdict};
     use crate::store::{
-        CheckFact, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact, QueuedTask,
-        RepositorySnapshot, ReviewFact, Task, TaskAuthorization, TaskStatus,
+        CampaignStatus, CheckFact, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact,
+        QueuedTask, RepositorySnapshot, ReviewFact, Task, TaskAuthorization, TaskStatus,
     };
 
     const CANDIDATE: &str = "2222222222222222222222222222222222222222";
@@ -1490,8 +1704,16 @@ mod tests {
             acceptance: Vec::new(),
             authorization: TaskAuthorization { merge: false },
             dependencies: dependencies.into_iter().map(str::to_owned).collect(),
+            corrective: false,
             task_id: status.map(|_| id + 100),
             task_status: status,
+            task_candidate_sha: status
+                .map(|_| "0123456789abcdef0123456789abcdef01234567".to_owned()),
+            task_failure: None,
+            delivery_configured: false,
+            delivery: None,
+            checks: Vec::new(),
+            head_checks: Vec::new(),
         }
     }
 
@@ -1501,7 +1723,11 @@ mod tests {
             repository_id: 1,
             anchor_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             goal: "ship the campaign".to_owned(),
+            status: CampaignStatus::Published,
             created_at_ms: 1,
+            checkpoints: Vec::new(),
+            assessment: None,
+            notifications: Vec::new(),
             proposals,
         }
     }

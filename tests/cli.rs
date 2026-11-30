@@ -10,7 +10,9 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use usine::store::{self, CodeJobStatus, DATABASE_FILE, DeliverySettings, TaskStatus};
+use usine::store::{
+    self, CodeJobStatus, DATABASE_FILE, DeliverySettings, PullRequestFact, TaskStatus,
+};
 
 const USINE: &str = env!("CARGO_BIN_EXE_usine");
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1550,5 +1552,191 @@ fn refuses_campaign_release_without_a_verified_authorized_base() {
         campaign["proposals"][1]["task_id"].is_null(),
         "a missing authorized branch must not admit the dependent"
     );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn wakes_campaign_assessment_once_and_accepts_matching_exact_sha_evidence() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base = revision(&repository_path);
+    git(&repository_path, &["checkout", "-q", "-b", "candidate"]);
+    fs::write(repository_path.join("candidate.txt"), "verified work\n").expect("candidate file");
+    git(&repository_path, &["add", "."]);
+    git(
+        &repository_path,
+        &[
+            "-c",
+            "user.name=Usine Test",
+            "-c",
+            "user.email=usine@example.invalid",
+            "commit",
+            "-qm",
+            "candidate",
+        ],
+    );
+    let candidate = revision(&repository_path);
+    git(&repository_path, &["checkout", "-q", "-"]);
+    let payload_path = temporary.path().join("assessment-payload.json");
+    let wake_command = format!("cat > {}", payload_path.display());
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    run_json(
+        &state,
+        &[
+            "repository",
+            "configure-delivery",
+            &repository_id.to_string(),
+            "--owner",
+            "acme",
+            "--name",
+            "widgets",
+            "--base-branch",
+            "main",
+            "--trusted-reviewer",
+            "compte-rendu",
+            "--check",
+            "compte-rendu",
+            "--wake-command",
+            &wake_command,
+        ],
+    );
+    let proposals = write_proposals(
+        temporary.path(),
+        "assessment.json",
+        json!([{
+            "key": "only",
+            "repository_id": repository_id,
+            "base_sha": base,
+        }]),
+    );
+    let campaign = run_json(
+        &state,
+        &[
+            "campaign",
+            "publish",
+            "--repository",
+            &repository_id.to_string(),
+            "--anchor",
+            &base,
+            "--goal",
+            "accept exact evidence",
+            "--proposals",
+            proposals.to_str().expect("UTF-8 proposals path"),
+        ],
+    );
+    let campaign_id_value = campaign["id"].as_i64().expect("campaign id");
+    let campaign_id = campaign_id_value.to_string();
+    let released = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["proposals"][0]["task_id"].is_number()
+    });
+    let task_id = released["proposals"][0]["task_id"]
+        .as_i64()
+        .expect("task id");
+    assert!(daemon.shutdown().success());
+
+    {
+        let mut connection = store::open(&state).expect("database");
+        let job = store::start_code_job(&mut connection, repository_id, task_id, &base, "test")
+            .expect("code job");
+        store::record_code_job_candidate(&mut connection, job.id, &candidate).expect("candidate");
+        let checks = vec![store::CheckEvidence {
+            id: "project".to_owned(),
+            kind: store::CheckKind::Project,
+            command: "cargo test".to_owned(),
+            status: store::CheckStatus::Passed,
+            exit_code: Some(0),
+            output: "ok".to_owned(),
+        }];
+        store::finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(&candidate),
+            &checks,
+            None,
+            false,
+        )
+        .expect("finish code job");
+        let task = store::get_task(&connection, task_id).expect("task");
+        let branch = task.branch.expect("task branch");
+        store::record_published_pull_request(
+            &mut connection,
+            task_id,
+            &candidate,
+            &PullRequestFact {
+                number: 7,
+                url: "https://github.com/acme/widgets/pull/7".to_owned(),
+                state: "open".to_owned(),
+                head_sha: candidate.clone(),
+                head_ref: branch,
+                base_branch: "main".to_owned(),
+                merged: false,
+            },
+        )
+        .expect("published pull request");
+        store::mark_task_reviewed_pr(&mut connection, task_id).expect("reviewed PR");
+    }
+
+    let daemon = Daemon::start(&state);
+    let assessed = wait_for_campaign(&state, &campaign_id, |campaign| {
+        campaign["notifications"]
+            .as_array()
+            .is_some_and(|notifications| {
+                notifications
+                    .iter()
+                    .any(|notification| notification["status"] == "succeeded")
+            })
+    });
+    let trigger = assessed["notifications"][0]["trigger"]
+        .as_str()
+        .expect("assessment trigger")
+        .to_owned();
+    let payload: Value = serde_json::from_str(
+        &fs::read_to_string(&payload_path).expect("assessment payload written"),
+    )
+    .expect("assessment payload JSON");
+    assert_eq!(payload["campaign_id"], json!(campaign_id_value));
+    assert_eq!(payload["trigger"], json!(trigger));
+    assert_eq!(
+        payload["proposals"][0]["task_candidate_sha"],
+        json!(candidate)
+    );
+    assert_eq!(
+        payload["proposals"][0]["delivery"]["published_sha"],
+        json!(candidate)
+    );
+    assert_eq!(
+        payload["proposals"][0]["checks"][0]["status"],
+        json!("passed")
+    );
+
+    let accepted = run_json(
+        &state,
+        &[
+            "campaign",
+            "assess",
+            &campaign_id,
+            "--trigger",
+            &trigger,
+            "--verdict",
+            "satisfied",
+            "--summary",
+            "the exact delivered candidate satisfies the Goal",
+        ],
+    );
+    assert_eq!(accepted["status"], json!("accepted"));
+    assert_eq!(accepted["assessment"]["accepted"], json!(true));
     assert!(daemon.shutdown().success());
 }

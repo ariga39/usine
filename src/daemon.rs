@@ -22,8 +22,8 @@ use crate::error::{Error, Result};
 use crate::git;
 use crate::sandbox;
 use crate::store::{
-    self, Campaign, CodeJob, DeliverySettings, Repository, RepositoryConfiguration, Task,
-    TaskAuthorization, TaskDecision,
+    self, Campaign, CampaignVerdict, CodeJob, DeliverySettings, Repository,
+    RepositoryConfiguration, Task, TaskAuthorization, TaskDecision,
 };
 
 pub const LOCK_FILE: &str = "usine.lock";
@@ -220,6 +220,10 @@ fn router(state: AppState) -> Router {
         .route("/jobs/{id}", get(get_code_job))
         .route("/campaigns", post(publish_campaign))
         .route("/campaigns/{id}", get(get_campaign))
+        .route("/campaigns/{id}/checkpoint", post(checkpoint_campaign))
+        .route("/campaigns/{id}/assess", post(assess_campaign))
+        .route("/campaigns/{id}/decide", post(assess_campaign))
+        .route("/campaigns/{id}/proposals", post(propose_campaign))
         .with_state(state)
 }
 
@@ -376,6 +380,71 @@ async fn get_campaign(
     Ok(Json(
         state.with(|connection| store::get_campaign(connection, id))?,
     ))
+}
+
+async fn checkpoint_campaign(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<Campaign>, Error> {
+    let campaign = campaign::checkpoint(&state.engine, id)?;
+    state.coordinator.wake();
+    Ok(Json(campaign))
+}
+
+#[derive(Deserialize)]
+struct AssessCampaign {
+    #[serde(default)]
+    trigger: Option<String>,
+    verdict: CampaignVerdict,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    proposals: Vec<campaign::ProposalRequest>,
+}
+
+async fn assess_campaign(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    Json(input): Json<AssessCampaign>,
+) -> std::result::Result<Json<Campaign>, Error> {
+    let campaign = campaign::assess(
+        &state.engine,
+        id,
+        input.trigger.as_deref(),
+        input.verdict,
+        &input.summary,
+    )?;
+    let campaign = if input.proposals.is_empty() {
+        campaign
+    } else {
+        campaign::propose(&state.engine, id, input.proposals).await?
+    };
+    state.coordinator.wake();
+    Ok(Json(campaign))
+}
+
+async fn propose_campaign(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    Json(input): Json<serde_json::Value>,
+) -> std::result::Result<Json<Campaign>, Error> {
+    let proposals = match input {
+        serde_json::Value::Array(proposals) => serde_json::from_value::<
+            Vec<campaign::ProposalRequest>,
+        >(serde_json::Value::Array(proposals))?,
+        serde_json::Value::Object(mut object) => {
+            let proposals = object.remove("proposals").unwrap_or_default();
+            serde_json::from_value::<Vec<campaign::ProposalRequest>>(proposals)?
+        }
+        _ => {
+            return Err(Error::invalid(
+                "corrective proposals must be a JSON array or an object with `proposals`",
+            ));
+        }
+    };
+    let campaign = campaign::propose(&state.engine, id, proposals).await?;
+    state.coordinator.wake();
+    Ok(Json(campaign))
 }
 
 impl IntoResponse for Error {
