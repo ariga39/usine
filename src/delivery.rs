@@ -1973,6 +1973,85 @@ mod tests {
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
         assert_eq!(task.status, TaskStatus::Merged);
+        let (state, merged) = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                Ok(connection.query_row(
+                    "SELECT state, merged FROM pull_requests WHERE task_id = ?1",
+                    [fixture.task_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+                )?)
+            })
+            .expect("merged pull request fact");
+        assert_eq!(state, "closed");
+        assert!(merged, "the owning merge transition closes the PR fact");
+
+        let campaign = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                let campaign = store::publish_campaign(
+                    connection,
+                    &store::NewCampaign {
+                        repository_id: task.repository_id,
+                        anchor_sha: task.base_sha.clone(),
+                        goal: "accept an actually merged delivery".to_owned(),
+                        proposals: vec![store::NewCampaignTask {
+                            key: "only".to_owned(),
+                            repository_id: task.repository_id,
+                            base_sha: task.base_sha.clone(),
+                            acceptance: Vec::new(),
+                            authorization: TaskAuthorization { merge: true },
+                            dependencies: Vec::new(),
+                            resolves: None,
+                        }],
+                    },
+                )?;
+                connection.execute(
+                    "UPDATE campaign_tasks SET task_id = ?1 WHERE campaign_id = ?2",
+                    rusqlite::params![task.id, campaign.id],
+                )?;
+                store::get_campaign(connection, campaign.id)
+            })
+            .expect("campaign");
+        let crate::reconcile::CampaignDecision::StartAssessment { trigger, .. } =
+            crate::reconcile::decide_campaign(&campaign)
+        else {
+            panic!("the merged frontier must request an assessment");
+        };
+        let job = fixture
+            .runtime
+            .engine
+            .with(|connection| store::start_campaign_notify_job(connection, campaign.id, &trigger))
+            .expect("notify")
+            .expect("assessment wakeup");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::finish_campaign_notify_job(
+                    connection,
+                    job.id,
+                    CodeJobStatus::Succeeded,
+                    None,
+                )
+            })
+            .expect("wakeup succeeded");
+        let campaign = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::record_campaign_assessment(
+                    connection,
+                    campaign.id,
+                    Some(&trigger),
+                    store::CampaignVerdict::Satisfied,
+                    "the actual merge is exact evidence",
+                )
+            })
+            .expect("campaign assessment");
+        assert_eq!(campaign.status, store::CampaignStatus::Accepted);
     }
 
     #[tokio::test]

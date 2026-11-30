@@ -78,8 +78,8 @@ pub fn campaign_evidence_hash(campaign: &Campaign) -> String {
         evidence.push(format!(
             "id={};key={};repo={};base={};corrective={};resolves={};status={:?};\
              task={};candidate={};failure={};configured={};required={:?};\
-             branch={:?};published={:?};pr_number={:?};pr_state={:?};\
-             pr_head={:?};pr_base={:?};pr_merged={};pr_url={:?};\
+             base_branch={:?};branch={:?};published={:?};pr_number={:?};pr_state={:?};\
+             pr_head={:?};pr_head_ref={:?};pr_base={:?};pr_merged={};pr_url={:?};\
              local={local_checks:?};head={head_checks:?}",
             proposal.id,
             proposal.key,
@@ -93,11 +93,13 @@ pub fn campaign_evidence_hash(campaign: &Campaign) -> String {
             proposal.task_failure.as_deref().unwrap_or("-"),
             proposal.delivery_configured,
             proposal.required_checks,
+            proposal.delivery_base_branch,
             delivery.and_then(|delivery| delivery.branch.as_deref()),
             delivery.and_then(|delivery| delivery.published_sha.as_deref()),
             delivery.and_then(|delivery| delivery.pr_number),
             delivery.and_then(|delivery| delivery.pr_state.as_deref()),
             delivery.and_then(|delivery| delivery.pr_head_sha.as_deref()),
+            delivery.and_then(|delivery| delivery.pr_head_ref.as_deref()),
             delivery.and_then(|delivery| delivery.pr_base_branch.as_deref()),
             delivery.is_some_and(|delivery| delivery.pr_merged),
             delivery.and_then(|delivery| delivery.pr_url.as_deref()),
@@ -152,9 +154,10 @@ pub fn campaign_evidence_satisfied(campaign: &Campaign) -> bool {
     campaign
         .proposals
         .iter()
-        .filter(|proposal| !proposal.corrective)
+        .filter(|proposal| !proposal.corrective || proposal.resolves.is_none())
         .all(|proposal| {
-            proposal_satisfied(proposal) || resolved_by_satisfied_corrective(campaign, proposal)
+            proposal_satisfied(proposal)
+                || (!proposal.corrective && resolved_by_satisfied_corrective(campaign, proposal))
         })
 }
 
@@ -219,13 +222,18 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
     if delivery.published_sha.as_deref() != Some(candidate) {
         return false;
     }
-    if delivery.pr_number.is_none() || delivery.pr_head_sha.as_deref() != Some(candidate) {
+    if delivery.pr_number.is_none()
+        || delivery.pr_head_sha.as_deref() != Some(candidate)
+        || delivery.branch.as_deref() != delivery.pr_head_ref.as_deref()
+        || proposal.delivery_base_branch.as_deref() != delivery.pr_base_branch.as_deref()
+    {
         return false;
     }
     match status {
         TaskStatus::Merged => delivery.pr_merged && delivery.pr_state.as_deref() == Some("closed"),
         TaskStatus::ReviewedPr => {
-            !delivery.pr_merged && delivery.pr_state.as_deref() == Some("open")
+            (!delivery.pr_merged && delivery.pr_state.as_deref() == Some("open"))
+                || (delivery.pr_merged && delivery.pr_state.as_deref() == Some("closed"))
         }
         _ => false,
     }
@@ -1765,6 +1773,7 @@ mod tests {
                 .map(|_| "0123456789abcdef0123456789abcdef01234567".to_owned()),
             task_failure: None,
             delivery_configured: false,
+            delivery_base_branch: None,
             required_checks: Vec::new(),
             delivery: None,
             checks: Vec::new(),
