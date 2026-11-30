@@ -67,6 +67,7 @@ impl Coordinator {
         self.engine.recover_interrupted_jobs().await?;
         self.engine
             .with(store::mark_running_delivery_jobs_interrupted)?;
+        self.engine.recover_delivery_ownership().await?;
         self.wake();
         Ok(())
     }
@@ -111,13 +112,21 @@ impl Coordinator {
         self.wake.notify_one();
     }
 
-    /// Cancel one Task immediately, whether queued or active.
+    /// Cancel one Task immediately, whether queued or awaiting delivery.
     pub async fn cancel_task(&self, task_id: i64) -> Result<Task> {
+        let before = self
+            .engine
+            .with(|connection| store::get_task(connection, task_id))?;
         self.engine
             .with(|connection| store::cancel_task(connection, task_id))?;
         if let Some(run) = self.active_run(task_id) {
             run.cancel.cancel();
             run.finished.cancelled().await;
+        }
+        if before.delivery_pending {
+            if let Err(error) = self.engine.release_delivery_ownership(task_id) {
+                eprintln!("usine: cannot release delivery ownership for task {task_id}: {error}");
+            }
         }
         self.wake();
         self.engine
@@ -258,6 +267,11 @@ impl Coordinator {
                 Decision::ConfirmMerged { task_id } => {
                     self.engine
                         .with(|connection| store::mark_task_merged(connection, task_id))?;
+                    if let Err(error) = self.engine.release_delivery_ownership(task_id) {
+                        eprintln!(
+                            "usine: cannot release delivery ownership for task {task_id}: {error}"
+                        );
+                    }
                     self.wake();
                 }
                 Decision::StartMergeJob {
@@ -278,6 +292,11 @@ impl Coordinator {
                     self.engine.with(|connection| {
                         store::fail_delivery_task(connection, task_id, &failure)
                     })?;
+                    if let Err(error) = self.engine.release_delivery_ownership(task_id) {
+                        eprintln!(
+                            "usine: cannot release delivery ownership for task {task_id}: {error}"
+                        );
+                    }
                     self.wake();
                 }
             }
@@ -318,8 +337,11 @@ impl Coordinator {
                         .await
                 }
             };
+            let mut wake = true;
             if let Err(error) = result {
-                if !run.cancel.is_cancelled() && !coordinator.shutdown.is_cancelled() {
+                if matches!(&error, Error::Busy(_)) {
+                    wake = false;
+                } else if !run.cancel.is_cancelled() && !coordinator.shutdown.is_cancelled() {
                     let failure = error.to_string();
                     if let Err(error) = coordinator
                         .engine
@@ -329,10 +351,15 @@ impl Coordinator {
                             "usine: cannot record delivery failure for task {task_id}: {error}"
                         );
                     }
+                    if let Err(error) = coordinator.engine.release_delivery_ownership(task_id) {
+                        eprintln!(
+                            "usine: cannot release delivery ownership for task {task_id}: {error}"
+                        );
+                    }
                     eprintln!("usine: delivery for task {task_id} failed: {error}");
                 }
             }
-            coordinator.finish_run(task_id, true);
+            coordinator.finish_run(task_id, wake);
         });
     }
 

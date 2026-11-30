@@ -1274,6 +1274,23 @@ pub fn upsert_check(connection: &mut Connection, task_id: i64, check: &CheckFact
     Ok(())
 }
 
+/// Each registered repository and its one pending delivery Task, if any.
+pub fn delivery_ownership_facts(connection: &Connection) -> Result<Vec<(i64, Option<i64>)>> {
+    let mut statement = connection.prepare(
+        "SELECT r.id, (\
+             SELECT t.id FROM tasks t \
+             WHERE t.repository_id = r.id AND t.status = ?1 AND t.delivery_pending = 1 \
+             ORDER BY t.id LIMIT 1\
+         ) FROM repositories r ORDER BY r.id",
+    )?;
+    let facts = statement
+        .query_map([CHECKED], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(facts)
+}
+
 /// Tasks whose open pull request still needs GitHub review and check facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryObservation {

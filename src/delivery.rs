@@ -117,6 +117,7 @@ impl DeliveryRuntime {
                     self.engine.with(|connection| {
                         store::fail_delivery_task(connection, task_id, &truncate(error.to_string()))
                     })?;
+                    self.release_ownership(task_id);
                 }
                 Err(error)
             }
@@ -217,6 +218,7 @@ impl DeliveryRuntime {
         }
         self.engine
             .with(|connection| store::mark_task_reviewed_pr(connection, task_id))?;
+        self.release_ownership(task_id);
         self.record_pull_request(task_id, pull)
     }
 
@@ -249,6 +251,7 @@ impl DeliveryRuntime {
                 })?;
                 self.engine
                     .with(|connection| store::mark_task_merged(connection, task_id))?;
+                self.release_ownership(task_id);
                 Ok(())
             }
             Err(error) => {
@@ -267,6 +270,7 @@ impl DeliveryRuntime {
                     self.engine.with(|connection| {
                         store::fail_delivery_task(connection, task_id, &truncate(error.to_string()))
                     })?;
+                    self.release_ownership(task_id);
                 }
                 Err(error)
             }
@@ -439,7 +443,41 @@ impl DeliveryRuntime {
                     task.repository_id
                 ))
             })?;
+        self.ensure_ownership(task_id, &repository.common_dir)?;
         Ok((task, repository.common_dir, settings))
+    }
+
+    /// Require this state directory to hold the repository's delivery claim.
+    fn ensure_ownership(&self, task_id: i64, common_dir: &str) -> Result<()> {
+        let _lock = match git::lock_repository(common_dir) {
+            Ok(lock) => lock,
+            Err(Error::Conflict(_)) => {
+                return Err(Error::busy(format!(
+                    "repository {common_dir} is busy with an active CodeJob"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        let owner = git::delivery_owner_id(self.engine.namespace(), task_id);
+        match git::delivery_owner(common_dir)? {
+            Some(existing) if existing == owner => Ok(()),
+            Some(_) => Err(Error::busy(format!(
+                "repository {common_dir} already has an active delivery Task"
+            ))),
+            None => match git::claim_delivery_owner(common_dir, &owner) {
+                Ok(()) => Ok(()),
+                Err(Error::Conflict(_)) => Err(Error::busy(format!(
+                    "repository {common_dir} already has an active delivery Task"
+                ))),
+                Err(error) => Err(error),
+            },
+        }
+    }
+
+    fn release_ownership(&self, task_id: i64) {
+        if let Err(error) = self.engine.release_delivery_ownership(task_id) {
+            eprintln!("usine: cannot release delivery ownership for task {task_id}: {error}");
+        }
     }
 }
 
@@ -792,6 +830,42 @@ mod tests {
         fn drop(&mut self) {
             self.server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn awaiting_delivery_blocks_engine_prepare_for_another_task() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        let first = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("first task");
+        assert!(first.delivery_pending);
+        let second = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                admit_task(
+                    connection,
+                    first.repository_id,
+                    &first.base_sha,
+                    Vec::new(),
+                    TaskAuthorization { merge: false },
+                )
+            })
+            .expect("second task");
+        let error = match fixture.runtime.engine.prepare(second.id).await {
+            Ok(_) => panic!("a pending delivery Task must hold the repository"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, crate::error::Error::Conflict(_)));
+        assert!(error.to_string().contains("active delivery Task"));
     }
 
     #[tokio::test]
