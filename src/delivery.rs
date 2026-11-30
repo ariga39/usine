@@ -3142,6 +3142,17 @@ mod tests {
         assert_eq!(feedback.body, "please review this boundary");
         assert_eq!(job.source_sha, fixture.candidate);
         assert_eq!(job.repair_review_id, Some(1));
+        let snapshot = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::load_delivery_task(connection, store::get_task(connection, fixture.task_id)?)
+            })
+            .expect("snapshot");
+        assert_eq!(
+            snapshot.reviews[0].state, "COMMENTED",
+            "the original review fact must survive the repair decision"
+        );
     }
 
     #[tokio::test]
