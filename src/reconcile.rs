@@ -70,36 +70,37 @@ pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
 /// repository releases downstream work at `reviewed_pr` or `merged`. Unreleased
 /// proposals and every non-release terminal state keep the dependent waiting, so
 /// the decision is level-triggered over durable Task status.
-pub fn decide_campaign(campaign: &Campaign) -> Option<i64> {
-    for proposal in &campaign.proposals {
-        if proposal.task_id.is_some() {
-            continue;
-        }
-        let mut ready = true;
-        for dependency in &proposal.dependencies {
-            let Some(predecessor) = campaign
-                .proposals
-                .iter()
-                .find(|candidate| &candidate.key == dependency)
-            else {
-                ready = false;
-                break;
-            };
-            let satisfied = match predecessor.task_status {
-                Some(TaskStatus::Merged) => true,
-                Some(TaskStatus::ReviewedPr) => predecessor.repository_id != proposal.repository_id,
-                _ => false,
-            };
-            if !satisfied {
-                ready = false;
-                break;
-            }
-        }
-        if ready {
-            return Some(proposal.id);
+/// Whether this exact proposal is ready to release, independent of its rank.
+pub fn campaign_task_ready(campaign: &Campaign, campaign_task_id: i64) -> bool {
+    campaign
+        .proposals
+        .iter()
+        .find(|proposal| proposal.id == campaign_task_id)
+        .is_some_and(|proposal| proposal_ready(campaign, proposal))
+}
+
+fn proposal_ready(campaign: &Campaign, proposal: &crate::store::CampaignTask) -> bool {
+    if proposal.task_id.is_some() {
+        return false;
+    }
+    for dependency in &proposal.dependencies {
+        let Some(predecessor) = campaign
+            .proposals
+            .iter()
+            .find(|candidate| &candidate.key == dependency)
+        else {
+            return false;
+        };
+        let satisfied = match predecessor.task_status {
+            Some(TaskStatus::Merged) => true,
+            Some(TaskStatus::ReviewedPr) => predecessor.repository_id != proposal.repository_id,
+            _ => false,
+        };
+        if !satisfied {
+            return false;
         }
     }
-    None
+    true
 }
 
 pub(crate) fn decide_delivery(
@@ -453,7 +454,7 @@ pub fn latest_unresolved_changes_requested<'a>(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    use super::{Decision, ReviewVerdict, decide, decide_campaign, review_verdict};
+    use super::{Decision, ReviewVerdict, campaign_task_ready, decide, review_verdict};
     use crate::store::{
         CheckFact, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact, QueuedTask,
         RepositorySnapshot, ReviewFact, Task, TaskAuthorization, TaskStatus,
@@ -1508,7 +1509,7 @@ mod tests {
     #[test]
     fn campaign_releases_a_root_proposal_once() {
         let campaign = campaign(vec![campaign_proposal(1, "root", 1, None, Vec::new())]);
-        assert_eq!(decide_campaign(&campaign), Some(1));
+        assert!(campaign_task_ready(&campaign, 1));
     }
 
     #[test]
@@ -1520,7 +1521,7 @@ mod tests {
             Some(TaskStatus::Admitted),
             Vec::new(),
         )]);
-        assert_eq!(decide_campaign(&campaign), None);
+        assert!(!campaign_task_ready(&campaign, 1));
     }
 
     #[test]
@@ -1537,9 +1538,8 @@ mod tests {
                 campaign_proposal(1, "before", 1, Some(status), Vec::new()),
                 campaign_proposal(2, "after", 1, None, vec!["before"]),
             ]);
-            assert_eq!(
-                decide_campaign(&campaign),
-                None,
+            assert!(
+                !campaign_task_ready(&campaign, 2),
                 "{status:?} must not release a same-repository dependent"
             );
         }
@@ -1547,7 +1547,7 @@ mod tests {
             campaign_proposal(1, "before", 1, Some(TaskStatus::Merged), Vec::new()),
             campaign_proposal(2, "after", 1, None, vec!["before"]),
         ]);
-        assert_eq!(decide_campaign(&campaign), Some(2));
+        assert!(campaign_task_ready(&campaign, 2));
     }
 
     #[test]
@@ -1556,13 +1556,13 @@ mod tests {
             campaign_proposal(1, "before", 1, Some(TaskStatus::ReviewedPr), Vec::new()),
             campaign_proposal(2, "after", 2, None, vec!["before"]),
         ]);
-        assert_eq!(decide_campaign(&reviewed), Some(2));
+        assert!(campaign_task_ready(&reviewed, 2));
 
         let merged = campaign(vec![
             campaign_proposal(1, "before", 1, Some(TaskStatus::Merged), Vec::new()),
             campaign_proposal(2, "after", 2, None, vec!["before"]),
         ]);
-        assert_eq!(decide_campaign(&merged), Some(2));
+        assert!(campaign_task_ready(&merged, 2));
     }
 
     #[test]
@@ -1578,9 +1578,8 @@ mod tests {
                 campaign_proposal(1, "before", 1, Some(status), Vec::new()),
                 campaign_proposal(2, "after", 2, None, vec!["before"]),
             ]);
-            assert_eq!(
-                decide_campaign(&campaign),
-                None,
+            assert!(
+                !campaign_task_ready(&campaign, 2),
                 "{status:?} must not release a cross-repository dependent"
             );
         }
@@ -1593,20 +1592,19 @@ mod tests {
             campaign_proposal(2, "reviewed", 2, Some(TaskStatus::ReviewedPr), Vec::new()),
             campaign_proposal(3, "after", 1, None, vec!["merged", "reviewed"]),
         ]);
-        assert_eq!(decide_campaign(&campaign), Some(3));
+        assert!(campaign_task_ready(&campaign, 3));
     }
 
     #[test]
-    fn campaign_release_order_is_the_publication_order() {
-        let pending = campaign(vec![
+    fn campaign_readiness_is_independent_of_proposal_order() {
+        let campaign = campaign(vec![
             campaign_proposal(1, "first", 1, None, Vec::new()),
             campaign_proposal(2, "second", 2, None, Vec::new()),
         ]);
-        assert_eq!(decide_campaign(&pending), Some(1));
-        let first_released = campaign(vec![
-            campaign_proposal(1, "first", 1, Some(TaskStatus::Admitted), Vec::new()),
-            campaign_proposal(2, "second", 2, None, Vec::new()),
-        ]);
-        assert_eq!(decide_campaign(&first_released), Some(2));
+        assert!(campaign_task_ready(&campaign, 1));
+        assert!(
+            campaign_task_ready(&campaign, 2),
+            "a later ready proposal must be independently releasable"
+        );
     }
 }
