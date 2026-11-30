@@ -1091,6 +1091,7 @@ mod tests {
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: vec!["compte-rendu".to_owned()],
                 wake_command: None,
+                merge_method: Default::default(),
             },
         )
         .expect("delivery settings");

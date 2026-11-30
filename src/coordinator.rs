@@ -781,6 +781,7 @@ mod tests {
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: Vec::new(),
                 wake_command: None,
+                merge_method: Default::default(),
             },
         )
         .expect("delivery settings");
@@ -798,6 +799,9 @@ mod tests {
                     authorization: TaskAuthorization { merge: true },
                     dependencies: Vec::new(),
                     resolves: None,
+                    title: None,
+                    instructions: None,
+                    acceptance_checks: Vec::new(),
                 }],
             },
         )

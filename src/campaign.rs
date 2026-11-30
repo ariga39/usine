@@ -5,9 +5,10 @@ use crate::codejob::Engine;
 use crate::delivery::{github_remote_url, github_token};
 use crate::error::{Error, Result};
 use crate::git;
+use crate::remote;
 use crate::store::{
-    self, Campaign, CampaignRelease, CampaignVerdict, NewCampaign, NewCampaignTask, Task,
-    TaskAuthorization,
+    self, AcceptanceCheck, Campaign, CampaignRelease, CampaignVerdict, NewCampaign,
+    NewCampaignTask, Task, TaskAuthorization,
 };
 
 /// One immutable Campaign publication received from the local API.
@@ -15,21 +16,29 @@ use crate::store::{
 #[serde(deny_unknown_fields)]
 pub struct PublicationRequest {
     pub repository_id: i64,
-    pub anchor_sha: String,
+    #[serde(default)]
+    pub anchor_sha: Option<String>,
     pub goal: String,
     #[serde(default)]
     pub proposals: Vec<ProposalRequest>,
 }
 
-/// One Task proposal with its repository, exact base commit, and dependencies.
+/// One Task proposal with its repository, optional base commit, and dependencies.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProposalRequest {
     pub key: String,
     pub repository_id: i64,
-    pub base_sha: String,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub instructions: Option<String>,
     #[serde(default)]
     pub acceptance: Vec<String>,
+    #[serde(default)]
+    pub acceptance_checks: Vec<AcceptanceCheck>,
     #[serde(default)]
     pub merge: bool,
     #[serde(default)]
@@ -40,12 +49,15 @@ pub struct ProposalRequest {
 }
 
 impl ProposalRequest {
-    fn into_new_task(self) -> NewCampaignTask {
+    fn into_new_task(self, base_sha: String) -> NewCampaignTask {
         NewCampaignTask {
             key: self.key,
             repository_id: self.repository_id,
-            base_sha: self.base_sha,
+            base_sha,
+            title: self.title,
+            instructions: self.instructions,
             acceptance: self.acceptance,
+            acceptance_checks: self.acceptance_checks,
             authorization: TaskAuthorization { merge: self.merge },
             dependencies: self.depends_on,
             resolves: self.resolves,
@@ -54,15 +66,18 @@ impl ProposalRequest {
 }
 
 impl PublicationRequest {
-    fn into_campaign(self) -> NewCampaign {
+    fn into_campaign(self, anchor_sha: String) -> NewCampaign {
         NewCampaign {
             repository_id: self.repository_id,
-            anchor_sha: self.anchor_sha,
+            anchor_sha,
             goal: self.goal,
             proposals: self
                 .proposals
                 .into_iter()
-                .map(ProposalRequest::into_new_task)
+                .map(|proposal| {
+                    let base_sha = proposal.base_sha.clone().unwrap_or_default();
+                    proposal.into_new_task(base_sha)
+                })
                 .collect(),
         }
     }
@@ -70,12 +85,18 @@ impl PublicationRequest {
 
 /// Verify every host commit and publish one immutable Goal with its proposals.
 ///
-/// The anchor and every proposal base SHA must name an exact commit in the
-/// repository that owns them. Git verification happens before the publication
-/// transaction, so an unverifiable anchor leaves no Campaign row behind.
+/// An omitted anchor or proposal base resolves the current remote target and
+/// persists that exact SHA. Every supplied SHA must name an exact commit in the
+/// repository that owns it. Git verification happens before the publication
+/// transaction, so an unverifiable input leaves no Campaign row behind.
 pub async fn publish(engine: &Engine, request: PublicationRequest) -> Result<Campaign> {
-    let campaign = request.into_campaign();
-    store::validate_new_campaign(&campaign)?;
+    let anchor_sha = match request.anchor_sha.as_deref() {
+        Some(sha) => sha.to_owned(),
+        None => {
+            remote::resolve_target(engine, request.repository_id, "campaign anchor_sha").await?
+        }
+    };
+    let mut campaign = request.into_campaign(anchor_sha);
 
     let anchor_repository =
         engine.with(|connection| store::get_repository(connection, campaign.repository_id))?;
@@ -85,16 +106,29 @@ pub async fn publish(engine: &Engine, request: PublicationRequest) -> Result<Cam
             campaign.anchor_sha, campaign.repository_id
         )));
     }
-    for proposal in &campaign.proposals {
+    for proposal in &mut campaign.proposals {
+        let base_sha = match proposal.base_sha.is_empty() {
+            true => {
+                remote::resolve_target(
+                    engine,
+                    proposal.repository_id,
+                    &format!("proposal {} base_sha", proposal.key),
+                )
+                .await?
+            }
+            false => proposal.base_sha.clone(),
+        };
         let repository =
             engine.with(|connection| store::get_repository(connection, proposal.repository_id))?;
-        if !git::is_commit(&repository.common_dir, &proposal.base_sha).await? {
+        if !git::is_commit(&repository.common_dir, &base_sha).await? {
             return Err(Error::invalid(format!(
                 "proposal {} base_sha {} does not name a commit in repository {}",
-                proposal.key, proposal.base_sha, proposal.repository_id
+                proposal.key, base_sha, proposal.repository_id
             )));
         }
+        proposal.base_sha = base_sha;
     }
+    store::validate_new_campaign(&campaign)?;
 
     engine.with(|connection| store::publish_campaign(connection, &campaign))
 }
@@ -109,25 +143,41 @@ pub async fn propose(
     campaign_id: i64,
     proposals: Vec<ProposalRequest>,
 ) -> Result<Campaign> {
-    let proposals = proposals
-        .into_iter()
-        .map(ProposalRequest::into_new_task)
-        .collect::<Vec<_>>();
     if proposals.is_empty() {
         return Err(Error::invalid(
             "corrective proposals must contain at least one proposal",
         ));
     }
-    for proposal in &proposals {
+    let mut proposals = proposals;
+    for request in &mut proposals {
+        let base_sha = match request.base_sha.as_deref() {
+            Some(sha) => sha.to_owned(),
+            None => {
+                remote::resolve_target(
+                    engine,
+                    request.repository_id,
+                    &format!("proposal {} base_sha", request.key),
+                )
+                .await?
+            }
+        };
         let repository =
-            engine.with(|connection| store::get_repository(connection, proposal.repository_id))?;
-        if !git::is_commit(&repository.common_dir, &proposal.base_sha).await? {
+            engine.with(|connection| store::get_repository(connection, request.repository_id))?;
+        if !git::is_commit(&repository.common_dir, &base_sha).await? {
             return Err(Error::invalid(format!(
                 "proposal {} base_sha {} does not name a commit in repository {}",
-                proposal.key, proposal.base_sha, proposal.repository_id
+                request.key, base_sha, request.repository_id
             )));
         }
+        request.base_sha = Some(base_sha);
     }
+    let proposals = proposals
+        .into_iter()
+        .map(|request| {
+            let base_sha = request.base_sha.clone().unwrap_or_default();
+            request.into_new_task(base_sha)
+        })
+        .collect::<Vec<_>>();
     engine.with(|connection| store::propose_campaign_tasks(connection, campaign_id, &proposals))
 }
 

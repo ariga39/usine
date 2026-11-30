@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -708,12 +710,24 @@ fn configure(
             project_check,
             "--max-duration-seconds",
             &max_duration,
+            "--author-name",
+            "Usine Test",
+            "--author-email",
+            "usine@example.invalid",
         ],
     );
-    for check in acceptance_checks {
-        command.arg("--acceptance-check").arg(check);
-    }
+    let repository_id = repository.parse::<i64>().expect("repository id");
+    pending_checks().lock().expect("pending checks").insert(
+        (state.to_path_buf(), repository_id),
+        acceptance_checks.to_vec(),
+    );
     success(command.output().expect("configure repository"))
+}
+
+fn pending_checks() -> &'static Mutex<HashMap<(PathBuf, i64), Vec<String>>> {
+    type PendingChecks = Mutex<HashMap<(PathBuf, i64), Vec<String>>>;
+    static CHECKS: OnceLock<PendingChecks> = OnceLock::new();
+    CHECKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn configure_delivery(
@@ -798,6 +812,16 @@ fn admit(state: &Path, repository: i64, base_sha: &str, acceptance: &[&str]) -> 
     );
     for item in acceptance {
         command.arg("--acceptance").arg(item);
+    }
+    let repository_id = repository.parse::<i64>().expect("repository id");
+    let checks = pending_checks()
+        .lock()
+        .expect("pending checks")
+        .get(&(state.to_path_buf(), repository_id))
+        .cloned()
+        .unwrap_or_default();
+    for check in checks {
+        command.arg("--acceptance-check").arg(check);
     }
     success(command.output().expect("admit task"))
 }

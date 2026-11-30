@@ -150,13 +150,14 @@ impl GitHubClient {
         branch: &str,
         base_branch: &str,
         title: &str,
+        body: &str,
     ) -> Result<PullRequestObservation> {
         let url = self.repository_url(owner, name, "/pulls");
         let body = serde_json::json!({
             "title": title,
             "head": branch,
             "base": base_branch,
-            "body": "Published by Usine from a verified candidate.",
+            "body": body,
         });
         let response = self
             .http
@@ -272,11 +273,12 @@ impl GitHubClient {
         name: &str,
         number: i64,
         expected_sha: &str,
+        merge_method: &str,
     ) -> Result<()> {
         let url = self.repository_url(owner, name, &format!("/pulls/{number}/merge"));
         let body = serde_json::json!({
             "sha": expected_sha,
-            "merge_method": "merge",
+            "merge_method": merge_method,
         });
         let response = self
             .http

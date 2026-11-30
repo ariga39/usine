@@ -609,6 +609,16 @@ pub async fn push_candidate(
     }
 }
 
+/// Read the subject line of one commit without changing repository state.
+pub async fn commit_subject(common_dir: &str, sha: &str) -> Result<Option<String>> {
+    let output = git(common_dir, &["show", "-s", "--format=%s", sha]).await?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let subject = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!subject.is_empty()).then_some(subject))
+}
+
 /// Fetch one remote branch into a private local ref without writing `FETCH_HEAD`.
 ///
 /// The token reaches Git only through a process environment configuration

@@ -25,6 +25,7 @@ pub(crate) fn checked_task(connection: &mut rusqlite::Connection) -> i64 {
             trusted_reviewers: vec!["compte-rendu".to_owned()],
             checks: vec!["compte-rendu".to_owned()],
             wake_command: None,
+            merge_method: Default::default(),
         },
     )
     .expect("delivery settings");
@@ -224,7 +225,10 @@ pub(crate) fn proposal(key: &str, repository_id: i64, dependencies: Vec<&str>) -
         key: key.to_owned(),
         repository_id,
         base_sha: SHA.to_owned(),
+        title: None,
+        instructions: None,
         acceptance: vec![format!("{key} is accepted")],
+        acceptance_checks: Vec::new(),
         authorization: TaskAuthorization { merge: false },
         dependencies: dependencies.into_iter().map(str::to_owned).collect(),
         resolves: None,

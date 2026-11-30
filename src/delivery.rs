@@ -11,8 +11,9 @@ use crate::git;
 use crate::github::{GitHubClient, PullRequestObservation};
 use crate::reconcile::{self, Decision};
 use crate::store::{
-    self, CheckFact, CodeJobStatus, DeliveryJobKind, DeliveryObservation, DeliverySettings,
-    DeliveryTaskSnapshot, PullRequestFact, ReviewCommentFact, ReviewFact, Task, TaskStatus,
+    self, CheckEvidence, CheckFact, CheckStatus, CodeJobStatus, DeliveryJobKind,
+    DeliveryObservation, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact,
+    ReviewCommentFact, ReviewFact, Task, TaskStatus,
 };
 
 const MAX_FAILURE_LENGTH: usize = 8192;
@@ -192,13 +193,21 @@ impl DeliveryRuntime {
                         task.id
                     )));
                 }
+                let title = pull_request_title(task, common_dir).await?;
+                let checks = self
+                    .engine
+                    .with(|connection| store::latest_code_job_for_task(connection, task.id))?
+                    .map(|job| job.checks)
+                    .unwrap_or_default();
+                let body = pull_request_body(task, &checks);
                 match client
                     .create_pull_request(
                         &settings.owner,
                         &settings.name,
                         branch,
                         &settings.base_branch,
-                        &format!("Usine task {}", task.id),
+                        &title,
+                        &body,
                     )
                     .await
                 {
@@ -406,7 +415,13 @@ impl DeliveryRuntime {
         self.engine
             .with(|connection| store::dispatch_delivery_job(connection, job_id))?;
         client
-            .merge_pull_request(&settings.owner, &settings.name, pr_number, expected_sha)
+            .merge_pull_request(
+                &settings.owner,
+                &settings.name,
+                pr_number,
+                expected_sha,
+                settings.merge_method.as_str(),
+            )
             .await
     }
 
@@ -1123,6 +1138,84 @@ impl DeliveryRuntime {
     }
 }
 
+async fn pull_request_title(task: &Task, common_dir: &str) -> Result<String> {
+    if let Some(title) = task
+        .title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+    {
+        return Ok(title.trim().to_owned());
+    }
+    if let Some(item) = task.acceptance.iter().find(|item| !item.trim().is_empty()) {
+        return Ok(item.trim().to_owned());
+    }
+    if let Some(candidate) = task.candidate_sha.as_deref() {
+        if let Some(subject) = git::commit_subject(common_dir, candidate).await? {
+            return Ok(subject);
+        }
+    }
+    Ok(format!("Usine task {}", task.id))
+}
+
+fn pull_request_body(task: &Task, checks: &[CheckEvidence]) -> String {
+    let mut body = String::new();
+    body.push_str(&format!("Usine task {}\n\n", task.id));
+    if let Some(title) = task
+        .title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+    {
+        body.push_str(&format!("## {}\n\n", title.trim()));
+    }
+    if let Some(instructions) = task
+        .instructions
+        .as_deref()
+        .filter(|instructions| !instructions.trim().is_empty())
+    {
+        body.push_str("## Instructions\n\n");
+        body.push_str(instructions.trim());
+        body.push_str("\n\n");
+    }
+    body.push_str("## Acceptance\n\n");
+    if task.acceptance.is_empty() {
+        body.push_str("No acceptance items were supplied.\n\n");
+    } else {
+        for item in &task.acceptance {
+            body.push_str(&format!("- [ ] {}\n", item.trim()));
+        }
+        body.push('\n');
+    }
+    if !task.acceptance_checks.is_empty() {
+        body.push_str("## Acceptance checks\n\n");
+        for check in &task.acceptance_checks {
+            body.push_str(&format!("- {}: `{}`\n", check.id, check.command));
+        }
+        body.push('\n');
+    }
+    if let Some(candidate) = &task.candidate_sha {
+        body.push_str("## Frozen candidate\n\n");
+        body.push_str(&format!("Frozen SHA: `{candidate}`\n\n"));
+    }
+    body.push_str("## Local verification\n\n");
+    if checks.is_empty() {
+        body.push_str("No local check evidence was recorded.\n");
+    } else {
+        for check in checks {
+            let status = match check.status {
+                CheckStatus::Passed => "passed",
+                CheckStatus::Failed => "failed",
+            };
+            body.push_str(&format!(
+                "- {status} {} `{}`: `{}`\n",
+                check.kind_text(),
+                check.id,
+                check.command
+            ));
+        }
+    }
+    body
+}
+
 #[derive(Debug)]
 enum WakeRun {
     Succeeded,
@@ -1653,10 +1746,19 @@ mod tests {
                         command: "true".to_owned(),
                         timeout_ms: 1000,
                     },
-                    acceptance_checks: Vec::new(),
                 },
             )
             .expect("configuration");
+            store::update_repository(
+                &mut connection,
+                repository.id,
+                &store::RepositoryUpdate {
+                    author_name: Some(Some("Usine Test".to_owned())),
+                    author_email: Some(Some("usine@example.invalid".to_owned())),
+                    ..store::RepositoryUpdate::default()
+                },
+            )
+            .expect("commit author");
             store::set_delivery_settings(
                 &mut connection,
                 repository.id,
@@ -1667,6 +1769,7 @@ mod tests {
                     trusted_reviewers: vec!["compte-rendu".to_owned()],
                     checks: vec!["compte-rendu".to_owned()],
                     wake_command: None,
+                    merge_method: Default::default(),
                 },
             )
             .expect("settings");
@@ -1933,6 +2036,9 @@ mod tests {
                                 authorization: TaskAuthorization { merge: true },
                                 dependencies: Vec::new(),
                                 resolves: None,
+                                title: None,
+                                instructions: None,
+                                acceptance_checks: Vec::new(),
                             }],
                         },
                     )?;
@@ -2058,6 +2164,9 @@ mod tests {
                             authorization: TaskAuthorization { merge: true },
                             dependencies: Vec::new(),
                             resolves: None,
+                            title: None,
+                            instructions: None,
+                            acceptance_checks: Vec::new(),
                         }],
                     },
                 )?;
@@ -2242,6 +2351,9 @@ mod tests {
                             authorization: TaskAuthorization { merge: false },
                             dependencies: Vec::new(),
                             resolves: None,
+                            title: None,
+                            instructions: None,
+                            acceptance_checks: Vec::new(),
                         }],
                     },
                 )?;
@@ -2903,6 +3015,7 @@ mod tests {
                         trusted_reviewers: vec!["someone-else".to_owned()],
                         checks: vec!["other".to_owned()],
                         wake_command: None,
+                        merge_method: Default::default(),
                     },
                 )
             })

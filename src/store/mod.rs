@@ -29,7 +29,9 @@ pub(crate) use campaign::{release_campaign_task_at, validate_new_campaign};
 pub(crate) use delivery::record_pull_request_in;
 pub(crate) use repository::validate_text;
 pub(crate) use review::{load_delivery_task, truncate_text};
-pub(crate) use task::{admit_task_in, normalize_acceptance, validate_exact_sha};
+pub(crate) use task::{
+    admit_task_contract_in, normalize_acceptance, normalize_acceptance_checks, validate_exact_sha,
+};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

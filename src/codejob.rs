@@ -11,8 +11,8 @@ use crate::error::{Error, Result};
 use crate::git;
 use crate::sandbox::{self, RunInterruption};
 use crate::store::{
-    self, CheckEvidence, CheckKind, CheckStatus, CodeJob, CodeJobStatus, RepairFeedback,
-    Repository, RepositoryConfiguration, Task,
+    self, AcceptanceCheck, CheckEvidence, CheckKind, CheckStatus, CodeJob, CodeJobStatus,
+    RepairFeedback, Repository, RepositoryConfiguration, Task,
 };
 
 const MAX_STORED_OUTPUT: usize = 64 * 1024;
@@ -246,6 +246,7 @@ impl Engine {
                     repository.id
                 ))
             })?;
+        require_commit_author(&repository)?;
         if source_sha.is_empty() {
             return Err(Error::invalid(format!("task {task_id} has no source_sha")));
         }
@@ -520,6 +521,7 @@ impl Engine {
         match self
             .prepare_verifier(
                 job,
+                task,
                 configuration,
                 repository,
                 &PhasePaths {
@@ -625,7 +627,8 @@ impl Engine {
             .with_candidate(Some(candidate_sha)));
         }
 
-        let checks = read_checks(configuration, &verifier_exchange).await;
+        let acceptance_checks = effective_acceptance_checks(task);
+        let checks = read_checks(configuration, acceptance_checks, &verifier_exchange).await;
         let directory_cleanup = remove_directory(&run_dir).await;
         let mut failure = directory_cleanup.err().map(|error| format!("{error}"));
         let checks = match checks {
@@ -637,7 +640,7 @@ impl Engine {
                 );
             }
         };
-        let evidence_failure = evidence_failure(configuration, &checks);
+        let evidence_failure = evidence_failure(acceptance_checks, &checks);
         let worker_failed = run.timed_out || !run.success;
         if worker_failed {
             failure = Some(join_failure(failure, worker_failure("verification", &run)));
@@ -685,7 +688,7 @@ impl Engine {
         .await?;
         write_read_only(
             &paths.brief.join("implement.sh"),
-            IMPLEMENTER_SCRIPT.as_bytes(),
+            implementer_script(repository)?.as_bytes(),
         )
         .await?;
         if let Some(status) = interrupted_status(control) {
@@ -852,6 +855,7 @@ impl Engine {
     async fn prepare_verifier(
         &self,
         job: &CodeJob,
+        task: &Task,
         configuration: &RepositoryConfiguration,
         repository: &Repository,
         paths: &PhasePaths<'_>,
@@ -860,17 +864,18 @@ impl Engine {
         if let Some(status) = interrupted_status(control) {
             return Ok(Some(status));
         }
+        let acceptance_checks = effective_acceptance_checks(task);
         write_read_only(
             &paths.brief.join("check-project.sh"),
             configuration.project_check.command.as_bytes(),
         )
         .await?;
-        for (index, check) in configuration.acceptance_checks.iter().enumerate() {
+        for (index, check) in acceptance_checks.iter().enumerate() {
             write_check(paths.brief, &acceptance_index(index), &check.command).await?;
         }
         write_read_only(
             &paths.brief.join("verify.sh"),
-            verification_script(configuration).as_bytes(),
+            verification_script(configuration, acceptance_checks).as_bytes(),
         )
         .await?;
         if let Some(status) = interrupted_status(control) {
@@ -933,7 +938,18 @@ fn implementer_brief(
 ) -> String {
     let mut brief = String::new();
     brief.push_str("# Usine CodeJob brief\n\n");
+    if let Some(title) = &task.title {
+        brief.push_str(&format!("## {title}\n\n"));
+    }
     brief.push_str(&format!("Source commit: {}\n\n", job.source_sha));
+    if let Some(instructions) = &task.instructions {
+        brief.push_str("## Instructions\n\n");
+        brief.push_str(instructions);
+        if !instructions.ends_with('\n') {
+            brief.push('\n');
+        }
+        brief.push('\n');
+    }
     brief.push_str("## Acceptance items\n\n");
     if task.acceptance.is_empty() {
         brief.push_str("No acceptance items were supplied.\n");
@@ -942,6 +958,14 @@ fn implementer_brief(
             brief.push_str("- ");
             brief.push_str(item);
             brief.push('\n');
+        }
+    }
+    brief.push_str("\n## Acceptance checks\n\n");
+    if task.acceptance_checks.is_empty() {
+        brief.push_str("No task-specific acceptance checks were supplied.\n");
+    } else {
+        for check in &task.acceptance_checks {
+            brief.push_str(&format!("- {}: `{}`\n", check.id, check.command));
         }
     }
     brief.push_str("\n## Project check\n\n```sh\n");
@@ -988,7 +1012,14 @@ fn implementer_brief(
     brief
 }
 
-fn verification_script(configuration: &RepositoryConfiguration) -> String {
+fn effective_acceptance_checks(task: &Task) -> &[AcceptanceCheck] {
+    &task.acceptance_checks
+}
+
+fn verification_script(
+    configuration: &RepositoryConfiguration,
+    acceptance_checks: &[AcceptanceCheck],
+) -> String {
     let mut script = String::from(
         "set -u\n\
          mkdir -p \"$USINE_WORK/repo\" \"$USINE_EXCHANGE/results\"\n\
@@ -1010,9 +1041,9 @@ fn verification_script(configuration: &RepositoryConfiguration) -> String {
         "if ! run_check project {}; then\n  exit 1\nfi\n",
         timeout_seconds(configuration.project_check.timeout_ms)
     ));
-    if !configuration.acceptance_checks.is_empty() {
+    if !acceptance_checks.is_empty() {
         script.push_str("failed=0\n");
-        for (index, check) in configuration.acceptance_checks.iter().enumerate() {
+        for (index, check) in acceptance_checks.iter().enumerate() {
             script.push_str(&format!(
                 "run_check {} {} || failed=1\n",
                 acceptance_index(index),
@@ -1032,6 +1063,7 @@ fn timeout_seconds(timeout_ms: u64) -> u64 {
 
 async fn read_checks(
     configuration: &RepositoryConfiguration,
+    acceptance_checks: &[AcceptanceCheck],
     exchange_dir: &Path,
 ) -> Result<Vec<CheckEvidence>> {
     let results = exchange_dir.join("results");
@@ -1068,7 +1100,7 @@ async fn read_checks(
     } else {
         return Ok(checks);
     }
-    for (index, check) in configuration.acceptance_checks.iter().enumerate() {
+    for (index, check) in acceptance_checks.iter().enumerate() {
         let Some(evidence) = read_check(
             exchange_dir,
             &acceptance_index(index),
@@ -1168,7 +1200,7 @@ async fn read_regular_file(path: &Path, limit: usize) -> Result<Option<(String, 
 }
 
 fn evidence_failure(
-    configuration: &RepositoryConfiguration,
+    acceptance_checks: &[AcceptanceCheck],
     checks: &[CheckEvidence],
 ) -> Option<String> {
     let project = checks.iter().find(|check| check.kind == CheckKind::Project);
@@ -1178,7 +1210,7 @@ fn evidence_failure(
     if project.status == CheckStatus::Failed {
         return None;
     }
-    let expected = configuration.acceptance_checks.len();
+    let expected = acceptance_checks.len();
     let actual = checks
         .iter()
         .filter(|check| check.kind == CheckKind::Acceptance)
@@ -1318,15 +1350,70 @@ fn job_status_text(status: CodeJobStatus) -> &'static str {
     }
 }
 
-const IMPLEMENTER_SCRIPT: &str = r#"set -u
+fn require_commit_author(repository: &Repository) -> Result<()> {
+    if repository
+        .author_name
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty())
+    {
+        return Err(Error::invalid(format!(
+            "repository {} has no commit author; configure --author-name",
+            repository.id
+        )));
+    }
+    if repository
+        .author_email
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty())
+    {
+        return Err(Error::invalid(format!(
+            "repository {} has no commit author email; configure --author-email",
+            repository.id
+        )));
+    }
+    Ok(())
+}
+
+fn implementer_script(repository: &Repository) -> Result<String> {
+    let author_name = repository.author_name.as_deref().ok_or_else(|| {
+        Error::invalid(format!(
+            "repository {} has no commit author; configure --author-name",
+            repository.id
+        ))
+    })?;
+    let author_email = repository.author_email.as_deref().ok_or_else(|| {
+        Error::invalid(format!(
+            "repository {} has no commit author email; configure --author-email",
+            repository.id
+        ))
+    })?;
+    let invocation =
+        if repository.implementer_command.is_none() && repository.implementer_args.is_none() {
+            "opencode run --auto --file \"$USINE_BRIEF/brief.md\" \
+         \"Implement the brief. Commit all changes with git.\""
+                .to_owned()
+        } else {
+            let command = repository
+                .implementer_command
+                .as_deref()
+                .unwrap_or("opencode");
+            let mut invocation = shell_quote(command);
+            for argument in repository.implementer_args.as_deref().unwrap_or_default() {
+                invocation.push(' ');
+                invocation.push_str(&shell_quote(argument));
+            }
+            invocation
+        };
+    Ok(format!(
+        r#"set -u
 mkdir -p "$USINE_WORK/repo" || exit 10
 git init -q "$USINE_WORK/repo" || exit 11
 cd "$USINE_WORK/repo" || exit 12
 git fetch -q "$USINE_EXCHANGE/base.bundle" "$USINE_SOURCE_SHA" || exit 13
 git checkout -q "$USINE_SOURCE_SHA" || exit 14
-git config user.name "Usine Implementer"
-git config user.email "implementer@usine.invalid"
-opencode run --auto --file "$USINE_BRIEF/brief.md" "Implement the brief. Commit all changes with git."
+git config user.name {author_name}
+git config user.email {author_email}
+{invocation}
 status=$?
 if [ "$status" -ne 0 ]; then
   exit "$status"
@@ -1341,7 +1428,28 @@ if [ "$head" = "$USINE_SOURCE_SHA" ]; then
   exit 23
 fi
 git bundle create "$USINE_EXCHANGE/candidate.bundle" HEAD || exit 24
-"#;
+"#,
+        author_name = shell_quote(author_name),
+        author_email = shell_quote(author_email),
+        invocation = invocation,
+    ))
+}
+
+fn shell_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_owned();
+    }
+    let mut quoted = String::from("'");
+    for character in value.chars() {
+        if character == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(character);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
 
 #[cfg(test)]
 mod tests {
@@ -1415,7 +1523,6 @@ mod tests {
                 command: "true".to_owned(),
                 timeout_ms: 1000,
             },
-            acceptance_checks: Vec::new(),
         }
     }
 
@@ -1438,6 +1545,9 @@ mod tests {
             delivery_pending: true,
             authorization: TaskAuthorization { merge: false },
             failure: None,
+            title: None,
+            instructions: None,
+            acceptance_checks: Vec::new(),
         }
     }
 
@@ -1515,6 +1625,7 @@ mod tests {
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: Vec::new(),
                 wake_command: None,
+                merge_method: Default::default(),
             },
         )
         .expect("delivery settings");

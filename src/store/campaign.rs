@@ -11,7 +11,10 @@ pub struct NewCampaignTask {
     pub key: String,
     pub repository_id: i64,
     pub base_sha: String,
+    pub title: Option<String>,
+    pub instructions: Option<String>,
     pub acceptance: Vec<String>,
+    pub acceptance_checks: Vec<AcceptanceCheck>,
     pub authorization: TaskAuthorization,
     pub dependencies: Vec<String>,
     /// Original proposal key whose failed gap this corrective Task resolves.
@@ -108,7 +111,10 @@ pub struct CampaignTask {
     pub key: String,
     pub repository_id: i64,
     pub base_sha: String,
+    pub title: Option<String>,
+    pub instructions: Option<String>,
     pub acceptance: Vec<String>,
+    pub acceptance_checks: Vec<AcceptanceCheck>,
     pub authorization: TaskAuthorization,
     pub dependencies: Vec<String>,
     pub corrective: bool,
@@ -196,7 +202,10 @@ pub struct CampaignRelease {
     pub key: String,
     pub repository_id: i64,
     pub base_sha: String,
+    pub title: Option<String>,
+    pub instructions: Option<String>,
     pub acceptance: Vec<String>,
+    pub acceptance_checks: Vec<AcceptanceCheck>,
     pub authorization: TaskAuthorization,
     pub delivery: Option<DeliverySettings>,
     pub same_repository_candidates: Vec<String>,
@@ -210,7 +219,14 @@ pub(crate) fn validate_new_campaign(campaign: &NewCampaign) -> Result<()> {
     for proposal in &campaign.proposals {
         validate_text("proposal key", &proposal.key)?;
         validate_exact_sha("base_sha", &proposal.base_sha)?;
+        if let Some(title) = &proposal.title {
+            validate_text("title", title)?;
+        }
+        if let Some(instructions) = &proposal.instructions {
+            validate_text("instructions", instructions)?;
+        }
         normalize_acceptance(proposal.acceptance.clone())?;
+        normalize_acceptance_checks(proposal.acceptance_checks.clone())?;
         if proposal.resolves.is_some() {
             return Err(Error::invalid(format!(
                 "initial proposal {} cannot resolve an earlier gap",
@@ -314,18 +330,24 @@ pub fn publish_campaign(connection: &mut Connection, campaign: &NewCampaign) -> 
     for proposal in &campaign.proposals {
         let acceptance =
             serde_json::to_string(&normalize_acceptance(proposal.acceptance.clone())?)?;
+        let acceptance_checks = serde_json::to_string(&normalize_acceptance_checks(
+            proposal.acceptance_checks.clone(),
+        )?)?;
         let dependencies = serde_json::to_string(&proposal.dependencies)?;
         transaction.execute(
             "INSERT INTO campaign_tasks \
-                 (campaign_id, proposal_key, repository_id, base_sha, acceptance, \
-                  merge_authorized, dependencies) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (campaign_id, proposal_key, repository_id, base_sha, title, instructions, \
+                  acceptance, acceptance_checks, merge_authorized, dependencies) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 campaign_id,
                 proposal.key,
                 proposal.repository_id,
                 proposal.base_sha,
+                proposal.title,
+                proposal.instructions,
                 acceptance,
+                acceptance_checks,
                 i64::from(proposal.authorization.merge),
                 dependencies
             ],
@@ -361,10 +383,10 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
         .optional()?
         .ok_or_else(|| Error::not_found(format!("campaign {id} does not exist")))?;
     let mut statement = connection.prepare(
-        "SELECT ct.id, ct.proposal_key, ct.repository_id, ct.base_sha, ct.acceptance, \
-                ct.merge_authorized, ct.dependencies, ct.corrective, ct.resolves, \
-                ct.assessment_trigger, ct.task_id, t.status, t.candidate_sha, t.failure, \
-                t.branch, t.published_sha, t.delivery \
+        "SELECT ct.id, ct.proposal_key, ct.repository_id, ct.base_sha, ct.title, \
+                ct.instructions, ct.acceptance_checks, ct.acceptance, ct.merge_authorized, \
+                ct.dependencies, ct.corrective, ct.resolves, ct.assessment_trigger, ct.task_id, \
+                t.status, t.candidate_sha, t.failure, t.branch, t.published_sha, t.delivery \
          FROM campaign_tasks ct LEFT JOIN tasks t ON t.id = ct.task_id \
          WHERE ct.campaign_id = ?1 ORDER BY ct.id",
     )?;
@@ -375,19 +397,22 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, bool>(5)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
                 row.get::<_, String>(6)?,
-                row.get::<_, bool>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, bool>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, bool>(10)?,
                 row.get::<_, Option<String>>(11)?,
                 row.get::<_, Option<String>>(12)?,
-                row.get::<_, Option<String>>(13)?,
+                row.get::<_, Option<i64>>(13)?,
                 row.get::<_, Option<String>>(14)?,
                 row.get::<_, Option<String>>(15)?,
                 row.get::<_, Option<String>>(16)?,
+                row.get::<_, Option<String>>(17)?,
+                row.get::<_, Option<String>>(18)?,
+                row.get::<_, Option<String>>(19)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -398,6 +423,9 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
         key,
         repository_id,
         base_sha,
+        title,
+        instructions,
+        acceptance_checks,
         acceptance,
         merge_authorized,
         dependencies,
@@ -492,7 +520,10 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
             key,
             repository_id,
             base_sha,
+            title,
+            instructions,
             acceptance: serde_json::from_str(&acceptance)?,
+            acceptance_checks: serde_json::from_str(&acceptance_checks)?,
             authorization: TaskAuthorization {
                 merge: merge_authorized,
             },
@@ -687,7 +718,10 @@ pub fn campaign_release(
         key: proposal.key.clone(),
         repository_id: proposal.repository_id,
         base_sha: proposal.base_sha.clone(),
+        title: proposal.title.clone(),
+        instructions: proposal.instructions.clone(),
         acceptance: proposal.acceptance.clone(),
+        acceptance_checks: proposal.acceptance_checks.clone(),
         authorization: proposal.authorization,
         delivery: get_delivery_settings(connection, proposal.repository_id)?,
         same_repository_candidates,
@@ -735,12 +769,17 @@ pub(crate) fn release_campaign_task_at(
             )));
         }
     };
-    let task = admit_task_in(
+    let task = admit_task_contract_in(
         &transaction,
-        release.repository_id,
-        base_sha,
-        release.acceptance,
-        release.authorization,
+        &NewTask {
+            repository_id: release.repository_id,
+            base_sha: base_sha.to_owned(),
+            title: release.title,
+            instructions: release.instructions,
+            acceptance: release.acceptance,
+            acceptance_checks: release.acceptance_checks,
+            authorization: release.authorization,
+        },
     )?;
     transaction.execute(
         "UPDATE campaign_tasks SET task_id = ?1 WHERE id = ?2 AND task_id IS NULL",
@@ -813,7 +852,14 @@ pub fn propose_campaign_tasks(
     for proposal in proposals {
         validate_text("proposal key", &proposal.key)?;
         validate_exact_sha("base_sha", &proposal.base_sha)?;
+        if let Some(title) = &proposal.title {
+            validate_text("title", title)?;
+        }
+        if let Some(instructions) = &proposal.instructions {
+            validate_text("instructions", instructions)?;
+        }
         normalize_acceptance(proposal.acceptance.clone())?;
+        normalize_acceptance_checks(proposal.acceptance_checks.clone())?;
         if dependencies.contains_key(&proposal.key) || !new_keys.insert(proposal.key.clone()) {
             return Err(Error::invalid(format!(
                 "proposal key {} is duplicated",
@@ -935,18 +981,25 @@ pub fn propose_campaign_tasks(
         get_repository(&transaction, proposal.repository_id)?;
         let acceptance =
             serde_json::to_string(&normalize_acceptance(proposal.acceptance.clone())?)?;
+        let acceptance_checks = serde_json::to_string(&normalize_acceptance_checks(
+            proposal.acceptance_checks.clone(),
+        )?)?;
         let dependencies = serde_json::to_string(&proposal.dependencies)?;
         transaction.execute(
             "INSERT INTO campaign_tasks \
-                 (campaign_id, proposal_key, repository_id, base_sha, acceptance, \
-                  merge_authorized, dependencies, corrective, resolves, assessment_trigger) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)",
+                 (campaign_id, proposal_key, repository_id, base_sha, title, instructions, \
+                  acceptance, acceptance_checks, merge_authorized, dependencies, corrective, \
+                  resolves, assessment_trigger) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12)",
             params![
                 campaign_id,
                 proposal.key,
                 proposal.repository_id,
                 proposal.base_sha,
+                proposal.title,
+                proposal.instructions,
                 acceptance,
+                acceptance_checks,
                 i64::from(proposal.authorization.merge),
                 dependencies,
                 proposal.resolves,
@@ -1572,6 +1625,7 @@ mod tests {
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: vec!["compte-rendu".to_owned()],
                 wake_command: None,
+                merge_method: Default::default(),
             },
         )
         .expect("delivery settings");
@@ -2012,6 +2066,7 @@ mod tests {
             trusted_reviewers: vec!["compte-rendu".to_owned()],
             checks: vec!["old-check".to_owned()],
             wake_command: None,
+            merge_method: Default::default(),
         };
         set_delivery_settings(&mut connection, repository.id, &old).expect("old delivery");
         let campaign = publish_campaign(
@@ -2853,6 +2908,7 @@ mod tests {
                 trusted_reviewers: vec!["compte-rendu".to_owned()],
                 checks: Vec::new(),
                 wake_command: None,
+                merge_method: Default::default(),
             },
         )
         .expect("delivery settings");

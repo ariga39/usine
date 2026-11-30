@@ -11,5 +11,6 @@ pub mod error;
 pub mod git;
 pub mod github;
 pub mod reconcile;
+pub mod remote;
 pub mod sandbox;
 pub mod store;

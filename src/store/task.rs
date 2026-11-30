@@ -64,7 +64,10 @@ pub struct Task {
     pub id: i64,
     pub repository_id: i64,
     pub base_sha: String,
+    pub title: Option<String>,
+    pub instructions: Option<String>,
     pub acceptance: Vec<String>,
+    pub acceptance_checks: Vec<AcceptanceCheck>,
     pub status: TaskStatus,
     pub candidate_sha: Option<String>,
     pub published_sha: Option<String>,
@@ -75,6 +78,18 @@ pub struct Task {
     pub delivery_pending: bool,
     pub authorization: TaskAuthorization,
     pub failure: Option<String>,
+}
+
+/// A complete Task contract before durable admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTask {
+    pub repository_id: i64,
+    pub base_sha: String,
+    pub title: Option<String>,
+    pub instructions: Option<String>,
+    pub acceptance: Vec<String>,
+    pub acceptance_checks: Vec<AcceptanceCheck>,
+    pub authorization: TaskAuthorization,
 }
 
 /// Stable task branch namespaced by state directory and Task identifier.
@@ -119,7 +134,9 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
     let mut snapshots = Vec::with_capacity(ids.len());
     for repository_id in ids {
         let configured: i64 = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM repository_configurations WHERE repository_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM repositories \
+             WHERE id = ?1 AND image IS NOT NULL \
+               AND max_duration_seconds IS NOT NULL AND project_check IS NOT NULL)",
             [repository_id],
             |row| row.get(0),
         )?;
@@ -175,7 +192,8 @@ pub(crate) fn get_checked_task(
 ) -> Result<Option<Task>> {
     connection
         .query_row(
-            "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure, \
+            "SELECT id, repository_id, base_sha, title, instructions, acceptance, \
+                    acceptance_checks, status, candidate_sha, failure, \
                     published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
              FROM tasks WHERE repository_id = ?1 AND status IN (?2, ?3) AND delivery_pending = 1 \
              ORDER BY id LIMIT 1",
@@ -194,39 +212,56 @@ pub fn admit_task(
     acceptance: Vec<String>,
     authorization: TaskAuthorization,
 ) -> Result<Task> {
+    admit_task_with(
+        connection,
+        &NewTask {
+            repository_id,
+            base_sha: base_sha.to_owned(),
+            title: None,
+            instructions: None,
+            acceptance,
+            acceptance_checks: Vec::new(),
+            authorization,
+        },
+    )
+}
+
+/// Admit one Task with its complete contract.
+pub fn admit_task_with(connection: &mut Connection, task: &NewTask) -> Result<Task> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let task = admit_task_in(
-        &transaction,
-        repository_id,
-        base_sha,
-        acceptance,
-        authorization,
-    )?;
+    let task = admit_task_contract_in(&transaction, task)?;
     transaction.commit()?;
     Ok(task)
 }
 
-/// Admit one Task inside an existing transaction.
-pub(crate) fn admit_task_in(
-    connection: &Connection,
-    repository_id: i64,
-    base_sha: &str,
-    acceptance: Vec<String>,
-    authorization: TaskAuthorization,
-) -> Result<Task> {
-    validate_base_sha(base_sha)?;
-    let acceptance = normalize_acceptance(acceptance)?;
+/// Admit one Task contract inside an existing transaction.
+pub(crate) fn admit_task_contract_in(connection: &Connection, task: &NewTask) -> Result<Task> {
+    validate_base_sha(&task.base_sha)?;
+    let acceptance = normalize_acceptance(task.acceptance.clone())?;
+    let acceptance_checks = normalize_acceptance_checks(task.acceptance_checks.clone())?;
+    if let Some(title) = &task.title {
+        validate_text("title", title)?;
+    }
+    if let Some(instructions) = &task.instructions {
+        validate_text("instructions", instructions)?;
+    }
     let stored_acceptance = serde_json::to_string(&acceptance)?;
-    get_repository(connection, repository_id)?;
+    let stored_acceptance_checks = serde_json::to_string(&acceptance_checks)?;
+    get_repository(connection, task.repository_id)?;
     connection.execute(
-        "INSERT INTO tasks (repository_id, base_sha, acceptance, status, merge_authorized) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO tasks \
+             (repository_id, base_sha, title, instructions, acceptance, acceptance_checks, \
+              status, merge_authorized) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            repository_id,
-            base_sha,
+            task.repository_id,
+            task.base_sha,
+            task.title,
+            task.instructions,
             stored_acceptance,
+            stored_acceptance_checks,
             TaskStatus::Admitted.as_str(),
-            i64::from(authorization.merge)
+            i64::from(task.authorization.merge)
         ],
     )?;
     get_task(connection, connection.last_insert_rowid())
@@ -257,10 +292,27 @@ pub(crate) fn normalize_acceptance(acceptance: Vec<String>) -> Result<Vec<String
     Ok(acceptance)
 }
 
+pub(crate) fn normalize_acceptance_checks(
+    checks: Vec<AcceptanceCheck>,
+) -> Result<Vec<AcceptanceCheck>> {
+    let mut ids = std::collections::HashSet::new();
+    for check in &checks {
+        check.validate()?;
+        if !ids.insert(check.id.as_str()) {
+            return Err(Error::invalid(format!(
+                "acceptance check id {} is duplicated",
+                check.id
+            )));
+        }
+    }
+    Ok(checks)
+}
+
 pub fn get_task(connection: &Connection, id: i64) -> Result<Task> {
     let stored = connection
         .query_row(
-            "SELECT id, repository_id, base_sha, acceptance, status, candidate_sha, failure, \
+            "SELECT id, repository_id, base_sha, title, instructions, acceptance, \
+                    acceptance_checks, status, candidate_sha, failure, \
                     published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
              FROM tasks WHERE id = ?1",
             [id],
@@ -424,7 +476,10 @@ struct StoredTask {
     id: i64,
     repository_id: i64,
     base_sha: String,
+    title: Option<String>,
+    instructions: Option<String>,
     acceptance: String,
+    acceptance_checks: String,
     status: String,
     candidate_sha: Option<String>,
     failure: Option<String>,
@@ -443,7 +498,10 @@ impl StoredTask {
             id: self.id,
             repository_id: self.repository_id,
             base_sha: self.base_sha,
+            title: self.title,
+            instructions: self.instructions,
             acceptance: serde_json::from_str(&self.acceptance)?,
+            acceptance_checks: serde_json::from_str(&self.acceptance_checks)?,
             status: TaskStatus::parse(&self.status)?,
             candidate_sha: self.candidate_sha,
             published_sha: self.published_sha,
@@ -468,16 +526,19 @@ fn stored_task_row(row: &Row<'_>) -> rusqlite::Result<StoredTask> {
         id: row.get(0)?,
         repository_id: row.get(1)?,
         base_sha: row.get(2)?,
-        acceptance: row.get(3)?,
-        status: row.get(4)?,
-        candidate_sha: row.get(5)?,
-        failure: row.get(6)?,
-        published_sha: row.get(7)?,
-        pr_number: row.get(8)?,
-        pr_url: row.get(9)?,
-        branch: row.get(10)?,
-        delivery: row.get(11)?,
-        delivery_pending: row.get(12)?,
-        merge_authorized: row.get(13)?,
+        title: row.get(3)?,
+        instructions: row.get(4)?,
+        acceptance: row.get(5)?,
+        acceptance_checks: row.get(6)?,
+        status: row.get(7)?,
+        candidate_sha: row.get(8)?,
+        failure: row.get(9)?,
+        published_sha: row.get(10)?,
+        pr_number: row.get(11)?,
+        pr_url: row.get(12)?,
+        branch: row.get(13)?,
+        delivery: row.get(14)?,
+        delivery_pending: row.get(15)?,
+        merge_authorized: row.get(16)?,
     })
 }

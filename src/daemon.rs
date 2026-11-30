@@ -22,8 +22,8 @@ use crate::error::{Error, Result};
 use crate::git;
 use crate::sandbox;
 use crate::store::{
-    self, Campaign, CampaignVerdict, CodeJob, DeliverySettings, Repository,
-    RepositoryConfiguration, Task, TaskAuthorization, TaskDecision,
+    self, AcceptanceCheck, Campaign, CampaignVerdict, CodeJob, DeliverySettings, NewTask,
+    Repository, RepositoryConfiguration, RepositoryUpdate, Task, TaskAuthorization, TaskDecision,
 };
 
 pub const LOCK_FILE: &str = "usine.lock";
@@ -202,15 +202,23 @@ impl AppState {
 
 fn router(state: AppState) -> Router {
     Router::new()
-        .route("/repositories", post(register_repository))
-        .route("/repositories/{id}", get(get_repository))
+        .route(
+            "/repositories",
+            get(list_repositories).post(register_repository),
+        )
+        .route(
+            "/repositories/{id}",
+            get(get_repository)
+                .post(update_repository)
+                .patch(update_repository),
+        )
         .route(
             "/repositories/{id}/configuration",
             post(set_repository_configuration),
         )
         .route(
             "/repositories/{id}/delivery",
-            get(get_delivery_settings).post(set_delivery_settings),
+            get(get_delivery_settings).post(update_delivery_settings),
         )
         .route("/tasks", post(admit_task))
         .route("/tasks/{id}", get(get_task))
@@ -242,6 +250,14 @@ async fn register_repository(
     })?))
 }
 
+async fn list_repositories(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Vec<Repository>>, Error> {
+    Ok(Json(
+        state.with(|connection| store::list_repositories(connection))?,
+    ))
+}
+
 async fn get_repository(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
@@ -249,6 +265,16 @@ async fn get_repository(
     Ok(Json(state.with(|connection| {
         store::get_repository(connection, id)
     })?))
+}
+
+async fn update_repository(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    Json(update): Json<RepositoryUpdate>,
+) -> std::result::Result<Json<Repository>, Error> {
+    let repository = state.with(|connection| store::update_repository(connection, id, &update))?;
+    state.coordinator.wake();
+    Ok(Json(repository))
 }
 
 async fn set_repository_configuration(
@@ -271,13 +297,15 @@ async fn get_delivery_settings(
     })?))
 }
 
-async fn set_delivery_settings(
+async fn update_delivery_settings(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
-    Json(settings): Json<DeliverySettings>,
-) -> std::result::Result<Json<DeliverySettings>, Error> {
-    let settings =
-        state.with(|connection| store::set_delivery_settings(connection, id, &settings))?;
+    Json(update): Json<RepositoryUpdate>,
+) -> std::result::Result<Json<Option<DeliverySettings>>, Error> {
+    let settings = state.with(|connection| {
+        store::update_repository(connection, id, &update)?;
+        store::get_delivery_settings(connection, id)
+    })?;
     state.coordinator.wake();
     Ok(Json(settings))
 }
@@ -285,9 +313,16 @@ async fn set_delivery_settings(
 #[derive(Deserialize)]
 struct AdmitTask {
     repository_id: i64,
-    base_sha: String,
+    #[serde(default)]
+    base_sha: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
     #[serde(default)]
     acceptance: Vec<String>,
+    #[serde(default)]
+    acceptance_checks: Vec<AcceptanceCheck>,
     #[serde(default)]
     authorization: TaskAuthorization,
 }
@@ -296,13 +331,25 @@ async fn admit_task(
     State(state): State<AppState>,
     Json(input): Json<AdmitTask>,
 ) -> std::result::Result<Json<Task>, Error> {
+    let base_sha = match input.base_sha {
+        Some(base_sha) => base_sha,
+        None => {
+            crate::remote::resolve_target(&state.engine, input.repository_id, "task base_sha")
+                .await?
+        }
+    };
     let task = state.with(|connection| {
-        store::admit_task(
+        store::admit_task_with(
             connection,
-            input.repository_id,
-            &input.base_sha,
-            input.acceptance,
-            input.authorization,
+            &NewTask {
+                repository_id: input.repository_id,
+                base_sha,
+                title: input.title,
+                instructions: input.instructions,
+                acceptance: input.acceptance,
+                acceptance_checks: input.acceptance_checks,
+                authorization: input.authorization,
+            },
         )
     })?;
     state.coordinator.wake();

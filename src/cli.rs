@@ -57,64 +57,169 @@ pub enum RepositoryCommand {
         /// Path inside the repository or one of its linked worktrees.
         path: PathBuf,
     },
-    /// Show one registered repository.
+    /// List every registered repository with its complete settings.
+    List,
+    /// Show one registered repository and its complete settings.
     Get {
         /// Durable repository identifier.
         repository_id: i64,
     },
-    /// Replace a repository's sandbox and check settings.
+    /// Update selected repository settings, leaving omitted fields untouched.
+    Update {
+        /// Durable repository identifier.
+        repository_id: i64,
+        /// Microsandbox image that runs the implementer and verifier.
+        #[arg(long)]
+        image: Option<String>,
+        /// Maximum duration of each microVM, in seconds.
+        #[arg(long)]
+        max_duration_seconds: Option<u64>,
+        /// Command that must pass before acceptance checks run.
+        #[arg(long)]
+        project_check: Option<String>,
+        /// Timeout for the project check, in seconds.
+        #[arg(long)]
+        project_check_timeout_seconds: Option<u64>,
+        /// Commit author name used by the implementer.
+        #[arg(long)]
+        author_name: Option<String>,
+        /// Commit author email used by the implementer.
+        #[arg(long)]
+        author_email: Option<String>,
+        /// Implementer executable overriding OpenCode.
+        #[arg(long)]
+        implementer_command: Option<String>,
+        /// One implementer argument; repeat for several arguments.
+        #[arg(
+            long = "implementer-arg",
+            alias = "implementer-args",
+            value_name = "ARG",
+            allow_hyphen_values = true
+        )]
+        implementer_arg: Vec<String>,
+        /// Clear the implementer command and argument override.
+        #[arg(long)]
+        clear_implementer: bool,
+        /// GitHub repository owner or organization.
+        #[arg(long)]
+        owner: Option<String>,
+        /// GitHub repository name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Registered pull request base branch.
+        #[arg(long)]
+        base_branch: Option<String>,
+        /// GitHub merge method.
+        #[arg(long, value_enum)]
+        merge_method: Option<MergeMethodArgument>,
+        /// Exact GitHub REST reviewer login, including any [bot] suffix;
+        /// repeat for several reviewers.
+        #[arg(long = "trusted-reviewer", value_name = "LOGIN")]
+        trusted_reviewer: Vec<String>,
+        /// Clear every configured trusted reviewer.
+        #[arg(long)]
+        clear_trusted_reviewers: bool,
+        /// Selected CI check name; repeat for several checks.
+        #[arg(long = "check", value_name = "NAME")]
+        check: Vec<String>,
+        /// Clear every selected CI check.
+        #[arg(long)]
+        clear_checks: bool,
+        /// Host command that wakes the responsible AI orchestrator for a
+        /// COMMENTED-only review.
+        #[arg(long)]
+        wake_command: Option<String>,
+        /// Clear the configured wake command.
+        #[arg(long)]
+        clear_wake_command: bool,
+    },
+    /// Update a repository's sandbox and project-check settings.
     Configure {
         /// Durable repository identifier.
         repository_id: i64,
         /// Microsandbox image that runs the implementer and verifier.
         #[arg(long)]
-        image: String,
+        image: Option<String>,
         /// Command that must pass before acceptance checks run.
         #[arg(long)]
-        project_check: String,
+        project_check: Option<String>,
         /// Timeout for the project check, in seconds.
-        #[arg(long, default_value_t = 900)]
-        project_check_timeout_seconds: u64,
-        /// Acceptance check as `ID=COMMAND`; repeat for several checks.
-        #[arg(long = "acceptance-check", value_name = "ID=COMMAND")]
-        acceptance_check: Vec<String>,
-        /// Timeout for each acceptance check, in seconds.
-        #[arg(long, default_value_t = 900)]
-        acceptance_check_timeout_seconds: u64,
+        #[arg(long)]
+        project_check_timeout_seconds: Option<u64>,
         /// Maximum duration of each microVM, in seconds.
-        #[arg(long, default_value_t = 3600)]
-        max_duration_seconds: u64,
+        #[arg(long)]
+        max_duration_seconds: Option<u64>,
+        /// Commit author name used by the implementer.
+        #[arg(long)]
+        author_name: Option<String>,
+        /// Commit author email used by the implementer.
+        #[arg(long)]
+        author_email: Option<String>,
+        /// Implementer executable overriding OpenCode.
+        #[arg(long)]
+        implementer_command: Option<String>,
+        /// One implementer argument; repeat for several arguments.
+        #[arg(
+            long = "implementer-arg",
+            alias = "implementer-args",
+            value_name = "ARG",
+            allow_hyphen_values = true
+        )]
+        implementer_arg: Vec<String>,
     },
     /// Show a repository's GitHub delivery settings.
     Delivery {
         /// Durable repository identifier.
         repository_id: i64,
     },
-    /// Replace a repository's GitHub delivery settings.
+    /// Update a repository's GitHub delivery settings.
     ConfigureDelivery {
         /// Durable repository identifier.
         repository_id: i64,
         /// GitHub repository owner or organization.
         #[arg(long)]
-        owner: String,
+        owner: Option<String>,
         /// GitHub repository name.
         #[arg(long)]
-        name: String,
+        name: Option<String>,
         /// Registered pull request base branch.
         #[arg(long)]
-        base_branch: String,
+        base_branch: Option<String>,
+        /// GitHub merge method.
+        #[arg(long, value_enum)]
+        merge_method: Option<MergeMethodArgument>,
         /// Exact GitHub REST reviewer login, including any [bot] suffix;
-        /// repeat for several reviewers. Matching is case-insensitive.
+        /// repeat for several reviewers.
         #[arg(long = "trusted-reviewer", value_name = "LOGIN")]
         trusted_reviewer: Vec<String>,
         /// Selected CI check name; repeat for several checks.
         #[arg(long = "check", value_name = "NAME")]
         check: Vec<String>,
         /// Host command that wakes the responsible AI orchestrator for a
-        /// COMMENTED-only review. The bounded JSON payload is written to stdin.
+        /// COMMENTED-only review.
         #[arg(long)]
         wake_command: Option<String>,
+        /// Clear the configured wake command.
+        #[arg(long)]
+        clear_wake_command: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum MergeMethodArgument {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+impl From<MergeMethodArgument> for crate::store::MergeMethod {
+    fn from(value: MergeMethodArgument) -> Self {
+        match value {
+            MergeMethodArgument::Merge => Self::Merge,
+            MergeMethodArgument::Squash => Self::Squash,
+            MergeMethodArgument::Rebase => Self::Rebase,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -124,12 +229,24 @@ pub enum TaskCommand {
         /// Durable repository identifier.
         #[arg(long)]
         repository: i64,
-        /// Full lowercase Git object name.
+        /// Full lowercase Git object name; omit to resolve the remote base.
         #[arg(long)]
-        base_sha: String,
+        base_sha: Option<String>,
+        /// Human-readable Task and pull request title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Free-text implementation instructions.
+        #[arg(long)]
+        instructions: Option<String>,
         /// Optional acceptance item; repeat for several items.
         #[arg(long = "acceptance", value_name = "ITEM")]
         acceptance: Vec<String>,
+        /// Task acceptance check as `ID=COMMAND`; repeat for several checks.
+        #[arg(long = "acceptance-check", value_name = "ID=COMMAND")]
+        acceptance_check: Vec<String>,
+        /// Timeout for each task acceptance check, in seconds.
+        #[arg(long, default_value_t = 900)]
+        acceptance_check_timeout_seconds: u64,
         /// Authorize an expected-SHA merge once delivery clears.
         #[arg(long)]
         merge: bool,
@@ -200,9 +317,10 @@ pub enum CampaignCommand {
         /// Durable repository identifier that anchors the Goal.
         #[arg(long)]
         repository: i64,
-        /// Full lowercase commit in the anchoring repository.
+        /// Full lowercase commit in the anchoring repository; omit to resolve
+        /// the current remote base.
         #[arg(long)]
-        anchor: String,
+        anchor: Option<String>,
         /// Immutable Goal statement.
         #[arg(long)]
         goal: String,
@@ -300,51 +418,139 @@ async fn execute(cli: &Cli) -> Result<()> {
                     Some(json!({ "path": path })),
                 )
             }
+            RepositoryCommand::List => (Method::GET, "/repositories".to_owned(), None),
             RepositoryCommand::Get { repository_id } => {
                 (Method::GET, format!("/repositories/{repository_id}"), None)
+            }
+            RepositoryCommand::Update {
+                repository_id,
+                image,
+                max_duration_seconds,
+                project_check,
+                project_check_timeout_seconds,
+                author_name,
+                author_email,
+                implementer_command,
+                implementer_arg,
+                clear_implementer,
+                owner,
+                name,
+                base_branch,
+                merge_method,
+                trusted_reviewer,
+                clear_trusted_reviewers,
+                check,
+                clear_checks,
+                wake_command,
+                clear_wake_command,
+            } => {
+                let mut body = serde_json::Map::new();
+                put_some(&mut body, "image", image.clone().map(Value::String));
+                put_some(
+                    &mut body,
+                    "max_duration_seconds",
+                    max_duration_seconds.map(|value| json!(value)),
+                );
+                put_project_check(&mut body, project_check, *project_check_timeout_seconds)?;
+                put_some(
+                    &mut body,
+                    "author_name",
+                    author_name.clone().map(Value::String),
+                );
+                put_some(
+                    &mut body,
+                    "author_email",
+                    author_email.clone().map(Value::String),
+                );
+                put_optional(
+                    &mut body,
+                    "implementer_command",
+                    implementer_command.clone().map(Value::String),
+                    *clear_implementer,
+                );
+                if *clear_implementer {
+                    body.insert("implementer_args".to_owned(), Value::Null);
+                } else if !implementer_arg.is_empty() {
+                    body.insert(
+                        "implementer_args".to_owned(),
+                        Value::Array(implementer_arg.iter().cloned().map(Value::String).collect()),
+                    );
+                }
+                put_some(&mut body, "owner", owner.clone().map(Value::String));
+                put_some(&mut body, "name", name.clone().map(Value::String));
+                put_some(
+                    &mut body,
+                    "base_branch",
+                    base_branch.clone().map(Value::String),
+                );
+                put_some(
+                    &mut body,
+                    "merge_method",
+                    merge_method.map(|method| json!(crate::store::MergeMethod::from(method))),
+                );
+                put_list(
+                    &mut body,
+                    "trusted_reviewers",
+                    trusted_reviewer,
+                    *clear_trusted_reviewers,
+                );
+                put_list(&mut body, "checks", check, *clear_checks);
+                put_optional(
+                    &mut body,
+                    "wake_command",
+                    wake_command.clone().map(Value::String),
+                    *clear_wake_command,
+                );
+                (
+                    Method::PATCH,
+                    format!("/repositories/{repository_id}"),
+                    Some(Value::Object(body)),
+                )
             }
             RepositoryCommand::Configure {
                 repository_id,
                 image,
                 project_check,
                 project_check_timeout_seconds,
-                acceptance_check,
-                acceptance_check_timeout_seconds,
                 max_duration_seconds,
+                author_name,
+                author_email,
+                implementer_command,
+                implementer_arg,
             } => {
-                let acceptance_checks = acceptance_check
-                    .iter()
-                    .map(|value| {
-                        let (id, command) = value.split_once('=').ok_or_else(|| {
-                            Error::invalid(format!(
-                                "acceptance check {value:?} must be written as ID=COMMAND"
-                            ))
-                        })?;
-                        Ok(json!({
-                            "id": id,
-                            "command": command,
-                            "timeout_ms": seconds_to_millis(
-                                *acceptance_check_timeout_seconds,
-                                "acceptance_check_timeout_seconds",
-                            )?,
-                        }))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut body = serde_json::Map::new();
+                put_some(&mut body, "image", image.clone().map(Value::String));
+                put_some(
+                    &mut body,
+                    "max_duration_seconds",
+                    max_duration_seconds.map(|value| json!(value)),
+                );
+                put_project_check(&mut body, project_check, *project_check_timeout_seconds)?;
+                put_some(
+                    &mut body,
+                    "author_name",
+                    author_name.clone().map(Value::String),
+                );
+                put_some(
+                    &mut body,
+                    "author_email",
+                    author_email.clone().map(Value::String),
+                );
+                put_some(
+                    &mut body,
+                    "implementer_command",
+                    implementer_command.clone().map(Value::String),
+                );
+                if !implementer_arg.is_empty() {
+                    body.insert(
+                        "implementer_args".to_owned(),
+                        Value::Array(implementer_arg.iter().cloned().map(Value::String).collect()),
+                    );
+                }
                 (
-                    Method::POST,
-                    format!("/repositories/{repository_id}/configuration"),
-                    Some(json!({
-                        "image": image,
-                        "max_duration_seconds": max_duration_seconds,
-                        "project_check": {
-                            "command": project_check,
-                            "timeout_ms": seconds_to_millis(
-                                *project_check_timeout_seconds,
-                                "project_check_timeout_seconds",
-                            )?,
-                        },
-                        "acceptance_checks": acceptance_checks,
-                    })),
+                    Method::PATCH,
+                    format!("/repositories/{repository_id}"),
+                    Some(Value::Object(body)),
                 )
             }
             RepositoryCommand::Delivery { repository_id } => (
@@ -357,38 +563,67 @@ async fn execute(cli: &Cli) -> Result<()> {
                 owner,
                 name,
                 base_branch,
+                merge_method,
                 trusted_reviewer,
                 check,
                 wake_command,
-            } => (
-                Method::POST,
-                format!("/repositories/{repository_id}/delivery"),
-                Some(json!({
-                    "owner": owner,
-                    "name": name,
-                    "base_branch": base_branch,
-                    "trusted_reviewers": trusted_reviewer,
-                    "checks": check,
-                    "wake_command": wake_command,
-                })),
-            ),
+                clear_wake_command,
+            } => {
+                let mut body = serde_json::Map::new();
+                put_some(&mut body, "owner", owner.clone().map(Value::String));
+                put_some(&mut body, "name", name.clone().map(Value::String));
+                put_some(
+                    &mut body,
+                    "base_branch",
+                    base_branch.clone().map(Value::String),
+                );
+                put_some(
+                    &mut body,
+                    "merge_method",
+                    merge_method.map(|method| json!(crate::store::MergeMethod::from(method))),
+                );
+                put_list(&mut body, "trusted_reviewers", trusted_reviewer, false);
+                put_list(&mut body, "checks", check, false);
+                put_optional(
+                    &mut body,
+                    "wake_command",
+                    wake_command.clone().map(Value::String),
+                    *clear_wake_command,
+                );
+                (
+                    Method::POST,
+                    format!("/repositories/{repository_id}/delivery"),
+                    Some(Value::Object(body)),
+                )
+            }
         },
         Command::Task { command } => match command {
             TaskCommand::Admit {
                 repository,
                 base_sha,
+                title,
+                instructions,
                 acceptance,
+                acceptance_check,
+                acceptance_check_timeout_seconds,
                 merge,
-            } => (
-                Method::POST,
-                "/tasks".to_owned(),
-                Some(json!({
-                    "repository_id": repository,
-                    "base_sha": base_sha,
-                    "acceptance": acceptance,
-                    "authorization": { "merge": merge },
-                })),
-            ),
+            } => {
+                let acceptance_checks =
+                    parse_acceptance_checks(acceptance_check, *acceptance_check_timeout_seconds)?;
+                (
+                    Method::POST,
+                    "/tasks".to_owned(),
+                    Some(json!({
+                        "repository_id": repository,
+                        "base_sha": base_sha,
+                        "title": title,
+                        "instructions": instructions,
+                        "acceptance": acceptance,
+                        "acceptance_checks": acceptance_checks,
+                        "authorization": { "merge": merge },
+                    })),
+                )
+            }
             TaskCommand::Get { task_id } => (Method::GET, format!("/tasks/{task_id}"), None),
             TaskCommand::Cancel { task_id } => {
                 (Method::POST, format!("/tasks/{task_id}/cancel"), None)
@@ -513,6 +748,79 @@ fn read_proposals_array(path: &Path) -> Result<Value> {
         )));
     }
     Ok(proposals)
+}
+
+fn put_some(body: &mut serde_json::Map<String, Value>, key: &str, value: Option<Value>) {
+    if let Some(value) = value {
+        body.insert(key.to_owned(), value);
+    }
+}
+
+fn put_optional(
+    body: &mut serde_json::Map<String, Value>,
+    key: &str,
+    value: Option<Value>,
+    clear: bool,
+) {
+    if clear {
+        body.insert(key.to_owned(), Value::Null);
+    } else if let Some(value) = value {
+        body.insert(key.to_owned(), value);
+    }
+}
+
+fn put_list(body: &mut serde_json::Map<String, Value>, key: &str, values: &[String], clear: bool) {
+    if clear {
+        body.insert(key.to_owned(), Value::Null);
+    } else if !values.is_empty() {
+        body.insert(
+            key.to_owned(),
+            Value::Array(values.iter().cloned().map(Value::String).collect()),
+        );
+    }
+}
+
+fn put_project_check(
+    body: &mut serde_json::Map<String, Value>,
+    command: &Option<String>,
+    timeout_seconds: Option<u64>,
+) -> Result<()> {
+    if command.is_none() && timeout_seconds.is_none() {
+        return Ok(());
+    }
+    let mut check = serde_json::Map::new();
+    if let Some(command) = command {
+        check.insert("command".to_owned(), Value::String(command.clone()));
+    }
+    if let Some(seconds) = timeout_seconds {
+        check.insert(
+            "timeout_ms".to_owned(),
+            json!(seconds_to_millis(seconds, "project_check_timeout_seconds")?),
+        );
+    }
+    body.insert("project_check".to_owned(), Value::Object(check));
+    Ok(())
+}
+
+fn parse_acceptance_checks(values: &[String], timeout_seconds: u64) -> Result<Vec<Value>> {
+    values
+        .iter()
+        .map(|value| {
+            let (id, command) = value.split_once('=').ok_or_else(|| {
+                Error::invalid(format!(
+                    "acceptance check {value:?} must be written as ID=COMMAND"
+                ))
+            })?;
+            Ok(json!({
+                "id": id,
+                "command": command,
+                "timeout_ms": seconds_to_millis(
+                    timeout_seconds,
+                    "acceptance_check_timeout_seconds",
+                )?,
+            }))
+        })
+        .collect()
 }
 
 fn seconds_to_millis(seconds: u64, field: &str) -> Result<u64> {

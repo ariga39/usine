@@ -22,12 +22,26 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
-    id         INTEGER PRIMARY KEY,
-    common_dir TEXT NOT NULL UNIQUE
+    id                     INTEGER PRIMARY KEY,
+    common_dir             TEXT NOT NULL UNIQUE,
+    image                  TEXT,
+    max_duration_seconds   INTEGER,
+    project_check          TEXT,
+    author_name            TEXT,
+    author_email           TEXT,
+    implementer_command    TEXT,
+    implementer_args       TEXT,
+    owner                  TEXT,
+    name                   TEXT,
+    base_branch            TEXT,
+    merge_method           TEXT,
+    trusted_reviewers      TEXT,
+    checks                 TEXT,
+    wake_command           TEXT
 );
 
 CREATE TABLE IF NOT EXISTS database_identity (
@@ -39,7 +53,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     id            INTEGER PRIMARY KEY,
     repository_id INTEGER NOT NULL REFERENCES repositories(id),
     base_sha      TEXT NOT NULL,
+    title         TEXT,
+    instructions  TEXT,
     acceptance    TEXT NOT NULL,
+    acceptance_checks TEXT NOT NULL DEFAULT '[]',
     status        TEXT NOT NULL,
     candidate_sha TEXT,
     failure       TEXT,
@@ -50,24 +67,6 @@ CREATE TABLE IF NOT EXISTS tasks (
     delivery      TEXT,
     delivery_pending INTEGER NOT NULL DEFAULT 0,
     merge_authorized INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS repository_configurations (
-    repository_id          INTEGER PRIMARY KEY REFERENCES repositories(id),
-    image                  TEXT NOT NULL,
-    max_duration_seconds   INTEGER NOT NULL,
-    project_check          TEXT NOT NULL,
-    acceptance_checks      TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS repository_delivery (
-    repository_id     INTEGER PRIMARY KEY REFERENCES repositories(id),
-    owner             TEXT NOT NULL,
-    name              TEXT NOT NULL,
-    base_branch       TEXT NOT NULL,
-    trusted_reviewers TEXT NOT NULL,
-    checks            TEXT NOT NULL,
-    wake_command      TEXT
 );
 
 CREATE TABLE IF NOT EXISTS code_jobs (
@@ -183,7 +182,10 @@ CREATE TABLE IF NOT EXISTS campaign_tasks (
     proposal_key     TEXT NOT NULL,
     repository_id    INTEGER NOT NULL REFERENCES repositories(id),
     base_sha         TEXT NOT NULL,
+    title            TEXT,
+    instructions     TEXT,
     acceptance       TEXT NOT NULL,
+    acceptance_checks TEXT NOT NULL DEFAULT '[]',
     merge_authorized INTEGER NOT NULL DEFAULT 0,
     dependencies     TEXT NOT NULL,
     task_id          INTEGER REFERENCES tasks(id),
@@ -241,6 +243,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_per_review
 
 CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_repository
     ON notify_jobs(repository_id) WHERE status = 'running';
+"#;
+
+/// Tables that an earlier version-0/version-1 v3 database may still contain.
+///
+/// They are created only to let the version-0 migration step inspect them, then
+/// version 2 folds their rows into `repositories` and drops them.
+const LEGACY_SCHEMA_V1: &str = r#"
+CREATE TABLE IF NOT EXISTS repository_configurations (
+    repository_id          INTEGER PRIMARY KEY REFERENCES repositories(id),
+    image                  TEXT NOT NULL,
+    max_duration_seconds   INTEGER NOT NULL,
+    project_check          TEXT NOT NULL,
+    acceptance_checks      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS repository_delivery (
+    repository_id     INTEGER PRIMARY KEY REFERENCES repositories(id),
+    owner             TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    base_branch       TEXT NOT NULL,
+    trusted_reviewers TEXT NOT NULL,
+    checks            TEXT NOT NULL,
+    wake_command      TEXT
+);
 "#;
 
 /// Open the Rust-only database with user-private permissions.
@@ -308,8 +334,24 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         transaction.execute_batch(SCHEMA).map_err(|error| {
             Error::internal(format!("cannot initialize {}: {error}", path.display()))
         })?;
+        transaction
+            .execute_batch(LEGACY_SCHEMA_V1)
+            .map_err(|error| {
+                Error::internal(format!("cannot initialize {}: {error}", path.display()))
+            })?;
         migrate_to_v1(&transaction, path)?;
         version = 1;
+    }
+    if version < 2 {
+        // Version 2 unifies repository settings on `repositories`, moves the
+        // per-task contract onto `tasks` and `campaign_tasks`, and removes the
+        // split repository configuration/delivery tables.
+        transaction.execute_batch(SCHEMA).map_err(|error| {
+            Error::internal(format!("cannot initialize {}: {error}", path.display()))
+        })?;
+        migrate_to_v1(&transaction, path)?;
+        migrate_to_v2(&transaction, path)?;
+        version = 2;
     }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
@@ -384,6 +426,132 @@ fn migrate_to_v1(connection: &Connection, path: &Path) -> Result<()> {
             ))
         })?;
     Ok(())
+}
+
+/// Fold the split repository configuration and delivery tables into the one
+/// repository settings row and add the per-task contract columns.
+fn migrate_to_v2(connection: &Connection, path: &Path) -> Result<()> {
+    for (table, column, declaration) in [
+        ("repositories", "image", "TEXT"),
+        ("repositories", "max_duration_seconds", "INTEGER"),
+        ("repositories", "project_check", "TEXT"),
+        ("repositories", "author_name", "TEXT"),
+        ("repositories", "author_email", "TEXT"),
+        ("repositories", "implementer_command", "TEXT"),
+        ("repositories", "implementer_args", "TEXT"),
+        ("repositories", "owner", "TEXT"),
+        ("repositories", "name", "TEXT"),
+        ("repositories", "base_branch", "TEXT"),
+        ("repositories", "merge_method", "TEXT"),
+        ("repositories", "trusted_reviewers", "TEXT"),
+        ("repositories", "checks", "TEXT"),
+        ("repositories", "wake_command", "TEXT"),
+        ("tasks", "title", "TEXT"),
+        ("tasks", "instructions", "TEXT"),
+        ("tasks", "acceptance_checks", "TEXT NOT NULL DEFAULT '[]'"),
+        ("campaign_tasks", "title", "TEXT"),
+        ("campaign_tasks", "instructions", "TEXT"),
+        (
+            "campaign_tasks",
+            "acceptance_checks",
+            "TEXT NOT NULL DEFAULT '[]'",
+        ),
+    ] {
+        ensure_column(connection, table, column, declaration)?;
+    }
+
+    if table_exists(connection, "repository_configurations")? {
+        connection
+            .execute_batch(
+                "UPDATE repositories SET \
+                     image = (SELECT c.image FROM repository_configurations c \
+                              WHERE c.repository_id = repositories.id), \
+                     max_duration_seconds = (SELECT c.max_duration_seconds \
+                              FROM repository_configurations c \
+                              WHERE c.repository_id = repositories.id), \
+                     project_check = (SELECT c.project_check \
+                              FROM repository_configurations c \
+                              WHERE c.repository_id = repositories.id) \
+                 WHERE EXISTS (SELECT 1 FROM repository_configurations c \
+                               WHERE c.repository_id = repositories.id);",
+            )
+            .map_err(|error| {
+                Error::internal(format!(
+                    "cannot unify repository configuration in {}: {error}",
+                    path.display()
+                ))
+            })?;
+        // Earlier Tasks relied on the repository-wide checks. Freeze that
+        // collection onto each existing Task before retiring the old table.
+        connection
+            .execute_batch(
+                "UPDATE tasks SET acceptance_checks = (\
+                     SELECT c.acceptance_checks FROM repository_configurations c \
+                     WHERE c.repository_id = tasks.repository_id) \
+                 WHERE acceptance_checks = '[]' \
+                   AND EXISTS (SELECT 1 FROM repository_configurations c \
+                               WHERE c.repository_id = tasks.repository_id);",
+            )
+            .map_err(|error| {
+                Error::internal(format!(
+                    "cannot freeze legacy acceptance checks in {}: {error}",
+                    path.display()
+                ))
+            })?;
+    }
+    if table_exists(connection, "repository_delivery")? {
+        ensure_column(connection, "repository_delivery", "wake_command", "TEXT")?;
+        ensure_column(connection, "repository_delivery", "merge_method", "TEXT")?;
+        connection
+            .execute_batch(
+                "UPDATE repositories SET \
+                     owner = (SELECT d.owner FROM repository_delivery d \
+                              WHERE d.repository_id = repositories.id), \
+                     name = (SELECT d.name FROM repository_delivery d \
+                              WHERE d.repository_id = repositories.id), \
+                     base_branch = (SELECT d.base_branch FROM repository_delivery d \
+                              WHERE d.repository_id = repositories.id), \
+                     merge_method = COALESCE((SELECT d.merge_method \
+                              FROM repository_delivery d \
+                              WHERE d.repository_id = repositories.id), 'merge'), \
+                     trusted_reviewers = (SELECT d.trusted_reviewers \
+                              FROM repository_delivery d \
+                              WHERE d.repository_id = repositories.id), \
+                     checks = (SELECT d.checks FROM repository_delivery d \
+                              WHERE d.repository_id = repositories.id), \
+                     wake_command = (SELECT d.wake_command FROM repository_delivery d \
+                              WHERE d.repository_id = repositories.id) \
+                 WHERE EXISTS (SELECT 1 FROM repository_delivery d \
+                               WHERE d.repository_id = repositories.id);",
+            )
+            .map_err(|error| {
+                Error::internal(format!(
+                    "cannot unify repository delivery in {}: {error}",
+                    path.display()
+                ))
+            })?;
+    }
+    connection
+        .execute_batch(
+            "DROP TABLE IF EXISTS repository_configurations; \
+             DROP TABLE IF EXISTS repository_delivery;",
+        )
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot retire split repository settings in {}: {error}",
+                path.display()
+            ))
+        })?;
+    Ok(())
+}
+
+fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
+    let exists: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
 }
 
 /// Durable identity of this SQLite database, stable across restarts.
@@ -573,6 +741,70 @@ mod tests {
             namespace
         );
         assert_eq!(get_task(&reopened, 1).expect("task after reopen").id, 1);
+    }
+
+    #[test]
+    fn migrates_version_one_repository_checks_onto_existing_tasks() {
+        let temporary = TempDir::new().expect("temp");
+        let old = Connection::open(temporary.path().join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TABLE repositories (
+                 id         INTEGER PRIMARY KEY,
+                 common_dir TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE tasks (
+                 id            INTEGER PRIMARY KEY,
+                 repository_id INTEGER NOT NULL REFERENCES repositories(id),
+                 base_sha      TEXT NOT NULL,
+                 acceptance    TEXT NOT NULL,
+                 status        TEXT NOT NULL
+             );
+             CREATE TABLE repository_configurations (
+                 repository_id          INTEGER PRIMARY KEY REFERENCES repositories(id),
+                 image                  TEXT NOT NULL,
+                 max_duration_seconds   INTEGER NOT NULL,
+                 project_check          TEXT NOT NULL,
+                 acceptance_checks      TEXT NOT NULL
+             );
+             CREATE TABLE repository_delivery (
+                 repository_id     INTEGER PRIMARY KEY REFERENCES repositories(id),
+                 owner             TEXT NOT NULL,
+                 name              TEXT NOT NULL,
+                 base_branch       TEXT NOT NULL,
+                 trusted_reviewers TEXT NOT NULL,
+                 checks            TEXT NOT NULL
+             );
+             INSERT INTO repositories (id, common_dir) VALUES (1, '/tmp/legacy-repository');
+             INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
+             VALUES (1, 1, '0123456789abcdef0123456789abcdef01234567', '[\"keep\"]', 'admitted');
+             INSERT INTO repository_configurations
+                 (repository_id, image, max_duration_seconds, project_check, acceptance_checks)
+             VALUES (1, 'image', 60, '{\"command\":\"true\",\"timeout_ms\":1000}',
+                 '[{\"id\":\"legacy\",\"command\":\"true\",\"timeout_ms\":1000}]');
+             INSERT INTO repository_delivery
+                 (repository_id, owner, name, base_branch, trusted_reviewers, checks)
+             VALUES (1, 'acme', 'widgets', 'main', '[]', '[]');",
+        )
+        .expect("old schema");
+        drop(old);
+
+        let connection = open(temporary.path()).expect("migrated database");
+        let repository = get_repository(&connection, 1).expect("repository");
+        assert_eq!(repository.image.as_deref(), Some("image"));
+        assert_eq!(repository.owner.as_deref(), Some("acme"));
+        let task = get_task(&connection, 1).expect("task");
+        assert_eq!(task.acceptance_checks.len(), 1);
+        assert_eq!(task.acceptance_checks[0].id, "legacy");
+        let old_tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name IN ('repository_configurations', 'repository_delivery')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old tables");
+        assert_eq!(old_tables, 0);
     }
 
     #[test]
