@@ -586,6 +586,8 @@ fn parses_every_normal_cli_invocation() {
         &["repository", "register", "--help"][..],
         &["repository", "get", "--help"][..],
         &["repository", "configure", "--help"][..],
+        &["repository", "delivery", "--help"][..],
+        &["repository", "configure-delivery", "--help"][..],
         &["task", "--help"][..],
         &["task", "admit", "--help"][..],
         &["task", "get", "--help"][..],
@@ -605,6 +607,18 @@ fn parses_every_normal_cli_invocation() {
     for arguments in [
         &["repository", "register", repository_path][..],
         &["repository", "get", "1"][..],
+        &["repository", "delivery", "1"][..],
+        &[
+            "repository",
+            "configure-delivery",
+            "1",
+            "--owner",
+            "acme",
+            "--name",
+            "widgets",
+            "--base-branch",
+            "main",
+        ][..],
         &[
             "task",
             "admit",
@@ -703,5 +717,104 @@ fn restart_ignores_lockfiles_for_idle_registered_repositories() {
     fs::remove_dir_all(&repository_path).expect("remove idle repository");
     let daemon = Daemon::start(&state);
     assert_eq!(run_json(&state, &["repository", "get", "1"]), repository);
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn configures_and_updates_delivery_settings() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let id = repository["id"]
+        .as_i64()
+        .expect("repository id")
+        .to_string();
+
+    let settings = run_json(
+        &state,
+        &[
+            "repository",
+            "configure-delivery",
+            &id,
+            "--owner",
+            "acme",
+            "--name",
+            "widgets",
+            "--base-branch",
+            "main",
+            "--trusted-reviewer",
+            "compte-rendu",
+            "--check",
+            "project",
+        ],
+    );
+    assert_eq!(settings["owner"], "acme");
+    assert_eq!(settings["name"], "widgets");
+    assert_eq!(settings["base_branch"], "main");
+    assert_eq!(settings["trusted_reviewers"], json!(["compte-rendu"]));
+    assert_eq!(settings["checks"], json!(["project"]));
+    assert_eq!(run_json(&state, &["repository", "delivery", &id]), settings);
+
+    let updated = run_json(
+        &state,
+        &[
+            "repository",
+            "configure-delivery",
+            &id,
+            "--owner",
+            "acme",
+            "--name",
+            "widgets",
+            "--base-branch",
+            "release",
+            "--trusted-reviewer",
+            "reviewer-one",
+            "--trusted-reviewer",
+            "reviewer-two",
+            "--check",
+            "ci",
+        ],
+    );
+    assert_eq!(updated["base_branch"], "release");
+    assert_eq!(
+        updated["trusted_reviewers"],
+        json!(["reviewer-one", "reviewer-two"])
+    );
+    assert_eq!(updated["checks"], json!(["ci"]));
+
+    let base_sha = {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&repository_path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("run git");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &id,
+            "--base-sha",
+            &base_sha,
+            "--merge",
+        ],
+    );
+    assert_eq!(task["authorization"]["merge"], true);
+    assert_eq!(task["status"], "admitted");
     assert!(daemon.shutdown().success());
 }

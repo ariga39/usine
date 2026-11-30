@@ -255,6 +255,11 @@ impl Coordinator {
                         DeliveryAction::FinishReviewed { expected_sha },
                     );
                 }
+                Decision::ConfirmMerged { task_id } => {
+                    self.engine
+                        .with(|connection| store::mark_task_merged(connection, task_id))?;
+                    self.wake();
+                }
                 Decision::StartMergeJob {
                     task_id,
                     expected_sha,

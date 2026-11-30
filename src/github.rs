@@ -6,7 +6,6 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::error::{Error, Result};
-const API_URL_ENV: &str = "USINE_GITHUB_API_URL";
 const TOKEN_ENV: &str = "USINE_GITHUB_TOKEN";
 const DEFAULT_API_URL: &str = "https://api.github.com";
 const MAX_ERROR_BODY: usize = 4096;
@@ -62,15 +61,10 @@ impl GitHubClient {
         let Some(token) = token else {
             return Ok(None);
         };
-        let api_url = std::env::var(API_URL_ENV)
-            .ok()
-            .map(|value| value.trim().trim_end_matches('/').to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| DEFAULT_API_URL.to_owned());
-        Ok(Some(Self::new(api_url, token)?))
+        Ok(Some(Self::new(DEFAULT_API_URL.to_owned(), token)?))
     }
 
-    pub fn new(api_url: String, token: String) -> Result<Self> {
+    pub(crate) fn new(api_url: String, token: String) -> Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
@@ -301,7 +295,12 @@ impl GitHubClient {
         if !status.is_success() {
             return Err(self.status_error(response).await);
         }
-        Ok(response.json::<T>().await?)
+        let bytes = response.bytes().await?;
+        serde_json::from_slice::<T>(&bytes).map_err(|error| {
+            let body = String::from_utf8_lossy(&bytes);
+            let body = body.chars().take(MAX_ERROR_BODY).collect::<String>();
+            Error::internal(format!("cannot decode GitHub response: {error}: {body}"))
+        })
     }
 
     async fn status_error(&self, response: Response) -> Error {
@@ -387,6 +386,7 @@ struct CheckRunJson {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use std::sync::{Arc, Mutex};
 
     use axum::extract::State;
@@ -481,6 +481,30 @@ mod tests {
         assert_eq!(
             next_link(&headers),
             Some("https://api.github.com/a?page=2".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_pagination_that_leaves_the_configured_api_origin() {
+        let client =
+            GitHubClient::new("https://api.github.com".to_owned(), "test-token".to_owned())
+                .expect("client");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "link",
+            HeaderValue::from_str("<https://evil.example/reviews?page=2>; rel=\"next\"")
+                .expect("link"),
+        );
+        assert!(client.authorized_next(&headers).is_err());
+
+        headers.insert(
+            "link",
+            HeaderValue::from_str("<https://api.github.com/reviews?page=2>; rel=\"next\"")
+                .expect("link"),
+        );
+        assert_eq!(
+            client.authorized_next(&headers).expect("same origin"),
+            Some("https://api.github.com/reviews?page=2".to_owned())
         );
     }
 

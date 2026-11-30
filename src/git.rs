@@ -679,6 +679,7 @@ pub fn run_directory(state_dir: &Path, job_id: i64) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use std::path::Path;
     use std::process::Command;
 
