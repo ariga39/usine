@@ -159,12 +159,12 @@ impl RepositoryConfiguration {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryUpdate {
-    #[serde(default)]
-    pub image: Option<String>,
-    #[serde(default)]
-    pub max_duration_seconds: Option<u64>,
-    #[serde(default)]
-    pub project_check: Option<ProjectCheckUpdate>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub image: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub max_duration_seconds: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub project_check: Option<Option<ProjectCheckUpdate>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     pub author_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
@@ -179,8 +179,8 @@ pub struct RepositoryUpdate {
     pub name: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     pub base_branch: Option<Option<String>>,
-    #[serde(default)]
-    pub merge_method: Option<MergeMethod>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub merge_method: Option<Option<MergeMethod>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     pub trusted_reviewers: Option<Option<Vec<String>>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
@@ -510,30 +510,34 @@ pub fn update_repository(
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = get_repository(&transaction, repository_id)?;
 
-    let image = match update.image.as_ref() {
-        Some(image) => {
+    let image = match &update.image {
+        Some(Some(image)) => {
             validate_text("image", image)?;
             Some(image.clone())
         }
+        Some(None) => None,
         None => current.image.clone(),
     };
     let max_duration_seconds = match update.max_duration_seconds {
-        Some(value) => {
+        Some(Some(value)) => {
             if value == 0 {
                 return Err(Error::invalid("max_duration_seconds must be positive"));
             }
             Some(value)
         }
+        Some(None) => None,
         None => match current.max_duration_seconds {
             Some(value) => Some(value),
-            None if update.image.is_some() || update.project_check.is_some() => {
+            None if update.image.as_ref().is_some_and(Option::is_some)
+                || update.project_check.as_ref().is_some_and(Option::is_some) =>
+            {
                 Some(DEFAULT_MAX_DURATION_SECONDS)
             }
             None => None,
         },
     };
     let project_check = match &update.project_check {
-        Some(update) => {
+        Some(Some(update)) => {
             let command = update
                 .command
                 .clone()
@@ -556,6 +560,7 @@ pub fn update_repository(
                 timeout_ms,
             })
         }
+        Some(None) => None,
         None => current.project_check.clone(),
     };
     let author_name = update_string(
@@ -592,7 +597,10 @@ pub fn update_repository(
         &update.base_branch,
         current.base_branch.clone(),
     )?;
-    let merge_method = update.merge_method.or(current.merge_method);
+    let merge_method = match update.merge_method {
+        Some(value) => value,
+        None => current.merge_method,
+    };
     let trusted_reviewers = update_list(
         "trusted_reviewers",
         &update.trusted_reviewers,
@@ -735,6 +743,58 @@ mod tests {
     }
 
     #[test]
+    fn explicit_json_null_distinguishes_clearing_from_omission_for_every_optional() {
+        let update: RepositoryUpdate = serde_json::from_value(serde_json::json!({
+            "image": null,
+            "max_duration_seconds": null,
+            "project_check": null,
+            "author_name": null,
+            "author_email": null,
+            "implementer_command": null,
+            "implementer_args": null,
+            "owner": null,
+            "name": null,
+            "base_branch": null,
+            "merge_method": null,
+            "trusted_reviewers": null,
+            "checks": null,
+            "wake_command": null,
+        }))
+        .expect("nullable update");
+        assert_eq!(update.image, Some(None));
+        assert_eq!(update.max_duration_seconds, Some(None));
+        assert!(matches!(update.project_check.as_ref(), Some(None)));
+        assert_eq!(update.author_name, Some(None));
+        assert_eq!(update.author_email, Some(None));
+        assert_eq!(update.implementer_command, Some(None));
+        assert_eq!(update.implementer_args, Some(None));
+        assert_eq!(update.owner, Some(None));
+        assert_eq!(update.name, Some(None));
+        assert_eq!(update.base_branch, Some(None));
+        assert_eq!(update.merge_method, Some(None));
+        assert_eq!(update.trusted_reviewers, Some(None));
+        assert_eq!(update.checks, Some(None));
+        assert_eq!(update.wake_command, Some(None));
+
+        let omitted: RepositoryUpdate =
+            serde_json::from_value(serde_json::json!({})).expect("omitted update");
+        assert_eq!(omitted.image, None);
+        assert_eq!(omitted.max_duration_seconds, None);
+        assert!(omitted.project_check.is_none());
+        assert_eq!(omitted.author_name, None);
+        assert_eq!(omitted.author_email, None);
+        assert_eq!(omitted.implementer_command, None);
+        assert_eq!(omitted.implementer_args, None);
+        assert_eq!(omitted.owner, None);
+        assert_eq!(omitted.name, None);
+        assert_eq!(omitted.base_branch, None);
+        assert_eq!(omitted.merge_method, None);
+        assert_eq!(omitted.trusted_reviewers, None);
+        assert_eq!(omitted.checks, None);
+        assert_eq!(omitted.wake_command, None);
+    }
+
+    #[test]
     fn initial_configuration_defaults_duration_and_later_partials_preserve_explicit_duration() {
         let temporary = TempDir::new().expect("temp");
         let mut connection = open(temporary.path()).expect("database");
@@ -744,11 +804,11 @@ mod tests {
             &mut connection,
             repository.id,
             &RepositoryUpdate {
-                image: Some("image".to_owned()),
-                project_check: Some(ProjectCheckUpdate {
+                image: Some(Some("image".to_owned())),
+                project_check: Some(Some(ProjectCheckUpdate {
                     command: Some("true".to_owned()),
                     timeout_ms: None,
-                }),
+                })),
                 ..RepositoryUpdate::default()
             },
         )
@@ -759,7 +819,7 @@ mod tests {
             &mut connection,
             repository.id,
             &RepositoryUpdate {
-                max_duration_seconds: Some(90),
+                max_duration_seconds: Some(Some(90)),
                 ..RepositoryUpdate::default()
             },
         )
@@ -770,7 +830,7 @@ mod tests {
             &mut connection,
             repository.id,
             &RepositoryUpdate {
-                image: Some("next-image".to_owned()),
+                image: Some(Some("next-image".to_owned())),
                 ..RepositoryUpdate::default()
             },
         )
@@ -788,12 +848,12 @@ mod tests {
             &mut connection,
             repository.id,
             &RepositoryUpdate {
-                image: Some("image".to_owned()),
-                max_duration_seconds: Some(60),
-                project_check: Some(ProjectCheckUpdate {
+                image: Some(Some("image".to_owned())),
+                max_duration_seconds: Some(Some(60)),
+                project_check: Some(Some(ProjectCheckUpdate {
                     command: Some("true".to_owned()),
                     timeout_ms: Some(1000),
-                }),
+                })),
                 author_name: Some(Some("Author".to_owned())),
                 author_email: Some(Some("author@example.invalid".to_owned())),
                 wake_command: Some(Some("wake".to_owned())),
@@ -806,7 +866,7 @@ mod tests {
             &mut connection,
             repository.id,
             &RepositoryUpdate {
-                image: Some("next-image".to_owned()),
+                image: Some(Some("next-image".to_owned())),
                 wake_command: Some(None),
                 ..RepositoryUpdate::default()
             },
@@ -823,5 +883,84 @@ mod tests {
                 .map(|check| check.command.as_str()),
             Some("true")
         );
+    }
+
+    #[test]
+    fn null_clears_selected_options_and_keeps_unrelated_settings() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-test-repository").expect("repository");
+        update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                image: Some(Some("image".to_owned())),
+                max_duration_seconds: Some(Some(60)),
+                project_check: Some(Some(ProjectCheckUpdate {
+                    command: Some("true".to_owned()),
+                    timeout_ms: Some(1000),
+                })),
+                author_name: Some(Some("Author".to_owned())),
+                author_email: Some(Some("author@example.invalid".to_owned())),
+                implementer_command: Some(Some("opencode".to_owned())),
+                implementer_args: Some(Some(vec!["run".to_owned()])),
+                owner: Some(Some("acme".to_owned())),
+                name: Some(Some("widgets".to_owned())),
+                base_branch: Some(Some("main".to_owned())),
+                merge_method: Some(Some(MergeMethod::Squash)),
+                trusted_reviewers: Some(Some(vec!["compte-rendu".to_owned()])),
+                checks: Some(Some(vec!["ci".to_owned()])),
+                wake_command: Some(Some("wake".to_owned())),
+            },
+        )
+        .expect("initial update");
+
+        let update: RepositoryUpdate = serde_json::from_value(serde_json::json!({
+            "project_check": null,
+            "merge_method": null,
+        }))
+        .expect("nullable update");
+        let cleared = update_repository(&mut connection, repository.id, &update).expect("clearing");
+
+        assert_eq!(cleared.project_check, None);
+        assert_eq!(cleared.merge_method, None);
+        assert_eq!(cleared.image.as_deref(), Some("image"));
+        assert_eq!(cleared.max_duration_seconds, Some(60));
+        assert_eq!(cleared.author_name.as_deref(), Some("Author"));
+        assert_eq!(
+            cleared.author_email.as_deref(),
+            Some("author@example.invalid")
+        );
+        assert_eq!(cleared.implementer_command.as_deref(), Some("opencode"));
+        assert_eq!(
+            cleared.implementer_args,
+            Some(vec!["run".to_owned()]),
+            "clearing selected options must leave unrelated settings intact"
+        );
+        assert_eq!(cleared.owner.as_deref(), Some("acme"));
+        assert_eq!(cleared.name.as_deref(), Some("widgets"));
+        assert_eq!(cleared.base_branch.as_deref(), Some("main"));
+        assert_eq!(
+            cleared.trusted_reviewers,
+            Some(vec!["compte-rendu".to_owned()])
+        );
+        assert_eq!(cleared.checks, Some(vec!["ci".to_owned()]));
+        assert_eq!(cleared.wake_command.as_deref(), Some("wake"));
+
+        let omitted = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                author_name: Some(Some("Next Author".to_owned())),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("omitted options");
+        assert_eq!(omitted.project_check, None);
+        assert_eq!(omitted.merge_method, None);
+        assert_eq!(omitted.author_name.as_deref(), Some("Next Author"));
+        assert_eq!(omitted.image.as_deref(), Some("image"));
+        assert_eq!(omitted.wake_command.as_deref(), Some("wake"));
     }
 }

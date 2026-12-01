@@ -1,6 +1,7 @@
 use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -146,6 +147,27 @@ fn run_json(state: &Path, arguments: &[&str]) -> Value {
 
 fn run_json_in(state: &Path, cwd: Option<&Path>, arguments: &[&str]) -> Value {
     success(usine_in(state, cwd, arguments).output().expect("run usine"))
+}
+
+fn request_json(state: &Path, method: &str, path: &str, body: Option<Value>) -> Value {
+    let body = body.map(|value| value.to_string()).unwrap_or_default();
+    let mut stream =
+        UnixStream::connect(state.join("usine.sock")).expect("connect to the daemon socket");
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: usine\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("write request");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read response");
+    let (head, body) = response.split_once("\r\n\r\n").expect("response body");
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "unexpected response: {head}"
+    );
+    serde_json::from_str(body).expect("JSON response")
 }
 
 fn success(output: Output) -> Value {
@@ -1070,6 +1092,145 @@ fn exposes_repository_settings_and_resolves_omitted_remote_bases() {
         campaign["proposals"][0]["acceptance_checks"][0]["id"],
         "proposal-check"
     );
+
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn explicit_nulls_clear_optional_settings_through_cli_and_api() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let id = repository["id"]
+        .as_i64()
+        .expect("repository id")
+        .to_string();
+    let configured = run_json(
+        &state,
+        &[
+            "repository",
+            "update",
+            &id,
+            "--image",
+            "usine-test:latest",
+            "--max-duration-seconds",
+            "120",
+            "--project-check",
+            "true",
+            "--author-name",
+            "Usine Test",
+            "--author-email",
+            "usine@example.invalid",
+            "--owner",
+            "acme",
+            "--name",
+            "widgets",
+            "--base-branch",
+            "main",
+            "--merge-method",
+            "squash",
+            "--trusted-reviewer",
+            "compte-rendu",
+            "--check",
+            "ci",
+            "--wake-command",
+            "wake",
+        ],
+    );
+    assert_eq!(configured["merge_method"], "squash");
+    assert_eq!(configured["project_check"]["command"], "true");
+
+    let cleared_check = request_json(
+        &state,
+        "PATCH",
+        &format!("/repositories/{id}"),
+        Some(json!({ "project_check": null })),
+    );
+    assert!(cleared_check["project_check"].is_null());
+    assert_eq!(cleared_check["merge_method"], "squash");
+    assert_eq!(cleared_check["image"], "usine-test:latest");
+    assert_eq!(cleared_check["max_duration_seconds"], 120);
+    assert_eq!(cleared_check["author_name"], "Usine Test");
+    assert_eq!(cleared_check["owner"], "acme");
+    assert_eq!(cleared_check["checks"], json!(["ci"]));
+    assert_eq!(cleared_check["wake_command"], "wake");
+
+    let cleared_default = request_json(
+        &state,
+        "PATCH",
+        &format!("/repositories/{id}"),
+        Some(json!({ "merge_method": null })),
+    );
+    assert!(cleared_default["merge_method"].is_null());
+    assert_eq!(cleared_default["delivery"]["merge_method"], "merge");
+    assert!(cleared_default["project_check"].is_null());
+    assert_eq!(cleared_default["author_name"], "Usine Test");
+
+    let omitted = request_json(
+        &state,
+        "PATCH",
+        &format!("/repositories/{id}"),
+        Some(json!({ "author_name": "Next Author" })),
+    );
+    assert_eq!(omitted["author_name"], "Next Author");
+    assert!(omitted["merge_method"].is_null());
+    assert_eq!(omitted["image"], "usine-test:latest");
+    assert_eq!(omitted["checks"], json!(["ci"]));
+
+    let restored = run_json(
+        &state,
+        &[
+            "repository",
+            "update",
+            &id,
+            "--project-check",
+            "true",
+            "--merge-method",
+            "rebase",
+        ],
+    );
+    assert_eq!(restored["project_check"]["command"], "true");
+    assert_eq!(restored["merge_method"], "rebase");
+
+    let cli_cleared = run_json(
+        &state,
+        &[
+            "repository",
+            "update",
+            &id,
+            "--clear-project-check",
+            "--clear-merge-method",
+        ],
+    );
+    assert!(cli_cleared["project_check"].is_null());
+    assert!(cli_cleared["merge_method"].is_null());
+    assert_eq!(cli_cleared["delivery"]["merge_method"], "merge");
+    assert_eq!(cli_cleared["image"], "usine-test:latest");
+    assert_eq!(cli_cleared["max_duration_seconds"], 120);
+    assert_eq!(cli_cleared["author_name"], "Next Author");
+    assert_eq!(cli_cleared["owner"], "acme");
+    assert_eq!(cli_cleared["trusted_reviewers"], json!(["compte-rendu"]));
+
+    let cli_omitted = run_json(
+        &state,
+        &["repository", "update", &id, "--base-branch", "release"],
+    );
+    assert_eq!(cli_omitted["base_branch"], "release");
+    assert!(cli_omitted["project_check"].is_null());
+    assert!(cli_omitted["merge_method"].is_null());
+    assert_eq!(cli_omitted["image"], "usine-test:latest");
+    assert_eq!(cli_omitted["checks"], json!(["ci"]));
 
     assert!(daemon.shutdown().success());
 }
