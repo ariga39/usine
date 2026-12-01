@@ -284,11 +284,6 @@ pub fn start_sync_code_job(
         None,
         Some(base_sha),
     )?;
-    transaction.execute(
-        "DELETE FROM delivery_sync_requests \
-         WHERE task_id = ?1 AND candidate_sha = ?2 AND base_sha = ?3",
-        params![task_id, candidate_sha, base_sha],
-    )?;
     transaction.commit()?;
     Ok(Some(job))
 }
@@ -593,7 +588,8 @@ pub fn pending_cleanup_jobs(connection: &Connection, repository_id: i64) -> Resu
     let mut statement = connection.prepare(
         "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                 implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+                repair_review_id, repair_feedback, sync_base_sha, created_at_ms, \
+                finished_at_ms \
          FROM code_jobs WHERE repository_id = ?1 AND cleanup_pending = 1 ORDER BY id",
     )?;
     let rows = statement.query_map([repository_id], stored_code_job_row)?;

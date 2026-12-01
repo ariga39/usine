@@ -336,8 +336,8 @@ pub(crate) fn load_delivery_task(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut statement = connection.prepare(
-        "SELECT candidate_sha, base_sha FROM delivery_sync_requests \
-         WHERE task_id = ?1 ORDER BY created_at_ms",
+        "SELECT expected_sha, sync_base_sha FROM delivery_jobs \
+         WHERE task_id = ?1 AND sync_base_sha IS NOT NULL ORDER BY id",
     )?;
     let sync_requests = statement
         .query_map([task.id], |row| Ok((row.get(0)?, row.get(1)?)))?

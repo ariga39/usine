@@ -416,23 +416,13 @@ impl DeliveryRuntime {
                 // a Task failure: record the exact pair, release the merge job,
                 // and let reconciliation start the one sync CodeJob for it.
                 self.engine.with(|connection| {
-                    store::finish_delivery_job(
+                    store::settle_merge_sync_request(
                         connection,
                         job.id,
-                        CodeJobStatus::Failed,
-                        Some(&truncate(failure.clone())),
+                        &truncate(failure.clone()),
+                        &pull.base_sha,
                     )
                 })?;
-                if is_exact_sha(&pull.base_sha) {
-                    self.engine.with(|connection| {
-                        store::record_sync_request(
-                            connection,
-                            task_id,
-                            expected_sha,
-                            &pull.base_sha,
-                        )
-                    })?;
-                }
                 Ok(())
             }
             Err(error) => {
@@ -1802,6 +1792,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeGitHub {
         base: Arc<Mutex<String>>,
+        base_sha: Arc<Mutex<String>>,
         head_sha: Arc<Mutex<String>>,
         pulls: Arc<Mutex<Vec<Value>>>,
         reviews: Arc<Mutex<Vec<Value>>>,
@@ -1823,6 +1814,7 @@ mod tests {
         merge_without_sha: Arc<AtomicBool>,
         observed_merge_commit: Arc<Mutex<Option<String>>>,
         merge_moves_head_to: Arc<Mutex<Option<String>>>,
+        merge_conflict: Arc<AtomicBool>,
     }
 
     async fn list_pulls(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
@@ -1877,12 +1869,13 @@ mod tests {
             "html_url": format!("{}/pull/1", state.base.lock().expect("base")),
             "state": "open",
             "merged": false,
+            "mergeable_state": "clean",
             "head": {
                 "sha": state.head_sha.lock().expect("head").clone(),
                 "ref": body["head"].as_str().unwrap_or("usine/test-namespace/task-1"),
             },
             "base": {
-                "sha": state.head_sha.lock().expect("head").clone(),
+                "sha": state.base_sha.lock().expect("base sha").clone(),
                 "ref": body["base"].as_str().unwrap_or("main"),
             },
         });
@@ -1929,6 +1922,17 @@ mod tests {
             if let Some(pull) = state.pulls.lock().expect("pulls").first_mut() {
                 pull["head"]["sha"] = json!(moved);
             }
+        }
+        if state.merge_conflict.swap(false, Ordering::SeqCst) {
+            if let Some(pull) = state.pulls.lock().expect("pulls").first_mut() {
+                pull["mergeable_state"] = json!("dirty");
+            }
+            return (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({ "message": "Base branch was modified. Review and try the merge again." }),
+                ),
+            );
         }
         if state.hold_merge_response.load(Ordering::SeqCst) {
             state.merge_response_started.notify_one();
@@ -2057,6 +2061,7 @@ mod tests {
         merge_without_sha: Arc<AtomicBool>,
         observed_merge_commit: Arc<Mutex<Option<String>>>,
         merge_moves_head_to: Arc<Mutex<Option<String>>>,
+        merge_conflict: Arc<AtomicBool>,
         runtime: DeliveryRuntime,
         task_id: i64,
         candidate: String,
@@ -2156,6 +2161,7 @@ mod tests {
             let base_url = format!("http://{address}");
             let fake = FakeGitHub {
                 base: Arc::new(Mutex::new(base_url.clone())),
+                base_sha: Arc::new(Mutex::new(base.clone())),
                 head_sha: Arc::new(Mutex::new(candidate.clone())),
                 pulls: Arc::new(Mutex::new(Vec::new())),
                 reviews: Arc::new(Mutex::new(Vec::new())),
@@ -2177,6 +2183,7 @@ mod tests {
                 merge_without_sha: Arc::new(AtomicBool::new(false)),
                 observed_merge_commit: Arc::new(Mutex::new(None)),
                 merge_moves_head_to: Arc::new(Mutex::new(None)),
+                merge_conflict: Arc::new(AtomicBool::new(false)),
             };
             let router = Router::new()
                 .route("/repos/o/r/pulls", get(list_pulls).post(create_pull))
@@ -2226,6 +2233,7 @@ mod tests {
                 merge_without_sha: fake.merge_without_sha,
                 observed_merge_commit: fake.observed_merge_commit,
                 merge_moves_head_to: fake.merge_moves_head_to,
+                merge_conflict: fake.merge_conflict,
                 runtime,
                 task_id: task.id,
                 candidate,
@@ -2817,6 +2825,58 @@ mod tests {
                 "the response SHA is the integrated commit for dependency release"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_base_conflict_requests_synchronization_without_failing_the_task() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        let base_sha = fixture.remote.lock().expect("pulls")[0]["base"]["sha"]
+            .as_str()
+            .expect("base sha")
+            .to_owned();
+
+        fixture.merge_conflict.store(true, Ordering::SeqCst);
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("a base conflict is a recoverable synchronization event");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(
+            task.status,
+            TaskStatus::Checked,
+            "a blocked merge must not kill the Task"
+        );
+        assert!(task.delivery_pending);
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartSyncCodeJob {
+                task_id: fixture.task_id,
+                expected_sha: fixture.candidate.clone(),
+                base_sha,
+            }
+        );
+        let jobs = fixture
+            .runtime
+            .engine
+            .with(|connection| store::list_code_jobs(connection, Some(fixture.task_id)))
+            .expect("code jobs");
+        assert!(
+            jobs.iter().all(|job| job.sync_base_sha.is_none()),
+            "the merge rejection only requests synchronization; it starts no CodeJob"
+        );
     }
 
     #[tokio::test]

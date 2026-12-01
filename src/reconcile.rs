@@ -908,6 +908,7 @@ mod tests {
 
     const CANDIDATE: &str = "2222222222222222222222222222222222222222";
     const STALE: &str = "3333333333333333333333333333333333333333";
+    const BASE: &str = "5555555555555555555555555555555555555555";
 
     fn snapshot() -> RepositorySnapshot {
         RepositorySnapshot {
@@ -1454,6 +1455,104 @@ mod tests {
         task.pr = Some(pr(CANDIDATE, "release"));
         assert!(matches!(
             decide(&snapshot),
+            Decision::FailTask { task_id: 7, .. }
+        ));
+    }
+
+    fn merge_ready_snapshot() -> RepositorySnapshot {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").task = task(true);
+        snapshot.delivery_task.as_mut().expect("task").pr = Some(pr(CANDIDATE, "main"));
+        snapshot
+    }
+
+    fn set_base(snapshot: &mut RepositorySnapshot, state: &str) {
+        let pr = snapshot
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .pr
+            .as_mut()
+            .expect("pull request");
+        pr.base_sha = BASE.to_owned();
+        pr.mergeable_state = Some(state.to_owned());
+    }
+
+    #[test]
+    fn synchronizes_a_conflicting_head_before_review_waits() {
+        let mut snapshot = approved_snapshot();
+        set_base(&mut snapshot, "dirty");
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartSyncCodeJob {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+                base_sha: BASE.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn synchronizes_a_behind_head_only_when_the_merge_is_ready() {
+        let mut snapshot = merge_ready_snapshot();
+        set_base(&mut snapshot, "behind");
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartSyncCodeJob {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+                base_sha: BASE.to_owned(),
+            }
+        );
+
+        let mut waiting = merge_ready_snapshot();
+        waiting
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .reviews
+            .clear();
+        set_base(&mut waiting, "behind");
+        assert_eq!(
+            decide(&waiting),
+            Decision::Idle,
+            "a base update must not start work before the merge gate is ready"
+        );
+    }
+
+    #[test]
+    fn synchronizes_an_explicitly_blocked_merge_once_per_candidate_and_base() {
+        let mut snapshot = merge_ready_snapshot();
+        set_base(&mut snapshot, "clean");
+        snapshot
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .sync_requests
+            .push((CANDIDATE.to_owned(), BASE.to_owned()));
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartSyncCodeJob {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+                base_sha: BASE.to_owned(),
+            }
+        );
+
+        let mut attempted = snapshot;
+        attempted
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .syncs
+            .push(crate::store::SyncAttempt {
+                candidate_sha: CANDIDATE.to_owned(),
+                base_sha: BASE.to_owned(),
+                status: crate::store::CodeJobStatus::Failed,
+                failure: Some("conflict could not be resolved".to_owned()),
+            });
+        assert!(matches!(
+            decide(&attempted),
             Decision::FailTask { task_id: 7, .. }
         ));
     }

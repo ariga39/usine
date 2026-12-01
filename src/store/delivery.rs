@@ -43,6 +43,9 @@ pub struct DeliveryJob {
     pub pr_number: Option<i64>,
     pub failure: Option<String>,
     pub dispatched: bool,
+    /// The base commit that made a rejected merge recoverable by
+    /// synchronization. Definitive rejections keep this `None`.
+    pub sync_base_sha: Option<String>,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
 }
@@ -163,41 +166,62 @@ pub fn dispatch_delivery_job(connection: &mut Connection, job_id: i64) -> Result
     Ok(job)
 }
 
-/// Record that a blocked merge needs synchronization of one exact pair.
+/// Settle a merge GitHub rejected for synchronization in one durable fact.
 ///
-/// A repeated rejection of the same `(candidate_sha, base_sha)` request stays
-/// one row, so a merge that GitHub keeps rejecting cannot start a new
-/// synchronization on every poll.
-pub fn record_sync_request(
+/// The rejected job, its cleared dispatch marker, and the exact candidate/base
+/// pair commit atomically. A restart can therefore never read the job as a
+/// definitive rejection and fail the Task before the pair that makes it
+/// recoverable is visible.
+pub fn settle_merge_sync_request(
     connection: &mut Connection,
-    task_id: i64,
-    candidate_sha: &str,
+    job_id: i64,
+    failure: &str,
     base_sha: &str,
-) -> Result<()> {
-    let created_at_ms = now_ms()?;
-    connection.execute(
-        "INSERT OR IGNORE INTO delivery_sync_requests \
-             (task_id, candidate_sha, base_sha, created_at_ms) \
-         VALUES (?1, ?2, ?3, ?4)",
-        params![task_id, candidate_sha, base_sha, created_at_ms],
-    )?;
-    Ok(())
-}
-
-/// Whether this exact candidate/base pair already has a synchronization.
-pub fn sync_attempt_exists(
-    connection: &Connection,
-    task_id: i64,
-    candidate_sha: &str,
-    base_sha: &str,
-) -> Result<bool> {
-    let exists: i64 = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM code_jobs \
-         WHERE task_id = ?1 AND source_sha = ?2 AND sync_base_sha = ?3)",
-        params![task_id, candidate_sha, base_sha],
-        |row| row.get(0),
-    )?;
-    Ok(exists != 0)
+) -> Result<DeliveryJob> {
+    let finished_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = get_delivery_job(&transaction, job_id)?;
+    if job.kind != DeliveryJobKind::Merge {
+        return Err(Error::internal(format!(
+            "delivery job {job_id} is not a merge job"
+        )));
+    }
+    match job.status {
+        CodeJobStatus::Running | CodeJobStatus::Interrupted => {
+            transaction.execute(
+                "UPDATE delivery_jobs \
+                 SET status = ?1, failure = ?2, finished_at_ms = ?3, dispatched = 0, \
+                     sync_base_sha = ?4 \
+                 WHERE id = ?5 AND status IN (?6, ?7)",
+                params![
+                    CodeJobStatus::Failed.as_str(),
+                    failure,
+                    finished_at_ms,
+                    base_sha,
+                    job_id,
+                    CodeJobStatus::Running.as_str(),
+                    INTERRUPTED
+                ],
+            )?;
+        }
+        CodeJobStatus::Failed | CodeJobStatus::Succeeded => {
+            // A repeated observation of the same rejection converges on the
+            // already recorded recoverable pair instead of failing the Task.
+            transaction.execute(
+                "UPDATE delivery_jobs SET dispatched = 0, sync_base_sha = ?1 \
+                 WHERE id = ?2 AND sync_base_sha IS NULL",
+                params![base_sha, job_id],
+            )?;
+        }
+        _ => {
+            return Err(Error::conflict(format!(
+                "delivery job {job_id} has no known merge outcome to settle"
+            )));
+        }
+    }
+    let job = get_delivery_job(&transaction, job_id)?;
+    transaction.commit()?;
+    Ok(job)
 }
 
 /// Clear every dispatched flag for a Task once its merge outcome is verified.
@@ -278,7 +302,7 @@ fn merge_job_is_current_for(
 pub fn uncertain_merge_jobs(connection: &Connection) -> Result<Vec<DeliveryJob>> {
     let mut statement = connection.prepare(
         "SELECT j.id, j.repository_id, j.task_id, j.kind, j.status, j.expected_sha, \
-                j.pr_number, j.failure, j.dispatched, j.created_at_ms, j.finished_at_ms \
+                j.pr_number, j.failure, j.dispatched, j.sync_base_sha, j.created_at_ms, j.finished_at_ms \
          FROM delivery_jobs j \
          WHERE j.kind = ?1 AND j.status IN (?2, ?3) AND j.dispatched = 1 \
            AND NOT EXISTS (SELECT 1 FROM delivery_jobs newer \
@@ -355,7 +379,7 @@ pub fn get_delivery_job(connection: &Connection, id: i64) -> Result<DeliveryJob>
     let stored = connection
         .query_row(
             "SELECT id, repository_id, task_id, kind, status, expected_sha, pr_number, failure, \
-                    dispatched, created_at_ms, finished_at_ms \
+                    dispatched, sync_base_sha, created_at_ms, finished_at_ms \
              FROM delivery_jobs WHERE id = ?1",
             [id],
             delivery_job_row,
@@ -439,10 +463,11 @@ pub fn failed_merge_jobs_awaiting_task_settlement(
 ) -> Result<Vec<DeliveryJob>> {
     let mut statement = connection.prepare(
         "SELECT j.id, j.repository_id, j.task_id, j.kind, j.status, j.expected_sha, \
-                j.pr_number, j.failure, j.dispatched, j.created_at_ms, j.finished_at_ms \
+                j.pr_number, j.failure, j.dispatched, j.sync_base_sha, j.created_at_ms, j.finished_at_ms \
          FROM delivery_jobs j \
          JOIN tasks t ON t.id = j.task_id \
          WHERE j.kind = ?1 AND j.status = ?2 \
+           AND j.sync_base_sha IS NULL \
            AND t.status IN (?3, ?4) AND t.delivery_pending = 1 \
          ORDER BY j.id",
     )?;
@@ -501,7 +526,7 @@ pub fn mark_running_delivery_jobs_interrupted(
     )?;
     let mut statement = transaction.prepare(
         "SELECT id, repository_id, task_id, kind, status, expected_sha, pr_number, failure, \
-                dispatched, created_at_ms, finished_at_ms \
+                dispatched, sync_base_sha, created_at_ms, finished_at_ms \
          FROM delivery_jobs WHERE status = ?1 ORDER BY id",
     )?;
     let jobs = statement
@@ -723,6 +748,7 @@ struct StoredDeliveryJob {
     pr_number: Option<i64>,
     failure: Option<String>,
     dispatched: bool,
+    sync_base_sha: Option<String>,
     created_at_ms: i64,
     finished_at_ms: Option<i64>,
 }
@@ -739,6 +765,7 @@ impl StoredDeliveryJob {
             pr_number: self.pr_number,
             failure: self.failure,
             dispatched: self.dispatched,
+            sync_base_sha: self.sync_base_sha,
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at_ms,
         })
@@ -756,8 +783,9 @@ fn delivery_job_row(row: &Row<'_>) -> rusqlite::Result<StoredDeliveryJob> {
         pr_number: row.get(6)?,
         failure: row.get(7)?,
         dispatched: row.get(8)?,
-        created_at_ms: row.get(9)?,
-        finished_at_ms: row.get(10)?,
+        sync_base_sha: row.get(9)?,
+        created_at_ms: row.get(10)?,
+        finished_at_ms: row.get(11)?,
     })
 }
 
@@ -920,6 +948,73 @@ mod tests {
                 .expect("job")
                 .dispatched
         );
+    }
+
+    #[test]
+    fn a_sync_blocked_merge_survives_restart_without_failing_the_task() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        let task = get_task(&connection, task_id).expect("task");
+        let job = start_delivery_job(
+            &mut connection,
+            task.repository_id,
+            task.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(12),
+        )
+        .expect("merge job");
+        dispatch_delivery_job(&mut connection, job.id).expect("dispatch");
+        let job =
+            settle_merge_sync_request(&mut connection, job.id, "Base branch was modified", STALE)
+                .expect("recoverable rejection");
+
+        assert_eq!(job.status, CodeJobStatus::Failed);
+        assert!(!job.dispatched);
+        assert_eq!(job.sync_base_sha.as_deref(), Some(STALE));
+        assert!(
+            failed_merge_jobs_awaiting_task_settlement(&connection)
+                .expect("restart candidates")
+                .is_empty(),
+            "a recoverable rejection must not be replayed as a definitive failure"
+        );
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+        let snapshot = load_delivery_task(&connection, task).expect("snapshot");
+        assert!(snapshot.sync_requested(CANDIDATE, STALE));
+    }
+
+    #[test]
+    fn a_definitive_merge_rejection_still_settles_the_task_on_restart() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        let task = get_task(&connection, task_id).expect("task");
+        let job = start_delivery_job(
+            &mut connection,
+            task.repository_id,
+            task.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(12),
+        )
+        .expect("merge job");
+        dispatch_delivery_job(&mut connection, job.id).expect("dispatch");
+        finish_delivery_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Failed,
+            Some("branch protection rejected the merge"),
+        )
+        .expect("definitive rejection");
+
+        let awaiting =
+            failed_merge_jobs_awaiting_task_settlement(&connection).expect("restart candidates");
+        assert_eq!(awaiting.len(), 1);
+        assert_eq!(awaiting[0].id, job.id);
+        assert!(awaiting[0].sync_base_sha.is_none());
     }
 
     #[test]
