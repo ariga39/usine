@@ -168,21 +168,111 @@ pub fn clear_task_dispatches(connection: &mut Connection, task_id: i64) -> Resul
     Ok(())
 }
 
-/// Whether this Task has a dispatched merge whose outcome is still unknown.
+/// Whether this Task has a dispatched merge that has not settled its Task.
+///
+/// A successful response stays dispatched until the Task records that merge,
+/// so a restart between those facts cannot dispatch the same merge again.
 pub fn delivery_merge_dispatched(connection: &Connection, task_id: i64) -> Result<bool> {
     let dispatched: i64 = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM delivery_jobs \
          WHERE task_id = ?1 AND kind = ?2 AND dispatched = 1 \
-           AND status IN (?3, ?4))",
+           AND status IN (?3, ?4, ?5))",
         params![
             task_id,
             DeliveryJobKind::Merge.as_str(),
             CodeJobStatus::Running.as_str(),
-            INTERRUPTED
+            INTERRUPTED,
+            CodeJobStatus::Succeeded.as_str()
         ],
         |row| row.get(0),
     )?;
     Ok(dispatched != 0)
+}
+
+/// Whether a merge job still describes the Task's current delivery attempt.
+///
+/// A Task can outlive the candidate or pull request named by an older merge
+/// job, especially on a database upgraded from a partial settlement. Only the
+/// newest merge job for the current candidate may settle the Task; an older
+/// job can release its own dispatch without speaking for the current work.
+pub(crate) fn merge_job_is_current(connection: &Connection, job: &DeliveryJob) -> Result<bool> {
+    let task = get_task(connection, job.task_id)?;
+    merge_job_is_current_for(connection, job, &task)
+}
+
+fn merge_job_is_current_for(
+    connection: &Connection,
+    job: &DeliveryJob,
+    task: &Task,
+) -> Result<bool> {
+    if job.expected_sha != task.candidate_sha.as_deref().unwrap_or_default() {
+        return Ok(false);
+    }
+    if let (Some(job_pr), Some(task_pr)) = (job.pr_number, task.pr_number) {
+        if job_pr != task_pr {
+            return Ok(false);
+        }
+    }
+    let newer: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_jobs \
+         WHERE task_id = ?1 AND kind = ?2 AND id > ?3 AND expected_sha = ?4 \
+           AND (?5 IS NULL OR pr_number IS NULL OR pr_number = ?5))",
+        params![
+            job.task_id,
+            DeliveryJobKind::Merge.as_str(),
+            job.id,
+            job.expected_sha,
+            job.pr_number
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(newer == 0)
+}
+
+/// Dispatched merge jobs that still need their GitHub outcome observed.
+///
+/// Only the newest merge job for each Task can speak for its current delivery
+/// attempt. An older interrupted job stays untouched instead of being mistaken
+/// for a newer candidate's merge.
+pub fn uncertain_merge_jobs(connection: &Connection) -> Result<Vec<DeliveryJob>> {
+    let mut statement = connection.prepare(
+        "SELECT j.id, j.repository_id, j.task_id, j.kind, j.status, j.expected_sha, \
+                j.pr_number, j.failure, j.dispatched, j.created_at_ms, j.finished_at_ms \
+         FROM delivery_jobs j \
+         WHERE j.kind = ?1 AND j.status IN (?2, ?3) AND j.dispatched = 1 \
+           AND NOT EXISTS (SELECT 1 FROM delivery_jobs newer \
+                           WHERE newer.task_id = j.task_id AND newer.kind = j.kind \
+                             AND newer.id > j.id \
+                             AND newer.expected_sha = j.expected_sha \
+                             AND (j.pr_number IS NULL OR newer.pr_number IS NULL \
+                                  OR newer.pr_number = j.pr_number) \
+                             AND newer.status IN (?4, ?5, ?6)) \
+         ORDER BY j.id",
+    )?;
+    let jobs = statement
+        .query_map(
+            params![
+                DeliveryJobKind::Merge.as_str(),
+                INTERRUPTED,
+                CodeJobStatus::Succeeded.as_str(),
+                CodeJobStatus::Running.as_str(),
+                INTERRUPTED,
+                CodeJobStatus::Succeeded.as_str()
+            ],
+            delivery_job_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    jobs.into_iter().map(StoredDeliveryJob::into_job).collect()
+}
+
+/// Release one merge job's dispatch marker without changing its Task.
+pub fn clear_delivery_job_dispatch(connection: &mut Connection, job_id: i64) -> Result<()> {
+    connection.execute(
+        "UPDATE delivery_jobs SET dispatched = 0 WHERE id = ?1",
+        [job_id],
+    )?;
+    Ok(())
 }
 
 pub fn finish_delivery_job(
@@ -248,6 +338,8 @@ pub fn settle_merge_failure(connection: &mut Connection, job_id: i64, failure: &
             "delivery job {job_id} is not a merge job"
         )));
     }
+    let task = get_task(&transaction, job.task_id)?;
+    let current = merge_job_is_current_for(&transaction, &job, &task)?;
     match job.status {
         CodeJobStatus::Running | CodeJobStatus::Interrupted => {
             transaction.execute(
@@ -277,17 +369,19 @@ pub fn settle_merge_failure(connection: &mut Connection, job_id: i64, failure: &
             )));
         }
     }
-    transaction.execute(
-        "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
-         WHERE id = ?3 AND status IN (?4, ?5) AND delivery_pending = 1",
-        params![
-            TaskStatus::Failed.as_str(),
-            failure,
-            job.task_id,
-            TaskStatus::Checked.as_str(),
-            TaskStatus::AwaitingDecision.as_str()
-        ],
-    )?;
+    if current {
+        transaction.execute(
+            "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
+             WHERE id = ?3 AND status IN (?4, ?5) AND delivery_pending = 1",
+            params![
+                TaskStatus::Failed.as_str(),
+                failure,
+                job.task_id,
+                TaskStatus::Checked.as_str(),
+                TaskStatus::AwaitingDecision.as_str()
+            ],
+        )?;
+    }
     transaction.commit()?;
     Ok(())
 }
@@ -738,6 +832,110 @@ mod tests {
             get_task(&connection, first.id).expect("first task").status,
             super::TaskStatus::Checked
         );
+    }
+
+    #[test]
+    fn stale_merge_failure_does_not_fail_a_newer_candidate() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        let task = get_task(&connection, task_id).expect("task");
+        let old = start_delivery_job(
+            &mut connection,
+            task.repository_id,
+            task.id,
+            DeliveryJobKind::Merge,
+            STALE,
+            Some(11),
+        )
+        .expect("old merge job");
+        dispatch_delivery_job(&mut connection, old.id).expect("dispatch");
+        finish_delivery_job(
+            &mut connection,
+            old.id,
+            CodeJobStatus::Failed,
+            Some("older merge rejected"),
+        )
+        .expect("older rejection");
+
+        settle_merge_failure(&mut connection, old.id, "older merge rejected")
+            .expect("retire older job");
+
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(
+            task.status,
+            TaskStatus::Checked,
+            "an older candidate's rejection cannot fail the current candidate"
+        );
+        assert!(task.delivery_pending);
+        assert!(
+            !get_delivery_job(&connection, old.id)
+                .expect("job")
+                .dispatched
+        );
+    }
+
+    #[test]
+    fn stale_merge_failure_does_not_settle_a_newer_interrupted_dispatch() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        let task = get_task(&connection, task_id).expect("task");
+        let old = start_delivery_job(
+            &mut connection,
+            task.repository_id,
+            task.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(12),
+        )
+        .expect("old merge job");
+        dispatch_delivery_job(&mut connection, old.id).expect("dispatch old");
+        finish_delivery_job(
+            &mut connection,
+            old.id,
+            CodeJobStatus::Failed,
+            Some("older merge rejected"),
+        )
+        .expect("older rejection");
+        let newer = start_delivery_job(
+            &mut connection,
+            task.repository_id,
+            task.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(12),
+        )
+        .expect("newer merge job");
+        dispatch_delivery_job(&mut connection, newer.id).expect("dispatch newer");
+
+        settle_merge_failure(&mut connection, old.id, "older merge rejected")
+            .expect("retire older job");
+
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(
+            task.status,
+            TaskStatus::Checked,
+            "an older job cannot settle a Task with a newer dispatched merge"
+        );
+        assert!(task.delivery_pending);
+        assert!(
+            !get_delivery_job(&connection, old.id)
+                .expect("old")
+                .dispatched
+        );
+        assert!(
+            get_delivery_job(&connection, newer.id)
+                .expect("newer")
+                .dispatched,
+            "the newer pending dispatch still owns the outcome"
+        );
+
+        settle_merge_failure(&mut connection, newer.id, "newer merge rejected")
+            .expect("settle newer job");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(!task.delivery_pending);
     }
 
     #[test]

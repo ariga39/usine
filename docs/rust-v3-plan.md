@@ -130,7 +130,7 @@ An operator can configure or update a repository's GitHub delivery settings (`ow
 #### Acceptance evidence
 
 1. Remote CI passes.
-2. Automated tests cover: missing trust, bystander exclusion, stale-SHA reviews, `PENDING` → submitted review updates, `COMMENTED` failing to shadow `CHANGES_REQUESTED`, remote head divergence, base-branch mismatch, multi-page GitHub responses, non-fast-forward push rejection, PR reuse on retry, `APPROVED` without merge authority (`reviewed_pr`), and `APPROVED` with authority + passing CI (`MergeJob` with expected SHA).
+2. Automated tests cover: missing trust, bystander exclusion, stale-SHA reviews, `PENDING` → submitted review updates, `COMMENTED` failing to shadow `CHANGES_REQUESTED`, remote head divergence, base-branch mismatch, multi-page GitHub responses, malformed pagination links failing closed, uncertain merge observation and restart recovery without a repeated merge, non-fast-forward push rejection, PR reuse on retry, `APPROVED` without merge authority (`reviewed_pr`), and `APPROVED` with authority + passing CI (`MergeJob` with expected SHA).
 
 ---
 

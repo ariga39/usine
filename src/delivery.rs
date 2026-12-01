@@ -542,6 +542,13 @@ impl DeliveryRuntime {
             self.engine
                 .with(|connection| store::settle_merge_failure(connection, job_id, &failure))?;
             Err(Error::conflict(failure))
+        } else if pull.head_sha != expected_sha {
+            let failure = format!(
+                "pull request #{pr_number} head moved away from the dispatched merge commit"
+            );
+            self.engine
+                .with(|connection| store::settle_merge_failure(connection, job_id, &failure))?;
+            Err(Error::conflict(failure))
         } else {
             self.engine.with(|connection| {
                 store::finish_delivery_job(
@@ -692,15 +699,20 @@ impl DeliveryRuntime {
     }
 
     /// Resolve interrupted MergeJobs whose GitHub outcome was never observed.
+    ///
+    /// A sync GitHub merge has no request identifier, so an open pull request
+    /// at the dispatched head is not evidence that the request will never
+    /// land. It keeps the repository claim until an observation supplies a
+    /// final outcome or proves the guarded head can no longer merge. The same
+    /// observation resumes on every restart and never repeats a merge.
     pub async fn recover_interrupted_jobs(&self) -> Result<()> {
-        let jobs = self
-            .engine
+        self.engine
             .with(store::mark_running_delivery_jobs_interrupted)?;
         self.engine
             .with(store::mark_running_notify_jobs_interrupted)?;
         // A previous daemon may have settled a known merge rejection but
-        // crashed before failing its Task. That rejection is already durable,
-        // so release the repository without another GitHub observation.
+        // crashed before failing its Task. Only a rejection for the current
+        // candidate can settle the Task; an older job retires by itself.
         let failures = self
             .engine
             .with(|connection| store::failed_merge_jobs_awaiting_task_settlement(connection))?;
@@ -712,81 +724,129 @@ impl DeliveryRuntime {
             self.engine
                 .with(|connection| store::settle_merge_failure(connection, job.id, failure))?;
         }
+        self.observe_uncertain_merges(true).await
+    }
+
+    /// Observe every dispatched merge whose response was never received.
+    ///
+    /// `settle_observed_merges` is false during ordinary polling so an exact
+    /// merge still reaches `ConfirmMerged` through the normal observation
+    /// path. Definite failures or inapplicable heads are settled either way.
+    async fn observe_uncertain_merges(&self, settle_observed_merges: bool) -> Result<()> {
         let Some(client) = self.client.as_ref() else {
             return Ok(());
         };
+        let jobs = self
+            .engine
+            .with(|connection| store::uncertain_merge_jobs(connection))?;
         for job in jobs {
-            if job.kind != DeliveryJobKind::Merge
-                || !job.dispatched
-                || job.status != CodeJobStatus::Interrupted
-            {
-                continue;
-            }
-            let task = match self
-                .engine
-                .with(|connection| store::get_task(connection, job.task_id))
-            {
-                Ok(task) => task,
-                Err(_) => continue,
-            };
-            if task.status == TaskStatus::Merged {
-                self.engine.with(|connection| {
-                    store::settle_interrupted_merge(
-                        connection,
-                        job.id,
-                        CodeJobStatus::Succeeded,
-                        None,
-                    )
-                })?;
-                self.engine
-                    .with(|connection| store::clear_task_dispatches(connection, task.id))?;
-                continue;
-            }
-            if !matches!(
-                task.status,
-                TaskStatus::Checked | TaskStatus::AwaitingDecision | TaskStatus::Cancelled
-            ) {
-                continue;
-            }
-            let Some(settings) = task.delivery.clone() else {
-                continue;
-            };
-            let Some(pr_number) = job.pr_number else {
-                continue;
-            };
-            let Some(branch) = task.branch.as_deref() else {
-                continue;
-            };
-            let pull = match client
-                .get_pull_request(&settings.owner, &settings.name, pr_number)
+            if let Err(error) = self
+                .resolve_uncertain_merge(client, &job, settle_observed_merges)
                 .await
             {
-                Ok(pull) => pull,
-                Err(error) => {
-                    eprintln!(
-                        "usine: merge outcome for task {} remains unknown: {error}",
-                        task.id
-                    );
-                    continue;
+                eprintln!(
+                    "usine: merge outcome for task {} remains unknown: {error}",
+                    job.task_id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn resolve_uncertain_merge(
+        &self,
+        client: &GitHubClient,
+        job: &crate::store::DeliveryJob,
+        settle_observed_merges: bool,
+    ) -> Result<()> {
+        let task = self
+            .engine
+            .with(|connection| store::get_task(connection, job.task_id))?;
+        let current = self
+            .engine
+            .with(|connection| store::merge_job_is_current(connection, job))?;
+        if task.status == TaskStatus::Merged {
+            if current {
+                if job.status == CodeJobStatus::Interrupted {
+                    self.engine.with(|connection| {
+                        store::settle_interrupted_merge(
+                            connection,
+                            job.id,
+                            CodeJobStatus::Succeeded,
+                            None,
+                        )
+                    })?;
                 }
-            };
+                self.engine
+                    .with(|connection| store::clear_task_dispatches(connection, task.id))?;
+            } else if job.status == CodeJobStatus::Succeeded {
+                self.engine
+                    .with(|connection| store::clear_delivery_job_dispatch(connection, job.id))?;
+            } else {
+                let failure = format!(
+                    "merge job {} was superseded by a newer Task outcome",
+                    job.id
+                );
+                self.engine
+                    .with(|connection| store::settle_merge_failure(connection, job.id, &failure))?;
+            }
+            return Ok(());
+        }
+        if !matches!(
+            task.status,
+            TaskStatus::Checked
+                | TaskStatus::AwaitingDecision
+                | TaskStatus::Cancelled
+                | TaskStatus::ReviewedPr
+        ) {
+            return Ok(());
+        }
+        let Some(settings) = task.delivery.clone() else {
+            return Ok(());
+        };
+        let Some(pr_number) = job.pr_number else {
+            return Ok(());
+        };
+        let Some(branch) = task.branch.as_deref() else {
+            return Ok(());
+        };
+        let pull = client
+            .get_pull_request(&settings.owner, &settings.name, pr_number)
+            .await?;
+        if task.pr_number.is_none() || task.pr_number == Some(pr_number) {
             self.record_pull_request(task.id, pull.clone())?;
+        }
+        if current {
             if pull.merged {
                 match verify_merged_pull(&pull, &job.expected_sha, &settings.base_branch, branch) {
                     Ok(()) => {
-                        let Some(merge_commit_sha) = integrated_merge_commit(&pull) else {
-                            // A later observation may still supply the integrated
-                            // commit. Keep the dispatched merge unresolved.
-                            continue;
-                        };
-                        self.engine.with(|connection| {
-                            store::settle_interrupted_merge(
-                                connection,
-                                job.id,
-                                CodeJobStatus::Succeeded,
-                                None,
+                        if !settle_observed_merges
+                            && matches!(
+                                task.status,
+                                TaskStatus::Checked
+                                    | TaskStatus::AwaitingDecision
+                                    | TaskStatus::ReviewedPr
                             )
-                        })?;
+                        {
+                            // The ordinary observation path records this exact
+                            // merge and requests ConfirmMerged itself.
+                            return Ok(());
+                        }
+                        let Some(merge_commit_sha) = integrated_merge_commit(&pull) else {
+                            // A later observation may still supply the
+                            // integrated commit. Keep the dispatch unresolved.
+                            return Ok(());
+                        };
+                        if job.status == CodeJobStatus::Interrupted {
+                            self.engine.with(|connection| {
+                                store::settle_interrupted_merge(
+                                    connection,
+                                    job.id,
+                                    CodeJobStatus::Succeeded,
+                                    None,
+                                )
+                            })?;
+                        }
                         self.engine.with(|connection| {
                             store::mark_task_merged(connection, task.id, Some(merge_commit_sha))
                         })?;
@@ -795,22 +855,64 @@ impl DeliveryRuntime {
                     }
                     Err(error) => {
                         let failure = truncate(error.to_string());
-                        self.engine.with(|connection| {
-                            store::settle_merge_failure(connection, job.id, &failure)
-                        })?;
+                        self.settle_merge_observation_failure(job, &failure)?;
                     }
                 }
             } else if pull.state == "closed" {
                 let failure =
                     format!("pull request #{pr_number} closed without the expected merge");
-                self.engine
-                    .with(|connection| store::settle_merge_failure(connection, job.id, &failure))?;
-            } else {
-                // A dispatched merge with an open PR may still merge; keep the
-                // dispatch so cancellation and another merge remain blocked.
+                self.settle_merge_observation_failure(job, &failure)?;
+            } else if pull.head_sha != job.expected_sha {
+                // GitHub merges with the supplied expected head. Once the pull
+                // request head moved, the outstanding request cannot apply and
+                // no later merge can target that guarded commit.
+                let failure = format!(
+                    "pull request #{pr_number} head moved away from the dispatched merge commit"
+                );
+                self.settle_merge_observation_failure(job, &failure)?;
             }
+            // An open pull request at the dispatched head may still merge.
+            // Keep the claim and never repeat the merge on this uncertainty.
+        } else if job.status == CodeJobStatus::Succeeded {
+            // The successful response is already durable; only its Task
+            // settlement was lost by the restart. It belongs to an older
+            // attempt, so release its dispatch without speaking for the Task.
+            self.engine
+                .with(|connection| store::clear_delivery_job_dispatch(connection, job.id))?;
+        } else if pull.merged
+            && verify_merged_pull(&pull, &job.expected_sha, &settings.base_branch, branch).is_ok()
+        {
+            self.engine.with(|connection| {
+                store::settle_interrupted_merge(connection, job.id, CodeJobStatus::Succeeded, None)
+            })?;
+            self.engine
+                .with(|connection| store::clear_delivery_job_dispatch(connection, job.id))?;
+        } else if pull.state == "closed" || pull.head_sha != job.expected_sha {
+            let failure = format!("merge job {} for an older candidate was superseded", job.id);
+            self.engine
+                .with(|connection| store::settle_merge_failure(connection, job.id, &failure))?;
         }
         Ok(())
+    }
+
+    /// Record a merge observation that cannot complete the current Task.
+    ///
+    /// A successful response is already terminal evidence for its own job, so
+    /// only the Task and its dispatch need to fail closed.
+    fn settle_merge_observation_failure(
+        &self,
+        job: &crate::store::DeliveryJob,
+        failure: &str,
+    ) -> Result<()> {
+        if job.status == CodeJobStatus::Succeeded {
+            self.engine.with(|connection| {
+                store::fail_delivery_task(connection, job.task_id, failure)?;
+                store::clear_task_dispatches(connection, job.task_id)
+            })
+        } else {
+            self.engine
+                .with(|connection| store::settle_merge_failure(connection, job.id, failure))
+        }
     }
 
     /// Poll every Task with an observed open pull request.
@@ -818,6 +920,9 @@ impl DeliveryRuntime {
         let Some(client) = self.client.as_ref() else {
             return Ok(());
         };
+        if let Err(error) = self.observe_uncertain_merges(false).await {
+            eprintln!("usine: cannot observe dispatched merge outcomes: {error}");
+        }
         let observations = self
             .engine
             .with(|connection| store::delivery_observations(connection))?;
@@ -3104,6 +3209,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ambiguous_merge_releases_its_claim_when_the_guarded_head_moves() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture.merge_5xx.store(true, Ordering::SeqCst);
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("ambiguous merge");
+        assert!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch"),
+            "the ambiguous merge starts out uncertain"
+        );
+
+        let moved = "d".repeat(40);
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["head"]["sha"] = json!(moved);
+        }
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe moved head");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(!task.delivery_pending);
+        assert!(
+            !fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch"),
+            "a head that moved past the guarded commit cannot merge later"
+        );
+        assert_eq!(
+            fixture.merges.lock().expect("merges").len(),
+            1,
+            "recovery must not repeat a merge"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_does_not_apply_an_older_merge_job_to_the_current_candidate() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let older = "d".repeat(40);
+        let job = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::start_delivery_job(
+                    connection,
+                    task.repository_id,
+                    task.id,
+                    crate::store::DeliveryJobKind::Merge,
+                    &older,
+                    Some(1),
+                )
+            })
+            .expect("older merge job");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::dispatch_delivery_job(connection, job.id))
+            .expect("dispatch");
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["state"] = json!("closed");
+            pulls[0]["merged"] = json!(true);
+            pulls[0]["head"]["sha"] = json!(older);
+            pulls[0]["merge_commit_sha"] = json!(older);
+        }
+
+        fixture
+            .runtime
+            .recover_interrupted_jobs()
+            .await
+            .expect("recover older merge");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(
+            task.status,
+            TaskStatus::Checked,
+            "an older candidate's merge cannot settle the current candidate"
+        );
+        assert!(task.delivery_pending);
+        let job = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_delivery_job(connection, job.id))
+            .expect("job");
+        assert_eq!(job.status, CodeJobStatus::Succeeded);
+        assert!(
+            !job.dispatched,
+            "the older job releases its own dispatch without the Task"
+        );
+        assert!(fixture.merges.lock().expect("merges").is_empty());
+    }
+
+    #[tokio::test]
     async fn abandonment_during_pull_request_search_prevents_creation() {
         let fixture = Fixture::new(false).await;
         let control = RunControl::detached();
@@ -3556,6 +3796,191 @@ mod tests {
             .with(|connection| store::mark_task_merged(connection, fixture.task_id, None))
             .expect("actual merge outcome");
         assert_eq!(merged.status, TaskStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn a_successful_merge_response_left_before_task_settlement_recovers_without_another_merge()
+     {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let job = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::start_delivery_job(
+                    connection,
+                    task.repository_id,
+                    task.id,
+                    crate::store::DeliveryJobKind::Merge,
+                    &fixture.candidate,
+                    Some(1),
+                )
+            })
+            .expect("merge job");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::dispatch_delivery_job(connection, job.id))
+            .expect("dispatch");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::finish_delivery_job(connection, job.id, CodeJobStatus::Succeeded, None)
+            })
+            .expect("successful response");
+        let integrated = "e".repeat(40);
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["state"] = json!("closed");
+            pulls[0]["merged"] = json!(true);
+            pulls[0]["merge_commit_sha"] = json!(integrated);
+        }
+        assert!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch"),
+            "a successful response stays dispatched until its Task settles"
+        );
+
+        fixture
+            .runtime
+            .recover_interrupted_jobs()
+            .await
+            .expect("recover successful merge");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+        let merge_commit_sha = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                Ok(connection.query_row(
+                    "SELECT merge_commit_sha FROM pull_requests WHERE task_id = ?1",
+                    [fixture.task_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )?)
+            })
+            .expect("merged pull request fact");
+        assert_eq!(merge_commit_sha.as_deref(), Some(integrated.as_str()));
+        assert!(
+            !fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch")
+        );
+        assert!(
+            fixture.merges.lock().expect("merges").is_empty(),
+            "recovering a successful response must not issue another merge"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordinary_observation_settles_a_successful_merge_without_a_second_merge() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let job = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::start_delivery_job(
+                    connection,
+                    task.repository_id,
+                    task.id,
+                    crate::store::DeliveryJobKind::Merge,
+                    &fixture.candidate,
+                    Some(1),
+                )
+            })
+            .expect("merge job");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::dispatch_delivery_job(connection, job.id))
+            .expect("dispatch");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::finish_delivery_job(connection, job.id, CodeJobStatus::Succeeded, None)
+            })
+            .expect("successful response");
+        let error = fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("a pending successful merge cannot dispatch another merge");
+        assert!(
+            matches!(error, crate::error::Error::Busy(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            fixture.merges.lock().expect("merges").is_empty(),
+            "the durable successful response blocks a second merge"
+        );
+
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["state"] = json!("closed");
+            pulls[0]["merged"] = json!(true);
+            pulls[0]["merge_commit_sha"] = json!(fixture.candidate);
+        }
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe successful merge");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::ConfirmMerged {
+                task_id: fixture.task_id
+            }
+        );
+        fixture
+            .runtime
+            .confirm_merged(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("confirm successful merge");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+        assert!(fixture.merges.lock().expect("merges").is_empty());
     }
 
     #[tokio::test]

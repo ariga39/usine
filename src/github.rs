@@ -378,7 +378,7 @@ impl GitHubClient {
     /// The GitHub token is attached to every request, so a foreign origin in a
     /// `Link` header must be rejected before any request is sent.
     fn authorized_next(&self, headers: &HeaderMap) -> Result<Option<String>> {
-        let Some(next) = next_link(headers) else {
+        let Some(next) = next_link(headers)? else {
             return Ok(None);
         };
         let base = Url::parse(&self.api_url)
@@ -428,10 +428,34 @@ impl GitHubClient {
 }
 
 /// Read the standard `Link` header's `rel="next"` target.
-pub fn next_link(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(LINK)?.to_str().ok()?;
-    let links = parse_link_header::parse_with_rel(value).ok()?;
-    links.get("next").map(|link| link.raw_uri.clone())
+///
+/// GitHub omits the header entirely when the response is complete. A present
+/// but unreadable header is therefore distinct from a last page, and must not
+/// turn a partial listing into an empty continuation. Every header value is
+/// parsed so a malformed value cannot hide a valid pagination target.
+pub fn next_link(headers: &HeaderMap) -> Result<Option<String>> {
+    let mut next = None;
+    for value in headers.get_all(LINK) {
+        let value = value
+            .to_str()
+            .map_err(|_| Error::internal("GitHub returned a Link header that is not valid text"))?;
+        let links = parse_link_header::parse_with_rel(value).map_err(|error| {
+            Error::internal(format!("cannot parse the GitHub Link header: {error}"))
+        })?;
+        let Some(link) = links.get("next") else {
+            continue;
+        };
+        if let Some(existing) = &next {
+            if existing != &link.raw_uri {
+                return Err(Error::internal(
+                    "GitHub returned conflicting pagination next links",
+                ));
+            }
+        } else {
+            next = Some(link.raw_uri.clone());
+        }
+    }
+    Ok(next)
 }
 
 #[derive(Debug, Deserialize)]
@@ -611,6 +635,26 @@ mod tests {
         (StatusCode::OK, headers, Json::<Value>(body))
     }
 
+    async fn malformed_reviews() -> impl IntoResponse {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "link",
+            HeaderValue::from_static("</repos/o/r/pulls/1/reviews?page=2>; rel"),
+        );
+        (
+            StatusCode::OK,
+            headers,
+            Json(json!([{
+                "id": 1,
+                "commit_id": "2222222222222222222222222222222222222222",
+                "state": "APPROVED",
+                "body": "looks complete",
+                "submitted_at": "2026-01-02T03:04:05Z",
+                "user": { "login": "compte-rendu[bot]", "type": "Bot" }
+            }])),
+        )
+    }
+
     #[test]
     fn parses_standard_next_links() {
         let mut headers = HeaderMap::new();
@@ -622,9 +666,43 @@ mod tests {
             .expect("link"),
         );
         assert_eq!(
-            next_link(&headers),
+            next_link(&headers).expect("parsed link"),
             Some("https://api.github.com/a?page=2".to_owned())
         );
+    }
+
+    #[test]
+    fn missing_or_final_link_headers_are_complete() {
+        assert_eq!(next_link(&HeaderMap::new()).expect("missing link"), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "link",
+            HeaderValue::from_str("<https://api.github.com/a?page=1>; rel=\"first\"")
+                .expect("link"),
+        );
+        assert_eq!(
+            next_link(&headers).expect("final page"),
+            None,
+            "a present header without rel=next is a complete final page"
+        );
+    }
+
+    #[test]
+    fn malformed_link_headers_fail_instead_of_ending_the_listing() {
+        for value in [
+            "not a link header",
+            "<https://api.github.com/a?page=2>; rel",
+            "<>; rel=\"next\"",
+            "",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("link", HeaderValue::from_str(value).expect("link"));
+            assert!(
+                next_link(&headers).is_err(),
+                "{value:?} must not be treated as a completed listing"
+            );
+        }
     }
 
     #[test]
@@ -649,6 +727,28 @@ mod tests {
             client.authorized_next(&headers).expect("same origin"),
             Some("https://api.github.com/reviews?page=2".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_pagination_link_fails_instead_of_ending_the_listing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let base = format!("http://{address}");
+        let router = Router::new().route("/repos/o/r/pulls/1/reviews", get(malformed_reviews));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("stub server");
+        });
+
+        let client = GitHubClient::new(base, "test-token".to_owned()).expect("client");
+        let error = client
+            .list_reviews("o", "r", 1)
+            .await
+            .expect_err("a partial review listing must not look complete");
+        assert!(
+            error.to_string().contains("Link header"),
+            "unexpected error: {error}"
+        );
+        server.abort();
     }
 
     #[tokio::test]

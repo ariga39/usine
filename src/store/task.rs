@@ -343,12 +343,13 @@ pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
     let merge_dispatched: i64 = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM delivery_jobs \
          WHERE task_id = ?1 AND kind = ?2 AND dispatched = 1 \
-           AND status IN (?3, ?4))",
+           AND status IN (?3, ?4, ?5))",
         params![
             id,
             DeliveryJobKind::Merge.as_str(),
             CodeJobStatus::Running.as_str(),
-            INTERRUPTED
+            INTERRUPTED,
+            CodeJobStatus::Succeeded.as_str()
         ],
         |row| row.get(0),
     )?;
