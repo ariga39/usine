@@ -128,28 +128,66 @@ impl Engine {
                     continue;
                 }
             };
-            let mut cleaned = true;
-            for job in &pending {
-                for name in [&job.implementer_vm, &job.verifier_vm] {
-                    if name.is_empty() {
-                        continue;
-                    }
-                    if let Err(error) = sandbox::remove(&self.msb, name).await {
-                        cleaned = false;
-                        eprintln!(
-                            "usine: cannot remove pending CodeJob {} VM {name}: {error}",
-                            job.id
-                        );
-                    }
-                }
-            }
-            if cleaned {
+            let failures = self.remove_recorded_vms(&pending).await;
+            if failures.is_empty() {
                 for job in pending {
                     self.with(|connection| store::clear_cleanup_pending(connection, job.id))?;
+                }
+            } else {
+                for failure in failures {
+                    eprintln!("usine: {failure}");
                 }
             }
         }
         Ok(())
+    }
+
+    /// Retry exact VM removal for a repository blocked by local pending cleanup.
+    ///
+    /// The repository lock keeps this retry from racing a live CodeJob. Pending
+    /// records are cleared only after every recorded VM is confirmed absent.
+    pub async fn retry_pending_cleanup(&self, repository_id: i64) -> Result<Vec<CodeJob>> {
+        let repository =
+            self.with(|connection| store::get_repository(connection, repository_id))?;
+        let pending =
+            self.with(|connection| store::pending_cleanup_jobs(connection, repository_id))?;
+        if pending.is_empty() {
+            return Ok(pending);
+        }
+        let _repository_lock = git::lock_repository(&repository.common_dir)?;
+        let pending =
+            self.with(|connection| store::pending_cleanup_jobs(connection, repository_id))?;
+        let pending_refs = pending.iter().collect::<Vec<_>>();
+        let failures = self.remove_recorded_vms(&pending_refs).await;
+        if !failures.is_empty() {
+            return Err(Error::internal(failures.join("; ")));
+        }
+        for job in &pending {
+            self.with(|connection| store::clear_cleanup_pending(connection, job.id))?;
+        }
+        let mut recovered = Vec::with_capacity(pending.len());
+        for job in &pending {
+            recovered.push(self.with(|connection| store::get_code_job(connection, job.id))?);
+        }
+        Ok(recovered)
+    }
+
+    async fn remove_recorded_vms(&self, jobs: &[&CodeJob]) -> Vec<String> {
+        let mut failures = Vec::new();
+        for job in jobs {
+            for name in [&job.implementer_vm, &job.verifier_vm] {
+                if name.is_empty() {
+                    continue;
+                }
+                if let Err(error) = sandbox::remove(&self.msb, name).await {
+                    failures.push(format!(
+                        "cannot remove pending CodeJob {} VM {name}: {error}",
+                        job.id
+                    ));
+                }
+            }
+        }
+        failures
     }
 
     /// Validate every pre-flight fact without creating a VM or CodeJob.

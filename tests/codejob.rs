@@ -2657,6 +2657,101 @@ fn cleanup_failure_halts_subsequent_runs_on_the_repository() {
 }
 
 #[test]
+fn operator_retries_pending_cleanup_after_failures_and_resumes_blocked_work() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold_cleanup_fails");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", 60);
+    let first = admit(&state, repository_id, &base_sha, &["first"]);
+    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+
+    let first_id = first["id"].as_i64().expect("task id").to_string();
+    assert_eq!(
+        run_json(&state, &["task", "cancel", &first_id])["status"],
+        "cancelled"
+    );
+    let owner_job = job_get(&state, &json!({ "id": 1 }));
+    assert_eq!(owner_job["status"], "cancelled", "{owner_job}");
+    assert_eq!(owner_job["cleanup_pending"], true, "{owner_job}");
+    let owner_vms = ["implementer_vm", "verifier_vm"]
+        .iter()
+        .filter_map(|field| owner_job[*field].as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+
+    let blocked = admit(&state, repository_id, &base_sha, &["blocked"]);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(task_get(&state, &blocked)["status"], "admitted");
+
+    let lock_path = repository_path.join(".git").join("usine-codejob.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("repository lock");
+    FileExt::try_lock_exclusive(&lock).expect("hold repository lock");
+    let repository_id_text = repository_id.to_string();
+    let conflict = failure(&state, &["repository", "cleanup", &repository_id_text]);
+    assert!(
+        conflict.contains("already has an active CodeJob"),
+        "{conflict}"
+    );
+    assert_eq!(
+        job_get(&state, &json!({ "id": 1 }))["cleanup_pending"],
+        true,
+        "cleanup must not clear pending state without the repository lock"
+    );
+    drop(lock);
+
+    let removal_failure = failure(&state, &["repository", "cleanup", &repository_id_text]);
+    assert!(
+        removal_failure.contains("cannot remove pending CodeJob 1 VM"),
+        "{removal_failure}"
+    );
+    assert_eq!(
+        job_get(&state, &json!({ "id": 1 }))["cleanup_pending"],
+        true,
+        "a failed retry must keep the repository blocked"
+    );
+
+    fake.scenario("commit");
+    let calls_before_retry = fake.calls();
+    let recovered = run_json(&state, &["repository", "cleanup", &repository_id_text]);
+    let recovered_jobs = recovered.as_array().expect("recovered jobs");
+    assert_eq!(recovered_jobs.len(), 1, "{recovered}");
+    assert_eq!(recovered_jobs[0]["id"], 1);
+    assert_eq!(recovered_jobs[0]["cleanup_pending"], false);
+    let retry_removals = fake
+        .calls()
+        .into_iter()
+        .skip(calls_before_retry.len())
+        .filter(|call| call.starts_with("rm "))
+        .collect::<Vec<_>>();
+    for vm in &owner_vms {
+        assert!(
+            retry_removals.contains(&format!("rm {vm}")),
+            "the retry must remove the exact recorded VM {vm}: {retry_removals:?}"
+        );
+    }
+
+    let blocked = wait_for_task_status(&state, &blocked, "checked", Duration::from_secs(10));
+    assert_eq!(blocked["status"], "checked");
+    assert_eq!(job_get(&state, &json!({ "id": 2 }))["status"], "succeeded");
+    daemon.stop();
+}
+
+#[test]
 fn graceful_shutdown_interrupts_active_work_and_resumes_after_restart() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());

@@ -64,6 +64,13 @@ pub enum RepositoryCommand {
         /// Durable repository identifier.
         repository_id: i64,
     },
+    /// Retry removal of VMs recorded by this repository's pending CodeJobs.
+    ///
+    /// Clears the cleanup block only after every recorded VM is confirmed absent.
+    Cleanup {
+        /// Durable repository identifier.
+        repository_id: i64,
+    },
     /// Update selected repository settings, leaving omitted fields untouched.
     Update {
         /// Durable repository identifier.
@@ -485,6 +492,11 @@ async fn execute(cli: &Cli) -> Result<()> {
             RepositoryCommand::Get { repository_id } => {
                 (Method::GET, format!("/repositories/{repository_id}"), None)
             }
+            RepositoryCommand::Cleanup { repository_id } => (
+                Method::POST,
+                format!("/repositories/{repository_id}/cleanup"),
+                None,
+            ),
             RepositoryCommand::Update {
                 repository_id,
                 image,
