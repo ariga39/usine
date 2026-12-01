@@ -71,21 +71,36 @@ pub enum RepositoryCommand {
         /// Microsandbox image that runs the implementer and verifier.
         #[arg(long)]
         image: Option<String>,
+        /// Clear the configured microsandbox image.
+        #[arg(long)]
+        clear_image: bool,
         /// Maximum duration of each microVM, in seconds.
         #[arg(long)]
         max_duration_seconds: Option<u64>,
+        /// Clear the configured maximum microVM duration.
+        #[arg(long)]
+        clear_max_duration_seconds: bool,
         /// Command that must pass before acceptance checks run.
         #[arg(long)]
         project_check: Option<String>,
         /// Timeout for the project check, in seconds.
         #[arg(long)]
         project_check_timeout_seconds: Option<u64>,
+        /// Clear the configured project check.
+        #[arg(long)]
+        clear_project_check: bool,
         /// Commit author name used by automatic implementation and repair.
         #[arg(long)]
         author_name: Option<String>,
+        /// Clear the configured commit author name.
+        #[arg(long)]
+        clear_author_name: bool,
         /// Commit author email used by automatic implementation and repair.
         #[arg(long)]
         author_email: Option<String>,
+        /// Clear the configured commit author email.
+        #[arg(long)]
+        clear_author_email: bool,
         /// Implementer executable overriding OpenCode.
         #[arg(long)]
         implementer_command: Option<String>,
@@ -103,15 +118,27 @@ pub enum RepositoryCommand {
         /// GitHub repository owner or organization.
         #[arg(long)]
         owner: Option<String>,
+        /// Clear the configured GitHub repository owner.
+        #[arg(long)]
+        clear_owner: bool,
         /// GitHub repository name.
         #[arg(long)]
         name: Option<String>,
+        /// Clear the configured GitHub repository name.
+        #[arg(long)]
+        clear_name: bool,
         /// Registered pull request base branch.
         #[arg(long)]
         base_branch: Option<String>,
+        /// Clear the configured pull request base branch.
+        #[arg(long)]
+        clear_base_branch: bool,
         /// Integration method Usine uses when it merges an approved pull request.
         #[arg(long, value_enum)]
         merge_method: Option<MergeMethodArgument>,
+        /// Clear the configured merge method and use the default.
+        #[arg(long)]
+        clear_merge_method: bool,
         /// Exact GitHub REST reviewer login, including any [bot] suffix;
         /// repeat for several reviewers.
         #[arg(long = "trusted-reviewer", value_name = "LOGIN")]
@@ -140,21 +167,36 @@ pub enum RepositoryCommand {
         /// Microsandbox image that runs the implementer and verifier.
         #[arg(long)]
         image: Option<String>,
+        /// Clear the configured microsandbox image.
+        #[arg(long)]
+        clear_image: bool,
         /// Command that must pass before acceptance checks run.
         #[arg(long)]
         project_check: Option<String>,
         /// Timeout for the project check, in seconds.
         #[arg(long)]
         project_check_timeout_seconds: Option<u64>,
+        /// Clear the configured project check.
+        #[arg(long)]
+        clear_project_check: bool,
         /// Maximum duration of each microVM, in seconds.
         #[arg(long)]
         max_duration_seconds: Option<u64>,
+        /// Clear the configured maximum microVM duration.
+        #[arg(long)]
+        clear_max_duration_seconds: bool,
         /// Commit author name used by automatic implementation and repair.
         #[arg(long)]
         author_name: Option<String>,
+        /// Clear the configured commit author name.
+        #[arg(long)]
+        clear_author_name: bool,
         /// Commit author email used by automatic implementation and repair.
         #[arg(long)]
         author_email: Option<String>,
+        /// Clear the configured commit author email.
+        #[arg(long)]
+        clear_author_email: bool,
         /// Implementer executable overriding OpenCode.
         #[arg(long)]
         implementer_command: Option<String>,
@@ -166,6 +208,9 @@ pub enum RepositoryCommand {
             allow_hyphen_values = true
         )]
         implementer_arg: Vec<String>,
+        /// Clear the implementer command and argument override.
+        #[arg(long)]
+        clear_implementer: bool,
     },
     /// Show a repository's GitHub delivery settings.
     Delivery {
@@ -179,22 +224,40 @@ pub enum RepositoryCommand {
         /// GitHub repository owner or organization.
         #[arg(long)]
         owner: Option<String>,
+        /// Clear the configured GitHub repository owner.
+        #[arg(long)]
+        clear_owner: bool,
         /// GitHub repository name.
         #[arg(long)]
         name: Option<String>,
+        /// Clear the configured GitHub repository name.
+        #[arg(long)]
+        clear_name: bool,
         /// Registered pull request base branch.
         #[arg(long)]
         base_branch: Option<String>,
+        /// Clear the configured pull request base branch.
+        #[arg(long)]
+        clear_base_branch: bool,
         /// Integration method Usine uses when it merges an approved pull request.
         #[arg(long, value_enum)]
         merge_method: Option<MergeMethodArgument>,
+        /// Clear the configured merge method and use the default.
+        #[arg(long)]
+        clear_merge_method: bool,
         /// Exact GitHub REST reviewer login, including any [bot] suffix;
         /// repeat for several reviewers.
         #[arg(long = "trusted-reviewer", value_name = "LOGIN")]
         trusted_reviewer: Vec<String>,
+        /// Clear every configured trusted reviewer.
+        #[arg(long)]
+        clear_trusted_reviewers: bool,
         /// Selected CI check name; repeat for several checks.
         #[arg(long = "check", value_name = "NAME")]
         check: Vec<String>,
+        /// Clear every selected CI check.
+        #[arg(long)]
+        clear_checks: bool,
         /// Host command that wakes the responsible AI orchestrator for a
         /// COMMENTED-only review.
         #[arg(long)]
@@ -425,18 +488,27 @@ async fn execute(cli: &Cli) -> Result<()> {
             RepositoryCommand::Update {
                 repository_id,
                 image,
+                clear_image,
                 max_duration_seconds,
+                clear_max_duration_seconds,
                 project_check,
                 project_check_timeout_seconds,
+                clear_project_check,
                 author_name,
+                clear_author_name,
                 author_email,
+                clear_author_email,
                 implementer_command,
                 implementer_arg,
                 clear_implementer,
                 owner,
+                clear_owner,
                 name,
+                clear_name,
                 base_branch,
+                clear_base_branch,
                 merge_method,
+                clear_merge_method,
                 trusted_reviewer,
                 clear_trusted_reviewers,
                 check,
@@ -445,22 +517,35 @@ async fn execute(cli: &Cli) -> Result<()> {
                 clear_wake_command,
             } => {
                 let mut body = serde_json::Map::new();
-                put_some(&mut body, "image", image.clone().map(Value::String));
-                put_some(
+                put_optional(
+                    &mut body,
+                    "image",
+                    image.clone().map(Value::String),
+                    *clear_image,
+                );
+                put_optional(
                     &mut body,
                     "max_duration_seconds",
                     max_duration_seconds.map(|value| json!(value)),
+                    *clear_max_duration_seconds,
                 );
-                put_project_check(&mut body, project_check, *project_check_timeout_seconds)?;
-                put_some(
+                put_project_check(
+                    &mut body,
+                    project_check,
+                    *project_check_timeout_seconds,
+                    *clear_project_check,
+                )?;
+                put_optional(
                     &mut body,
                     "author_name",
                     author_name.clone().map(Value::String),
+                    *clear_author_name,
                 );
-                put_some(
+                put_optional(
                     &mut body,
                     "author_email",
                     author_email.clone().map(Value::String),
+                    *clear_author_email,
                 );
                 put_optional(
                     &mut body,
@@ -476,17 +561,29 @@ async fn execute(cli: &Cli) -> Result<()> {
                         Value::Array(implementer_arg.iter().cloned().map(Value::String).collect()),
                     );
                 }
-                put_some(&mut body, "owner", owner.clone().map(Value::String));
-                put_some(&mut body, "name", name.clone().map(Value::String));
-                put_some(
+                put_optional(
+                    &mut body,
+                    "owner",
+                    owner.clone().map(Value::String),
+                    *clear_owner,
+                );
+                put_optional(
+                    &mut body,
+                    "name",
+                    name.clone().map(Value::String),
+                    *clear_name,
+                );
+                put_optional(
                     &mut body,
                     "base_branch",
                     base_branch.clone().map(Value::String),
+                    *clear_base_branch,
                 );
-                put_some(
+                put_optional(
                     &mut body,
                     "merge_method",
                     merge_method.map(|method| json!(crate::store::MergeMethod::from(method))),
+                    *clear_merge_method,
                 );
                 put_list(
                     &mut body,
@@ -510,38 +607,60 @@ async fn execute(cli: &Cli) -> Result<()> {
             RepositoryCommand::Configure {
                 repository_id,
                 image,
+                clear_image,
                 project_check,
                 project_check_timeout_seconds,
+                clear_project_check,
                 max_duration_seconds,
+                clear_max_duration_seconds,
                 author_name,
+                clear_author_name,
                 author_email,
+                clear_author_email,
                 implementer_command,
                 implementer_arg,
+                clear_implementer,
             } => {
                 let mut body = serde_json::Map::new();
-                put_some(&mut body, "image", image.clone().map(Value::String));
-                put_some(
+                put_optional(
+                    &mut body,
+                    "image",
+                    image.clone().map(Value::String),
+                    *clear_image,
+                );
+                put_optional(
                     &mut body,
                     "max_duration_seconds",
                     max_duration_seconds.map(|value| json!(value)),
+                    *clear_max_duration_seconds,
                 );
-                put_project_check(&mut body, project_check, *project_check_timeout_seconds)?;
-                put_some(
+                put_project_check(
+                    &mut body,
+                    project_check,
+                    *project_check_timeout_seconds,
+                    *clear_project_check,
+                )?;
+                put_optional(
                     &mut body,
                     "author_name",
                     author_name.clone().map(Value::String),
+                    *clear_author_name,
                 );
-                put_some(
+                put_optional(
                     &mut body,
                     "author_email",
                     author_email.clone().map(Value::String),
+                    *clear_author_email,
                 );
-                put_some(
+                put_optional(
                     &mut body,
                     "implementer_command",
                     implementer_command.clone().map(Value::String),
+                    *clear_implementer,
                 );
-                if !implementer_arg.is_empty() {
+                if *clear_implementer {
+                    body.insert("implementer_args".to_owned(), Value::Null);
+                } else if !implementer_arg.is_empty() {
                     body.insert(
                         "implementer_args".to_owned(),
                         Value::Array(implementer_arg.iter().cloned().map(Value::String).collect()),
@@ -561,29 +680,52 @@ async fn execute(cli: &Cli) -> Result<()> {
             RepositoryCommand::ConfigureDelivery {
                 repository_id,
                 owner,
+                clear_owner,
                 name,
+                clear_name,
                 base_branch,
+                clear_base_branch,
                 merge_method,
+                clear_merge_method,
                 trusted_reviewer,
+                clear_trusted_reviewers,
                 check,
+                clear_checks,
                 wake_command,
                 clear_wake_command,
             } => {
                 let mut body = serde_json::Map::new();
-                put_some(&mut body, "owner", owner.clone().map(Value::String));
-                put_some(&mut body, "name", name.clone().map(Value::String));
-                put_some(
+                put_optional(
+                    &mut body,
+                    "owner",
+                    owner.clone().map(Value::String),
+                    *clear_owner,
+                );
+                put_optional(
+                    &mut body,
+                    "name",
+                    name.clone().map(Value::String),
+                    *clear_name,
+                );
+                put_optional(
                     &mut body,
                     "base_branch",
                     base_branch.clone().map(Value::String),
+                    *clear_base_branch,
                 );
-                put_some(
+                put_optional(
                     &mut body,
                     "merge_method",
                     merge_method.map(|method| json!(crate::store::MergeMethod::from(method))),
+                    *clear_merge_method,
                 );
-                put_list(&mut body, "trusted_reviewers", trusted_reviewer, false);
-                put_list(&mut body, "checks", check, false);
+                put_list(
+                    &mut body,
+                    "trusted_reviewers",
+                    trusted_reviewer,
+                    *clear_trusted_reviewers,
+                );
+                put_list(&mut body, "checks", check, *clear_checks);
                 put_optional(
                     &mut body,
                     "wake_command",
@@ -750,12 +892,6 @@ fn read_proposals_array(path: &Path) -> Result<Value> {
     Ok(proposals)
 }
 
-fn put_some(body: &mut serde_json::Map<String, Value>, key: &str, value: Option<Value>) {
-    if let Some(value) = value {
-        body.insert(key.to_owned(), value);
-    }
-}
-
 fn put_optional(
     body: &mut serde_json::Map<String, Value>,
     key: &str,
@@ -784,7 +920,12 @@ fn put_project_check(
     body: &mut serde_json::Map<String, Value>,
     command: &Option<String>,
     timeout_seconds: Option<u64>,
+    clear: bool,
 ) -> Result<()> {
+    if clear {
+        body.insert("project_check".to_owned(), Value::Null);
+        return Ok(());
+    }
     if command.is_none() && timeout_seconds.is_none() {
         return Ok(());
     }
