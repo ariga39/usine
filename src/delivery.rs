@@ -1582,19 +1582,26 @@ fn merge_needs_sync(pull: &PullRequestObservation, failure: &str) -> bool {
     if !is_exact_sha(&pull.base_sha) {
         return false;
     }
-    if pull.mergeable_state.as_deref() == Some("dirty") {
+    let state = pull.mergeable_state.as_deref();
+    if state == Some("dirty") {
         return true;
     }
-    // A generic "not mergeable" can be branch protection or a required review.
-    // Only a rejection that names the moving base is attributable to it.
     let failure = failure.to_ascii_lowercase();
-    [
+    if [
         "base branch was modified",
         "base branch was updated",
         "base was modified",
     ]
     .iter()
     .any(|diagnostic| failure.contains(diagnostic))
+    {
+        return true;
+    }
+    // A behind pull request was attempted first. If GitHub still rejects it
+    // as generically not mergeable, the observed base advance is the evidence.
+    // Without `behind` or `dirty`, the same rejection can be policy and stays
+    // terminal.
+    state == Some("behind") && failure.contains("not mergeable")
 }
 
 fn is_exact_sha(value: &str) -> bool {
@@ -3265,6 +3272,45 @@ exit 0
             fixture.decision(),
             crate::reconcile::Decision::Idle,
             "the synchronized head waits for a fresh review without retrying"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_generic_not_mergeable_rejection_on_a_behind_pull_request_requests_sync() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture.remote.lock().expect("pulls")[0]["mergeable_state"] = json!("behind");
+        let base_sha = fixture.remote.lock().expect("pulls")[0]["base"]["sha"]
+            .as_str()
+            .expect("base sha")
+            .to_owned();
+        fixture.merge_not_mergeable.store(true, Ordering::SeqCst);
+
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("an observed behind rejection is recoverable");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartSyncCodeJob {
+                task_id: fixture.task_id,
+                expected_sha: fixture.candidate.clone(),
+                base_sha,
+            }
         );
     }
 
