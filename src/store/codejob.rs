@@ -266,15 +266,6 @@ pub fn start_sync_code_job(
     if !requested {
         return Ok(None);
     }
-    let already_attempted: i64 = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM code_jobs \
-         WHERE task_id = ?1 AND source_sha = ?2 AND sync_base_sha = ?3)",
-        params![task_id, candidate_sha, base_sha],
-        |row| row.get(0),
-    )?;
-    if already_attempted != 0 {
-        return Ok(None);
-    }
     let job = insert_code_job(
         &transaction,
         repository_id,
@@ -471,23 +462,51 @@ pub fn finish_code_job(
             ],
         )?;
     }
-    if (job.repair_review_id.is_some() || job.sync_base_sha.is_some())
-        && task.status == TaskStatus::Checked
+    if job.sync_base_sha.is_some()
+        && matches!(
+            task.status,
+            TaskStatus::Checked | TaskStatus::AwaitingDecision
+        )
     {
-        let sync = job.sync_base_sha.is_some();
+        match status {
+            CodeJobStatus::Failed => {
+                transaction.execute(
+                    "UPDATE tasks SET status = ?1, candidate_sha = ?2, failure = ?3, \
+                         delivery_pending = 0 WHERE id = ?4 AND status IN (?5, ?6)",
+                    params![
+                        TaskStatus::Failed.as_str(),
+                        job.source_sha,
+                        failure.unwrap_or("sync CodeJob failed"),
+                        job.task_id,
+                        TaskStatus::Checked.as_str(),
+                        TaskStatus::AwaitingDecision.as_str()
+                    ],
+                )?;
+            }
+            CodeJobStatus::Interrupted => {
+                // The last verified SHA is the only safe candidate until a
+                // later sync and verification succeed. Keep the Task
+                // retryable in either pre-publication state.
+                transaction.execute(
+                    "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2 AND status IN (?3, ?4)",
+                    params![
+                        job.source_sha,
+                        job.task_id,
+                        TaskStatus::Checked.as_str(),
+                        TaskStatus::AwaitingDecision.as_str()
+                    ],
+                )?;
+            }
+            CodeJobStatus::Succeeded | CodeJobStatus::Cancelled | CodeJobStatus::Running => {}
+        }
+    }
+    if job.repair_review_id.is_some() && task.status == TaskStatus::Checked {
         let repair_failure = match status {
-            CodeJobStatus::Failed => Some(failure.unwrap_or(if sync {
-                "sync CodeJob failed"
-            } else {
-                "repair CodeJob failed"
-            })),
-            CodeJobStatus::Interrupted => Some(if sync {
-                "sync CodeJob was interrupted before its candidate was verified; \
-                 the task is failed rather than publishing an unverified commit"
-            } else {
+            CodeJobStatus::Failed => Some(failure.unwrap_or("repair CodeJob failed")),
+            CodeJobStatus::Interrupted => Some(
                 "repair CodeJob was interrupted before its candidate was verified; \
-                 the task is failed rather than publishing an unverified commit"
-            }),
+                 the task is failed rather than publishing an unverified commit",
+            ),
             _ => None,
         };
         if let Some(repair_failure) = repair_failure {
@@ -541,21 +560,17 @@ pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<
             INTERRUPTED
         ],
     )?;
+    // A synchronized merge commit that was never verified is discarded. The
+    // Task keeps its last verified candidate and remains retryable.
     transaction.execute(
-        "UPDATE tasks SET status = ?1, candidate_sha = (\
+        "UPDATE tasks SET candidate_sha = (\
              SELECT source_sha FROM code_jobs c WHERE c.task_id = tasks.id \
              AND c.sync_base_sha IS NOT NULL ORDER BY c.id DESC LIMIT 1\
-         ), failure = ?2, delivery_pending = 0 \
-         WHERE status = ?3 AND id IN (\
+         ) \
+         WHERE status IN (?1, ?2) AND id IN (\
              SELECT task_id FROM code_jobs \
-             WHERE status = ?4 AND sync_base_sha IS NOT NULL)",
-        params![
-            FAILED,
-            "sync CodeJob was interrupted before its candidate was verified; \
-             the task is failed rather than publishing an unverified commit",
-            CHECKED,
-            INTERRUPTED
-        ],
+             WHERE status = ?3 AND sync_base_sha IS NOT NULL)",
+        params![CHECKED, AWAITING_DECISION, INTERRUPTED],
     )?;
     let mut statement = transaction.prepare(
         "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
@@ -861,6 +876,81 @@ mod tests {
         let task = get_task(&connection, task_id).expect("task");
         assert_eq!(task.status, TaskStatus::Checked);
         assert_eq!(repair_job_count(&connection, task_id), 0);
+    }
+
+    fn sync_ready(connection: &mut rusqlite::Connection, status: TaskStatus) -> (i64, i64) {
+        let task_id = checked_task(connection);
+        let task = get_task(connection, task_id).expect("task");
+        connection
+            .execute(
+                "UPDATE tasks SET status = ?1 WHERE id = ?2",
+                rusqlite::params![status.as_str(), task_id],
+            )
+            .expect("task status");
+        record_pull_request(
+            connection,
+            task_id,
+            &PullRequestFact {
+                number: 12,
+                url: "https://example.invalid/pull/12".to_owned(),
+                state: "open".to_owned(),
+                head_sha: CANDIDATE.to_owned(),
+                head_ref: "usine/test/task-1".to_owned(),
+                base_branch: "main".to_owned(),
+                base_sha: STALE.to_owned(),
+                mergeable_state: Some("dirty".to_owned()),
+                merged: false,
+                merge_commit_sha: None,
+            },
+        )
+        .expect("pull request");
+        (task_id, task.repository_id)
+    }
+
+    #[test]
+    fn an_interrupted_sync_keeps_the_last_verified_candidate_retryable() {
+        for status in [TaskStatus::Checked, TaskStatus::AwaitingDecision] {
+            let temporary = TempDir::new().expect("temp");
+            let mut connection = open(temporary.path()).expect("database");
+            let (task_id, repository_id) = sync_ready(&mut connection, status);
+            let job = start_sync_code_job(
+                &mut connection,
+                repository_id,
+                task_id,
+                CANDIDATE,
+                STALE,
+                "namespace",
+            )
+            .expect("sync")
+            .expect("sync started");
+            record_code_job_candidate(&mut connection, job.id, REPAIRED).expect("candidate");
+            finish_code_job(
+                &mut connection,
+                job.id,
+                CodeJobStatus::Interrupted,
+                Some(REPAIRED),
+                &[],
+                None,
+                false,
+            )
+            .expect("interrupted sync");
+            let task = get_task(&connection, task_id).expect("task");
+            assert_eq!(task.status, status);
+            assert_eq!(task.candidate_sha.as_deref(), Some(CANDIDATE));
+            assert!(task.delivery_pending);
+
+            let retried = start_sync_code_job(
+                &mut connection,
+                repository_id,
+                task_id,
+                CANDIDATE,
+                STALE,
+                "namespace",
+            )
+            .expect("retry sync")
+            .expect("an interrupted pair may be retried");
+            assert_ne!(retried.id, job.id);
+        }
     }
 
     #[test]

@@ -696,9 +696,17 @@ fn sync_decision(
             base_sha: base_sha.to_owned(),
         },
         Some(attempt) => match attempt.status {
-            crate::store::CodeJobStatus::Running
-            | crate::store::CodeJobStatus::Interrupted
-            | crate::store::CodeJobStatus::Succeeded => Decision::Idle,
+            crate::store::CodeJobStatus::Running | crate::store::CodeJobStatus::Succeeded => {
+                Decision::Idle
+            }
+            // An interruption leaves the last verified SHA in place. Retrying
+            // the same pair is safe because the sync attempt is keyed by
+            // candidate and base, and only one running attempt may exist.
+            crate::store::CodeJobStatus::Interrupted => Decision::StartSyncCodeJob {
+                task_id,
+                expected_sha: candidate_sha.to_owned(),
+                base_sha: base_sha.to_owned(),
+            },
             crate::store::CodeJobStatus::Failed | crate::store::CodeJobStatus::Cancelled => {
                 Decision::FailTask {
                     task_id,

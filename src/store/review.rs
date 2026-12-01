@@ -210,6 +210,7 @@ impl DeliveryTaskSnapshot {
     pub fn sync_attempt(&self, candidate_sha: &str, base_sha: &str) -> Option<&SyncAttempt> {
         self.syncs
             .iter()
+            .rev()
             .find(|sync| sync.candidate_sha == candidate_sha && sync.base_sha == base_sha)
     }
 
