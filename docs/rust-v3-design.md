@@ -4,11 +4,11 @@
 
 ## 1. Purpose and system boundaries
 
-Usine is a single-operator local coordinator for unattended software delivery. Deterministic host code owns durable state, repository exclusivity, exact-SHA evidence, verification gates, and GitHub merge authority. Code generation, VM isolation, independent code review, and high-level judgment live outside Usine's core logic:
+Usine is a single-operator local coordinator for unattended software delivery. Deterministic host code owns durable state, per-daemon work coordination, exact-SHA evidence, verification gates, and GitHub merge authority. Code generation, VM isolation, independent code review, and high-level judgment live outside Usine's core logic:
 
 | Responsibility | Owner | Boundary |
 | --- | --- | --- |
-| Durable Task/Campaign state, per-repository exclusivity, exact-SHA binding, reconciliation, GitHub delivery & merge gates | **Usine** (`usine daemon` + `usine` CLI) | Deterministic Rust binary; no embedded LLM SDK or review model |
+| Durable Task/Campaign state, per-daemon VM and merge coordination, exact-SHA binding, reconciliation, GitHub delivery & merge gates | **Usine** (`usine daemon` + `usine` CLI) | Deterministic Rust binary; no embedded LLM SDK or review model |
 | Isolated code execution & verification environments | **`microsandbox` (`msb`)** | Ephemeral microVMs per phase (`create → run → destroy`); owns OS, network, and process isolation |
 | Non-interactive code implementation & repair | **OpenCode v2** (inside implementer VM) | Runs with no GitHub credentials; exit status never proves completion |
 | Independent code review | **`compte-rendu`** (GitHub App) | Posts exact-head native GitHub reviews (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`) and checks |
@@ -25,14 +25,14 @@ The entire system (single-task delivery and multi-task Campaigns) is built from 
 | Abstraction | Ownership | Lifecycle |
 | --- | --- | --- |
 | **`Repository`** | Canonical local Git repository identified by `git rev-parse --git-common-dir` (linked worktrees unify to one identity), plus optional updatable sandbox/check and GitHub delivery settings. | Durable configuration; updates affect future jobs only |
-| **`Task`** | One deliverable unit (one PR line): repository, resolved `base_sha`, original acceptance items, `authorization.merge`, fixed task branch, PR metadata, current `head_sha`, and optional Campaign membership/dependencies. **Owns same-repository exclusivity** from start until terminal (`checked` for local-only repos; `merged`, `reviewed_pr`, `failed`, or `cancelled` for delivered repos). | Long-lived across repair rounds until terminal |
+| **`Task`** | One deliverable unit (one PR line): repository, resolved `base_sha`, original acceptance items, `authorization.merge`, fixed task branch, PR metadata, current `head_sha`, and optional Campaign membership/dependencies. **Owns one delivery line** from start until terminal (`checked` for local-only repos; `merged`, `reviewed_pr`, `failed`, or `cancelled` for delivered repos). Independent same-repository Tasks may be in delivery or review together; local VM work is bounded by `max_concurrent_code_jobs` and merges serialize per repository. | Long-lived across repair rounds until terminal |
 | **`Job`** | One strictly forward-only execution whose terminal state is immutable:<br>• `CodeJob(source_sha, brief, checks)` → dual ephemeral VMs producing verified `candidate_sha`<br>• `SyncCodeJob(candidate_sha, base_sha)` → merges the advanced base into the candidate: a clean host merge skips the implementer VM and runs only the verifier, while conflicting files use the implementer VM and then the same verifier<br>• `PublishJob(candidate_sha, branch)` → non-force `git push` + PR create/reuse<br>• `MergeJob(pr_number, expected_sha)` → GitHub Merge API<br>• `NotifyJob(dedup_key, payload)` → one bounded orchestrator wakeup attempt for an exact review | Immutable once terminal; failed wakeup attempts remain durable and may be retried |
 | **`Facts`** | Durable observations in SQLite written by CLI/API inputs, `Job` completions, and GitHub polling (`reviews`, `checks`, `decisions`). State tables are the sole source of truth (no event-sourcing replay). | Append/upsert facts; deduplicated by natural keys |
 | **`Reconciler`** | Pure, level-triggered decision logic over the current durable snapshot of a repository's active `Task` (and `Campaign` in R2). Computes the single next `Job` or terminal state transition. | Pure function, I/O-free, idempotent |
 
 ### Why `Task` and `Job` are separate
 
-- A **`Task`** represents what the operator or a Campaign dependency cares about: one PR, one acceptance contract, one merge authorization, and one exclusive slot on its repository.
+- A **`Task`** represents what the operator or a Campaign dependency cares about: one PR, one acceptance contract, one merge authorization, and one durable delivery line in its repository.
 - A **`Job`** represents one concrete attempt (initial implementation, repair round N, PR push, PR merge, or orchestrator wakeup). Separating them eliminates backward state transitions, multi-activation ambiguity, and special-case repair machinery inside the execution engine.
 
 ---
@@ -79,7 +79,7 @@ flowchart LR
 ### Daemon runtime model
 
 - **Single instance per state directory:** `usine daemon` acquires an exclusive lock (`<state-dir>/usine.lock`), recovers any stale `<state-dir>/usine.sock`, and serves HTTP/1.1 + JSON over the Unix domain socket (`0600`) with a private SQLite database (`0600`). No TCP port, bearer token, or browser CORS surface exists.
-- **Per-repository serialization, cross-repository parallelism:** Within one daemon's durable state, at most one active `Task` (and at most one running `Job`) advances per canonical Git repository at a time. Live daemons sharing a repository serialize CodeJob execution with a process-lifetime lock file; delivery and cleanup ownership persist only in SQLite, so an exited daemon leaves no blocking marker. Independent repositories reconcile and execute concurrently.
+- **Per-daemon concurrency:** Within one daemon's durable state, independent Tasks in the same canonical Git repository may publish, wait for review, and wait for CI concurrently. Local `CodeJob`s are limited across the daemon by `max_concurrent_code_jobs` (`usine daemon --max-concurrent-code-jobs`, default 2) and hold a shared process-lifetime repository lock while they use unique namespaced refs; VM recovery and cleanup take the exclusive form so no VM is removed beside live work. A `MergeJob` starts only when no same-repository merge is running or dispatched without a final outcome; an uncertain merge keeps that per-daemon merge queue closed until recovery observes it. Delivery, merge, and cleanup state persist only in this daemon's SQLite, so an exited daemon leaves no blocking marker and no cross-daemon delivery or merge coordination is added. Independent repositories reconcile and execute concurrently.
 - **Restart reconciliation:** On startup, any jobs left active by a prior daemon instance are marked `interrupted`, only their exact persisted `vm_name` entries are removed via `msb rm -f`, and reconciliation immediately resumes remaining queued or active tasks (unless a cleanup failure halts that repository). `usine repository cleanup <id>` retries those removals under the repository lock and clears local pending state only after every recorded VM is confirmed absent. A retired state directory leaves no cross-state marker, so another state directory is not blocked by its cleanup records.
 
 ---
@@ -148,6 +148,7 @@ flowchart TD
 
 ### Delivery and review invariants
 
+- **Same-repository delivery concurrency (per daemon):** A Task waiting for GitHub review or CI holds no local VM and does not block independent queued work in the same repository. Multiple Tasks may be published and observed at once, each on its own branch and PR. Local `CodeJob`s remain bounded by `max_concurrent_code_jobs`; `MergeJob` dispatch is serialized per repository, including while an earlier merge response is uncertain. This coordination lives in one daemon's durable state and does not claim cross-daemon exclusivity.
 - **Idempotent non-force push & PR reuse:** Push directly to the registered `https://github.com/<owner>/<name>.git` target without force; fail closed on non-fast-forward rejection. Reuse an open PR matching the task branch and registered base branch, or create one. A transient transport or GitHub service failure leaves the verified Task checked and delivery-pending for a later attempt that pushes the same task branch and reuses its pull request; the failure stays on the attempt instead of failing the Task.
 - **Fail-closed trust:** Missing GitHub coordinates or empty trusted reviewer configuration blocks both `reviewed_pr` and `merged`. Green CI alone never clears delivery.
 - **Exact-head evaluation:** Paginate GitHub responses completely (`Link` headers). A present but malformed `Link` header fails the observation instead of treating a partial listing as complete. Update previously `PENDING` reviews once submitted. Ignore bystanders and reviews on older SHAs. Both `reviewed_pr` and merge require the registered base branch and the exact candidate head. A republication may observe its exact pending verified candidate as the PR head before `published_sha` advances.

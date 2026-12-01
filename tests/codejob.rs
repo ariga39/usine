@@ -600,6 +600,10 @@ struct Daemon {
 
 impl Daemon {
     fn start(state: &Path, fake: &Fake) -> Self {
+        Self::start_with_limit(state, fake, None)
+    }
+
+    fn start_with_limit(state: &Path, fake: &Fake, limit: Option<usize>) -> Self {
         fs::create_dir_all(state).expect("state directory");
         let log = state.with_extension("daemon.log");
         let log_file = File::create(&log).expect("daemon log");
@@ -610,6 +614,11 @@ impl Daemon {
             .arg("daemon")
             .stdout(Stdio::null())
             .stderr(Stdio::from(log_file));
+        if let Some(limit) = limit {
+            command
+                .arg("--max-concurrent-code-jobs")
+                .arg(limit.to_string());
+        }
         fake.apply(&mut command);
         let child = command.spawn().expect("start daemon");
         let mut daemon = Self {
@@ -1440,7 +1449,7 @@ fn runs_a_dual_vm_codejob_and_persists_check_evidence() {
 }
 
 #[test]
-fn rejects_overlapping_runs_across_linked_worktrees() {
+fn runs_same_repository_tasks_concurrently_across_linked_worktrees() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
     let state = state_path(&temporary, "state");
@@ -1475,54 +1484,46 @@ fn rejects_overlapping_runs_across_linked_worktrees() {
 
     let first_run = spawn_task_run(&state, &first);
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
-    let stderr = failure(
-        &state,
-        &[
-            "task",
-            "run",
-            &second["id"].as_i64().expect("task id").to_string(),
-        ],
-    );
-    assert!(stderr.contains("already has an active CodeJob"), "{stderr}");
-    assert!(
-        failure(&state, &["job", "get", "2"]).contains("does not exist"),
-        "a rejected overlapping run must not record a CodeJob"
-    );
+    let second_run = spawn_task_run(&state, &second);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fake
+        .log_text()
+        .lines()
+        .filter(|line| line.starts_with("run ") && line.ends_with("-implementer"))
+        .count()
+        < 2
+    {
+        assert!(
+            Instant::now() < deadline,
+            "linked worktree runs did not share the repository:\n{}",
+            fake.log_text()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 
-    let second_id = second["id"].as_i64().expect("task id").to_string();
+    fs::write(fake.data.join("release"), b"").expect("release runs");
+    let first_result = child_json(first_run);
+    let second_result = child_json(second_run);
     assert_eq!(
-        run_json(&state, &["task", "cancel", &second_id])["status"],
-        "cancelled"
+        first_result["task"]["status"], "checked",
+        "{}",
+        first_result["job"]
     );
-
-    fs::write(fake.data.join("release"), b"").expect("release first run");
-    let result = child_json(first_run);
-    assert_eq!(result["task"]["status"], "checked", "{}", result["job"]);
-    assert_eq!(result["job"]["status"], "succeeded");
+    assert_eq!(
+        second_result["task"]["status"], "checked",
+        "{}",
+        second_result["job"]
+    );
+    assert_eq!(first_result["job"]["status"], "succeeded");
+    assert_eq!(second_result["job"]["status"], "succeeded");
     let calls = fake.calls();
-    let job = &result["job"];
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 8, "each linked worktree run needs both VMs");
     assert_eq!(
-        calls[0],
-        format!(
-            "run {}",
-            job["implementer_vm"].as_str().expect("implementer")
-        )
-    );
-    assert_eq!(
-        calls[1],
-        format!(
-            "rm {}",
-            job["implementer_vm"].as_str().expect("implementer")
-        )
-    );
-    assert_eq!(
-        calls[2],
-        format!("run {}", job["verifier_vm"].as_str().expect("verifier"))
-    );
-    assert_eq!(
-        calls[3],
-        format!("rm {}", job["verifier_vm"].as_str().expect("verifier"))
+        calls
+            .iter()
+            .filter(|call| call.starts_with("run ") && call.ends_with("-implementer"))
+            .count(),
+        2
     );
 
     daemon.stop();
@@ -1963,7 +1964,7 @@ fn keeps_run_artifacts_private_in_an_existing_public_state_directory() {
 }
 
 #[test]
-fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
+fn runs_codejobs_across_state_directories_with_shared_repository_refs() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
     fake.scenario("hold");
@@ -2002,24 +2003,26 @@ fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
     configure(&second_state, second_repository_id, "true", 60);
     let second = admit(&second_state, second_repository_id, &base_sha, &["second"]);
 
-    let stderr = failure(
-        &second_state,
-        &[
-            "task",
-            "run",
-            &second["id"].as_i64().expect("task id").to_string(),
-        ],
-    );
-    assert!(stderr.contains("already has an active CodeJob"), "{stderr}");
-    assert_eq!(task_get(&second_state, &second)["status"], "admitted");
-    assert!(
-        failure(&second_state, &["job", "get", "1"]).contains("does not exist"),
-        "a rejected cross-state run must not record a CodeJob"
-    );
+    let second_run = spawn_task_run(&second_state, &second);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fake
+        .log_text()
+        .lines()
+        .filter(|line| line.starts_with("run ") && line.ends_with("-implementer"))
+        .count()
+        < 2
+    {
+        assert!(
+            Instant::now() < deadline,
+            "state directories did not share the repository refs:\n{}",
+            fake.log_text()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
 
-    fs::write(fake.data.join("release"), b"").expect("release first run");
+    fs::write(fake.data.join("release"), b"").expect("release held runs");
     wait_for_task_status(&first_state, &first, "checked", Duration::from_secs(10));
-    let second_result = run_task(&second_state, &second);
+    let second_result = child_json(second_run);
     assert_eq!(second_result["task"]["status"], "checked");
     assert_eq!(second_result["job"]["status"], "succeeded");
 
@@ -2028,23 +2031,22 @@ fn serializes_codejobs_across_state_directories_and_linked_worktrees() {
 }
 
 #[test]
-fn delivery_pending_keeps_repository_exclusive_within_the_owning_state_directory() {
+fn delivery_pending_tasks_do_not_freeze_repository_work_within_the_state_directory() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
     fake.scenario("delayed_delivery_push");
-    let first_state = state_path(&temporary, "state-first");
-    let second_state = state_path(&temporary, "state-second");
+    let state = state_path(&temporary, "state");
     let repository_path = temporary.path().join("repository");
     init_repository(&repository_path);
     let base_sha = head_sha(&repository_path);
 
-    let first_daemon = Daemon::start(&first_state, &fake);
-    let repository = register(&first_state, &repository_path);
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
-    configure(&first_state, repository_id, "true", 60);
-    configure_delivery(&first_state, repository_id, "acme", "widgets", "main");
-    let first = admit(&first_state, repository_id, &base_sha, &["first"]);
-    let outcome = run_task(&first_state, &first);
+    configure(&state, repository_id, "true", 60);
+    configure_delivery(&state, repository_id, "acme", "widgets", "main");
+    let first = admit(&state, repository_id, &base_sha, &["first"]);
+    let outcome = run_task(&state, &first);
     assert_eq!(outcome["task"]["status"], "checked");
     assert_eq!(outcome["task"]["delivery_pending"], true);
     wait_for_file(
@@ -2052,56 +2054,19 @@ fn delivery_pending_keeps_repository_exclusive_within_the_owning_state_directory
         Duration::from_secs(10),
     );
 
-    let second = admit(&first_state, repository_id, &base_sha, &["second"]);
-    failure(
-        &first_state,
-        &[
-            "task",
-            "run",
-            &second["id"].as_i64().expect("task id").to_string(),
-        ],
-    );
-    assert_eq!(task_get(&first_state, &second)["status"], "admitted");
-
-    let second_daemon = Daemon::start(&second_state, &fake);
-    let second_repository = register(&second_state, &repository_path);
-    assert_eq!(repository["common_dir"], second_repository["common_dir"]);
-    let second_repository_id = second_repository["id"].as_i64().expect("repository id");
-    configure(&second_state, second_repository_id, "true", 60);
-    configure_delivery(
-        &second_state,
-        second_repository_id,
-        "acme",
-        "widgets",
-        "main",
-    );
-    let third = admit(&second_state, second_repository_id, &base_sha, &["third"]);
-    let third = wait_for_task_status(&second_state, &third, "checked", Duration::from_secs(20));
-    assert_eq!(third["status"], "checked");
-    assert_eq!(third["delivery_pending"], true);
+    let second = admit(&state, repository_id, &base_sha, &["second"]);
+    let second_run = run_task(&state, &second);
     assert_eq!(
-        job_get(&second_state, &json!({ "id": 1 }))["status"],
-        "succeeded",
-        "another state directory is no longer blocked by this state's delivery"
+        second_run["task"]["status"], "checked",
+        "a PR awaiting publication review must not freeze another CodeJob: {}",
+        second_run["job"]
     );
-    let third_outcome = run_task(&second_state, &third);
-    assert_eq!(third_outcome["task"]["status"], "checked");
-    assert_eq!(third_outcome["job"]["id"], 1, "no extra CodeJob may start");
+    assert_eq!(second_run["task"]["delivery_pending"], true);
+    assert_eq!(task_get(&state, &first)["status"], "checked");
+    assert_eq!(task_get(&state, &second)["status"], "checked");
 
-    assert!(first_daemon.shutdown().success());
-    let restarted = Daemon::start(&first_state, &fake);
-    failure(
-        &first_state,
-        &[
-            "task",
-            "run",
-            &second["id"].as_i64().expect("task id").to_string(),
-        ],
-    );
-    assert_eq!(task_get(&first_state, &first)["status"], "checked");
-    assert_eq!(task_get(&first_state, &second)["status"], "admitted");
-    restarted.stop();
-    second_daemon.stop();
+    fs::write(fake.data.join("delivery-push-release"), b"").expect("release delivery pushes");
+    daemon.stop();
 }
 
 #[test]
@@ -2655,10 +2620,10 @@ fn wait_for_run_count(fake: &Fake, count: usize, timeout: Duration) {
 }
 
 #[test]
-fn automatically_drains_tasks_serially_across_linked_worktrees() {
+fn automatically_runs_same_repository_tasks_across_linked_worktrees() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
-    fake.scenario("overlap");
+    fake.scenario("concurrent");
     let state = state_path(&temporary, "state");
     let repository_path = temporary.path().join("repository");
     let linked = temporary.path().join("linked");
@@ -2682,7 +2647,7 @@ fn automatically_drains_tasks_serially_across_linked_worktrees() {
     assert_eq!(repository["id"], linked_repository["id"]);
     let repository_id = repository["id"].as_i64().expect("repository id");
     configure(&state, repository_id, "true", 60);
-    let tasks = (0..3)
+    let tasks = (0..2)
         .map(|index| {
             admit(
                 &state,
@@ -2696,13 +2661,17 @@ fn automatically_drains_tasks_serially_across_linked_worktrees() {
     for task in &tasks {
         wait_for_task_status(&state, task, "checked", Duration::from_secs(20));
     }
-    for index in 1..=3 {
+    for index in 1..=2 {
         let job = job_get(&state, &json!({ "id": index }));
         assert_eq!(job["status"], "succeeded", "{job}");
     }
     assert!(
-        !fake.log_text().contains("overlapping implementer runs"),
-        "{}",
+        fake.log_text()
+            .lines()
+            .filter(|line| line.starts_with("run ") && line.ends_with("-implementer"))
+            .count()
+            >= 2,
+        "same-repository tasks must share the local VM slots:\n{}",
         fake.log_text()
     );
     daemon.stop();
@@ -2743,6 +2712,61 @@ fn automatically_runs_independent_repositories_concurrently() {
     let second = wait_for_task_status(&state, &second, "checked", Duration::from_secs(20));
     assert_eq!(first["status"], "checked");
     assert_eq!(second["status"], "checked");
+    daemon.stop();
+}
+
+#[test]
+fn same_repository_tasks_use_both_code_job_slots_and_wait_at_the_cap() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start_with_limit(&state, &fake, Some(2));
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", 60);
+    let tasks = (0..3)
+        .map(|index| {
+            admit(
+                &state,
+                repository_id,
+                &base_sha,
+                &[&format!("task {index}")],
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let implementer_runs = |fake: &Fake| {
+        fake.log_text()
+            .lines()
+            .filter(|line| line.starts_with("run ") && line.ends_with("-implementer"))
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while implementer_runs(&fake) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "two same-repository CodeJobs did not start:\n{}",
+            fake.log_text()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        implementer_runs(&fake),
+        2,
+        "a third same-repository CodeJob must wait at max_concurrent_code_jobs:\n{}",
+        fake.log_text()
+    );
+
+    fs::write(fake.data.join("release"), "").expect("release held implementers");
+    for task in &tasks {
+        wait_for_task_status(&state, task, "checked", Duration::from_secs(20));
+    }
     daemon.stop();
 }
 
@@ -2913,9 +2937,23 @@ fn abandoning_a_campaign_removes_its_active_vm_and_blocks_dependent_work() {
     );
     let other_task = other["task_id"].as_i64().expect("other task id");
     wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
-    let job = job_get(&state, &json!({ "id": 1 }));
-    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
-    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    let jobs = [
+        job_get(&state, &json!({ "id": 1 })),
+        job_get(&state, &json!({ "id": 2 })),
+    ];
+    let implementers = jobs
+        .iter()
+        .map(|job| {
+            job["implementer_vm"]
+                .as_str()
+                .expect("implementer VM")
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let verifiers = jobs
+        .iter()
+        .map(|job| job["verifier_vm"].as_str().expect("verifier VM").to_owned())
+        .collect::<Vec<_>>();
 
     let abandoned = run_json(&state, &["campaign", "abandon", &campaign_id.to_string()]);
     assert_eq!(abandoned["status"], json!("abandoned"));
@@ -2925,18 +2963,33 @@ fn abandoning_a_campaign_removes_its_active_vm_and_blocks_dependent_work() {
         "abandonment must not release dependent work"
     );
     assert_eq!(abandoned["proposals"][2]["task_status"], json!("cancelled"));
-    let job = job_get(&state, &json!({ "id": 1 }));
-    assert_eq!(job["status"], json!("cancelled"), "{job}");
-    assert_eq!(job["cleanup_pending"], json!(false), "{job}");
+    for id in [1, 2] {
+        let job = job_get(&state, &json!({ "id": id }));
+        assert_eq!(job["status"], json!("cancelled"), "{job}");
+        assert_eq!(job["cleanup_pending"], json!(false), "{job}");
+    }
+    let calls = fake.calls();
     assert_eq!(
-        fake.calls(),
-        vec![format!("run {implementer}"), format!("rm {implementer}")],
-        "abandonment must remove only the active implementer VM"
+        calls.len(),
+        implementers.len() * 2,
+        "abandonment must remove every active implementer VM: {calls:?}"
     );
-    assert!(
-        !fake.log_text().contains(&format!("run {verifier}")),
-        "verification must not start after abandonment"
-    );
+    for implementer in &implementers {
+        assert!(
+            calls.contains(&format!("run {implementer}")),
+            "the active implementer must have run: {calls:?}"
+        );
+        assert!(
+            calls.contains(&format!("rm {implementer}")),
+            "abandonment must remove {implementer}: {calls:?}"
+        );
+    }
+    for verifier in &verifiers {
+        assert!(
+            !fake.log_text().contains(&format!("run {verifier}")),
+            "verification must not start after abandonment"
+        );
+    }
 
     let run = failure(&state, &["task", "run", &root_task.to_string()]);
     assert!(run.contains("cancelled"), "{run}");
@@ -3216,7 +3269,7 @@ fn operator_retries_pending_cleanup_after_failures_and_resumes_blocked_work() {
     let repository_id_text = repository_id.to_string();
     let conflict = failure(&state, &["repository", "cleanup", &repository_id_text]);
     assert!(
-        conflict.contains("already has an active CodeJob"),
+        conflict.contains("busy with cleanup or recovery"),
         "{conflict}"
     );
     assert_eq!(

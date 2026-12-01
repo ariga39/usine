@@ -30,6 +30,13 @@ pub enum Command {
     Daemon {
         #[command(subcommand)]
         command: Option<DaemonCommand>,
+        /// Maximum local implementer/verifier CodeJobs running at once.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = crate::coordinator::DEFAULT_MAX_CONCURRENT_CODE_JOBS
+        )]
+        max_concurrent_code_jobs: usize,
     },
     /// Register, configure, and inspect local Git repositories.
     Repository {
@@ -503,8 +510,18 @@ async fn execute(cli: &Cli) -> Result<()> {
         .as_deref()
         .ok_or_else(|| Error::invalid("--state-dir is required"))?;
     let (method, path, body) = match &cli.command {
-        Command::Daemon { command } => match command {
-            None => return daemon::run(state_dir.to_path_buf()).await,
+        Command::Daemon {
+            command,
+            max_concurrent_code_jobs,
+        } => match command {
+            None => {
+                if *max_concurrent_code_jobs == 0 {
+                    return Err(Error::invalid(
+                        "max_concurrent_code_jobs must be a positive integer",
+                    ));
+                }
+                return daemon::run(state_dir.to_path_buf(), *max_concurrent_code_jobs).await;
+            }
             Some(DaemonCommand::Status) => (Method::GET, "/status".to_owned(), None),
         },
         Command::Repository { command } => match command {

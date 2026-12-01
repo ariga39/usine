@@ -346,37 +346,62 @@ pub fn decide_campaign(campaign: &Campaign) -> CampaignDecision {
 /// (admission, configuration, completion, cancellation, poll, or restart
 /// recovery).
 pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
-    if !snapshot.configured || snapshot.active_job || snapshot.cleanup_pending {
-        return Decision::Idle;
+    decide_all(snapshot)
+        .into_iter()
+        .next()
+        .unwrap_or(Decision::Idle)
+}
+
+/// Decide every action that may start for one repository in the current pass.
+///
+/// Delivery and review work is independent per Task. Local `CodeJob` work may
+/// run concurrently for independent Tasks in the same repository; the daemon's
+/// `max_concurrent_code_jobs` claim decides how many actually start. Merges stay
+/// serialized across the repository even when several Tasks are review-ready.
+pub fn decide_all(snapshot: &RepositorySnapshot) -> Vec<Decision> {
+    if !snapshot.configured || snapshot.cleanup_pending {
+        return Vec::new();
     }
-    if let Some(task) = &snapshot.delivery_task {
-        let task_id = task.task.id;
-        let Some(settings) = task.task.delivery.as_ref() else {
-            return Decision::FailTask {
+    let mut decisions = Vec::new();
+    let mut merge_busy = snapshot.merge_pending;
+    for delivery in &snapshot.delivery_tasks {
+        let task_id = delivery.task.id;
+        let Some(settings) = delivery.task.delivery.as_ref() else {
+            decisions.push(Decision::FailTask {
                 task_id,
                 failure: "delivery task has no bound GitHub delivery settings".to_owned(),
-            };
+            });
+            continue;
         };
-        let decision = decide_delivery(settings, task);
-        if !snapshot.author_configured
-            && matches!(
-                decision,
-                Decision::StartRepairCodeJob { .. }
-                    | Decision::StartSyncCodeJob { .. }
-                    | Decision::StartCheckFailureRepairCodeJob { .. }
-            )
-        {
-            return Decision::Idle;
+        let decision = decide_delivery(settings, delivery);
+        let needs_author = matches!(
+            decision,
+            Decision::StartRepairCodeJob { .. }
+                | Decision::StartSyncCodeJob { .. }
+                | Decision::StartCheckFailureRepairCodeJob { .. }
+        );
+        if needs_author && !snapshot.author_configured {
+            continue;
         }
-        return decision;
+        if matches!(decision, Decision::StartMergeJob { .. }) {
+            if merge_busy {
+                continue;
+            }
+            merge_busy = true;
+        }
+        if decision != Decision::Idle {
+            decisions.push(decision);
+        }
     }
-    if !snapshot.author_configured {
-        return Decision::Idle;
+    if snapshot.author_configured {
+        decisions.extend(
+            snapshot
+                .queued
+                .iter()
+                .map(|task| Decision::StartCodeJob { task_id: task.id }),
+        );
     }
-    match snapshot.queued.first() {
-        Some(task) => Decision::StartCodeJob { task_id: task.id },
-        None => Decision::Idle,
-    }
+    decisions
 }
 
 /// Select the first Task proposal whose dependencies have all been satisfied.
@@ -1181,14 +1206,14 @@ mod tests {
             repository_id: 1,
             configured: true,
             author_configured: true,
-            active_job: false,
             cleanup_pending: false,
             queued: vec![QueuedTask {
                 id: 7,
                 base_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             }],
             delivery: None,
-            delivery_task: None,
+            delivery_tasks: Vec::new(),
+            merge_pending: false,
         }
     }
 
@@ -1308,8 +1333,9 @@ mod tests {
 
     fn approved_snapshot() -> RepositorySnapshot {
         let mut snapshot = snapshot();
+        snapshot.queued.clear();
         snapshot.delivery = Some(settings());
-        snapshot.delivery_task = Some(DeliveryTaskSnapshot {
+        snapshot.delivery_tasks = vec![DeliveryTaskSnapshot {
             task: task(false),
             campaign_abandoned: false,
             merge_dispatched: false,
@@ -1323,7 +1349,7 @@ mod tests {
             adoptions: Vec::new(),
             decisions: Vec::new(),
             notifications: Vec::new(),
-        });
+        }];
         snapshot
     }
 
@@ -1337,11 +1363,65 @@ mod tests {
     }
 
     #[test]
-    fn waits_while_work_or_cleanup_is_active() {
-        let mut active = snapshot();
-        active.active_job = true;
-        assert_eq!(decide(&active), Decision::Idle);
+    fn a_waiting_pull_request_does_not_block_queued_work() {
+        let mut snapshot = approved_snapshot();
+        let delivery = snapshot.delivery_task_mut().expect("task");
+        delivery.reviews.clear();
+        delivery.checks.clear();
+        snapshot.queued = vec![
+            QueuedTask {
+                id: 8,
+                base_sha: CANDIDATE.to_owned(),
+            },
+            QueuedTask {
+                id: 9,
+                base_sha: CANDIDATE.to_owned(),
+            },
+        ];
+        assert_eq!(decide(&snapshot), Decision::StartCodeJob { task_id: 8 });
+        assert_eq!(
+            super::decide_all(&snapshot),
+            vec![
+                Decision::StartCodeJob { task_id: 8 },
+                Decision::StartCodeJob { task_id: 9 },
+            ],
+            "independent admitted Tasks keep their own CodeJob decisions"
+        );
+    }
 
+    #[test]
+    fn only_one_merge_is_selected_per_repository() {
+        let mut snapshot = merge_ready_snapshot();
+        let mut second = snapshot.delivery_task().expect("task").clone();
+        second.task.id = 8;
+        second.task.branch = Some("usine/test-namespace/task-8".to_owned());
+        second.pr = Some(PullRequestFact {
+            number: 13,
+            url: "https://example.invalid/pull/13".to_owned(),
+            head_ref: "usine/test-namespace/task-8".to_owned(),
+            ..second.pr.expect("pull request")
+        });
+        snapshot.delivery_tasks.push(second);
+        assert_eq!(
+            super::decide_all(&snapshot),
+            vec![Decision::StartMergeJob {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+                pr_number: 12,
+            }],
+            "the next merge waits until the selected merge has an outcome"
+        );
+        snapshot.merge_pending = true;
+        assert!(
+            !super::decide_all(&snapshot)
+                .iter()
+                .any(|decision| matches!(decision, Decision::StartMergeJob { .. })),
+            "an uncertain same-repository merge keeps the queue closed"
+        );
+    }
+
+    #[test]
+    fn waits_while_cleanup_is_pending() {
         let mut cleanup = snapshot();
         cleanup.cleanup_pending = true;
         assert_eq!(decide(&cleanup), Decision::Idle);
@@ -1367,7 +1447,7 @@ mod tests {
         snapshot.delivery = Some(settings());
         let mut task = task(false);
         task.published_sha = None;
-        snapshot.delivery_task = Some(DeliveryTaskSnapshot {
+        snapshot.delivery_tasks = vec![DeliveryTaskSnapshot {
             task,
             campaign_abandoned: false,
             merge_dispatched: false,
@@ -1381,7 +1461,7 @@ mod tests {
             adoptions: Vec::new(),
             decisions: Vec::new(),
             notifications: Vec::new(),
-        });
+        }];
         assert_eq!(
             decide(&snapshot),
             Decision::StartPublishJob {
@@ -1395,8 +1475,7 @@ mod tests {
     fn missing_trust_blocks_delivery() {
         let mut snapshot = approved_snapshot();
         snapshot
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("delivery task")
             .task
             .delivery
@@ -1414,7 +1493,7 @@ mod tests {
     fn excludes_bystander_approvals() {
         let mut snapshot = approved_snapshot();
         {
-            let task = snapshot.delivery_task.as_mut().expect("task");
+            let task = snapshot.delivery_task_mut().expect("task");
             task.reviews = vec![
                 review(1, CANDIDATE, "APPROVED", "bystander"),
                 review(2, CANDIDATE, "COMMENTED", "compte-rendu"),
@@ -1436,7 +1515,7 @@ mod tests {
     #[test]
     fn ignores_reviews_on_older_commits() {
         let mut snapshot = approved_snapshot();
-        let task = snapshot.delivery_task.as_mut().expect("task");
+        let task = snapshot.delivery_task_mut().expect("task");
         task.reviews = vec![review(1, STALE, "APPROVED", "compte-rendu")];
         assert_eq!(decide(&snapshot), Decision::Idle);
     }
@@ -1594,7 +1673,7 @@ mod tests {
             "an already verified Task does not need an author to publish or merge"
         );
 
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery.reviews = vec![review(1, CANDIDATE, "CHANGES_REQUESTED", "compte-rendu")];
         assert_eq!(
             decide(&snapshot),
@@ -1619,7 +1698,7 @@ mod tests {
     #[test]
     fn dismissed_later_approval_still_requests_repair() {
         let mut snapshot = approved_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery
             .task
             .delivery
@@ -1644,7 +1723,7 @@ mod tests {
     #[test]
     fn dismissed_changes_requested_allows_the_remaining_approval() {
         let mut snapshot = approved_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery
             .task
             .delivery
@@ -1686,7 +1765,7 @@ mod tests {
     #[test]
     fn pending_review_waits_for_submission() {
         let mut snapshot = approved_snapshot();
-        let task = snapshot.delivery_task.as_mut().expect("task");
+        let task = snapshot.delivery_task_mut().expect("task");
         task.reviews = vec![review(1, CANDIDATE, "PENDING", "compte-rendu")];
         assert_eq!(decide(&snapshot), Decision::Idle);
     }
@@ -1694,7 +1773,7 @@ mod tests {
     #[test]
     fn pauses_for_a_decision_when_the_remote_head_is_external() {
         let mut snapshot = approved_snapshot();
-        let task = snapshot.delivery_task.as_mut().expect("task");
+        let task = snapshot.delivery_task_mut().expect("task");
         task.pr = Some(pr(STALE, "main"));
         assert_eq!(
             decide(&snapshot),
@@ -1710,7 +1789,7 @@ mod tests {
     fn a_verified_external_head_requires_its_own_wakeup_and_decision() {
         let mut snapshot = approved_snapshot();
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.pr = Some(pr(STALE, "main"));
             delivery.notifications = vec![crate::store::NotifyAttempt {
                 sha: STALE.to_owned(),
@@ -1726,7 +1805,7 @@ mod tests {
         );
 
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.decisions = vec![crate::store::DecisionFact {
                 sha: STALE.to_owned(),
                 review_id: 0,
@@ -1744,7 +1823,7 @@ mod tests {
             "only the exact adopted head may start a verifier-only job"
         );
 
-        snapshot.delivery_task.as_mut().expect("task").adoptions =
+        snapshot.delivery_task_mut().expect("task").adoptions =
             vec![crate::store::AdoptionAttempt {
                 head_sha: STALE.to_owned(),
                 status: crate::store::CodeJobStatus::Succeeded,
@@ -1759,7 +1838,7 @@ mod tests {
             "a verifier success that never promoted the head must not strand the Task"
         );
 
-        snapshot.delivery_task.as_mut().expect("task").adoptions =
+        snapshot.delivery_task_mut().expect("task").adoptions =
             vec![crate::store::AdoptionAttempt {
                 head_sha: STALE.to_owned(),
                 status: crate::store::CodeJobStatus::Failed,
@@ -1775,7 +1854,7 @@ mod tests {
     fn external_head_identity_is_distinct_from_review_and_failed_run_facts() {
         let mut snapshot = approved_snapshot();
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.pr = Some(pr(STALE, "main"));
             delivery.notifications = vec![
                 crate::store::NotifyAttempt {
@@ -1802,7 +1881,7 @@ mod tests {
         );
 
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.decisions = vec![
                 crate::store::DecisionFact {
                     sha: STALE.to_owned(),
@@ -1837,7 +1916,7 @@ mod tests {
         );
 
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.notifications.push(crate::store::NotifyAttempt {
                 sha: STALE.to_owned(),
                 review_id: 0,
@@ -1866,7 +1945,7 @@ mod tests {
     fn an_external_head_decision_never_applies_to_a_later_head() {
         let mut snapshot = approved_snapshot();
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.pr = Some(pr("4444444444444444444444444444444444444444", "main"));
             delivery.decisions = vec![crate::store::DecisionFact {
                 sha: STALE.to_owned(),
@@ -1888,12 +1967,12 @@ mod tests {
     #[test]
     fn accepts_only_the_pending_candidate_or_recorded_head_during_republication() {
         let mut snapshot = approved_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery.task.candidate_sha = Some(CANDIDATE.to_owned());
         delivery.task.published_sha = Some(STALE.to_owned());
 
         for head in [STALE, CANDIDATE] {
-            snapshot.delivery_task.as_mut().expect("task").pr = Some(pr(head, "main"));
+            snapshot.delivery_task_mut().expect("task").pr = Some(pr(head, "main"));
             assert_eq!(
                 decide(&snapshot),
                 Decision::StartPublishJob {
@@ -1904,7 +1983,7 @@ mod tests {
             );
         }
 
-        snapshot.delivery_task.as_mut().expect("task").pr =
+        snapshot.delivery_task_mut().expect("task").pr =
             Some(pr("4444444444444444444444444444444444444444", "main"));
         assert_eq!(
             decide(&snapshot),
@@ -1919,7 +1998,7 @@ mod tests {
     #[test]
     fn fails_closed_on_base_branch_mismatch() {
         let mut snapshot = approved_snapshot();
-        let task = snapshot.delivery_task.as_mut().expect("task");
+        let task = snapshot.delivery_task_mut().expect("task");
         task.pr = Some(pr(CANDIDATE, "release"));
         assert!(matches!(
             decide(&snapshot),
@@ -1929,15 +2008,14 @@ mod tests {
 
     fn merge_ready_snapshot() -> RepositorySnapshot {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").task = task(true);
-        snapshot.delivery_task.as_mut().expect("task").pr = Some(pr(CANDIDATE, "main"));
+        snapshot.delivery_task_mut().expect("task").task = task(true);
+        snapshot.delivery_task_mut().expect("task").pr = Some(pr(CANDIDATE, "main"));
         snapshot
     }
 
     fn set_base(snapshot: &mut RepositorySnapshot, state: &str) {
         let pr = snapshot
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .pr
             .as_mut()
@@ -1994,14 +2072,12 @@ mod tests {
         let mut snapshot = merge_ready_snapshot();
         set_base(&mut snapshot, "clean");
         snapshot
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .sync_requests
             .push((CANDIDATE.to_owned(), BASE.to_owned()));
         snapshot
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .syncs
             .push(crate::store::SyncAttempt {
@@ -2026,8 +2102,7 @@ mod tests {
         let mut snapshot = merge_ready_snapshot();
         set_base(&mut snapshot, "clean");
         snapshot
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .sync_requests
             .push((CANDIDATE.to_owned(), BASE.to_owned()));
@@ -2042,8 +2117,7 @@ mod tests {
 
         let mut attempted = snapshot;
         attempted
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .syncs
             .push(crate::store::SyncAttempt {
@@ -2072,7 +2146,7 @@ mod tests {
     #[test]
     fn approved_with_merge_authority_and_green_ci_merges_expected_sha() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").task = task(true);
+        snapshot.delivery_task_mut().expect("task").task = task(true);
         assert_eq!(
             decide(&snapshot),
             Decision::StartMergeJob {
@@ -2086,8 +2160,8 @@ mod tests {
     #[test]
     fn confirms_an_authorized_pull_request_merged_before_restart() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").task = task(true);
-        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+        snapshot.delivery_task_mut().expect("task").task = task(true);
+        snapshot.delivery_task_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: true,
             merge_commit_sha: Some(STALE.to_owned()),
@@ -2099,7 +2173,7 @@ mod tests {
     #[test]
     fn confirms_a_matching_external_merge_without_task_merge_authority() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+        snapshot.delivery_task_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: true,
             merge_commit_sha: Some(STALE.to_owned()),
@@ -2111,7 +2185,7 @@ mod tests {
     #[test]
     fn waits_for_an_integrated_commit_on_a_matching_merge() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+        snapshot.delivery_task_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: true,
             merge_commit_sha: None,
@@ -2123,7 +2197,7 @@ mod tests {
     #[test]
     fn a_dispatched_merge_waits_for_its_definitive_outcome() {
         let mut snapshot = approved_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery.task = task(true);
         delivery.merge_dispatched = true;
         assert_eq!(
@@ -2132,7 +2206,7 @@ mod tests {
             "an open dispatched merge cannot start another merge"
         );
 
-        snapshot.delivery_task.as_mut().expect("task").reviews =
+        snapshot.delivery_task_mut().expect("task").reviews =
             vec![review(2, CANDIDATE, "CHANGES_REQUESTED", "compte-rendu")];
         assert_eq!(
             decide(&snapshot),
@@ -2140,7 +2214,7 @@ mod tests {
             "a review arriving before settlement cannot start repair"
         );
 
-        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+        snapshot.delivery_task_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: true,
             merge_commit_sha: Some(STALE.to_owned()),
@@ -2156,7 +2230,7 @@ mod tests {
     #[test]
     fn refuses_an_external_merge_at_a_head_other_than_the_candidate() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+        snapshot.delivery_task_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: true,
             merge_commit_sha: None,
@@ -2172,7 +2246,7 @@ mod tests {
     #[test]
     fn refuses_a_closed_unmerged_pull_request() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+        snapshot.delivery_task_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: false,
             merge_commit_sha: None,
@@ -2187,7 +2261,7 @@ mod tests {
     #[test]
     fn latest_success_clears_an_earlier_failed_run_in_the_same_workflow() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
             check_run_in_suite(100, 11, CANDIDATE, "completed", Some("success")),
         ];
@@ -2203,7 +2277,7 @@ mod tests {
     #[test]
     fn latest_failure_blocks_after_an_earlier_success_in_the_same_workflow() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run_in_suite(100, 10, CANDIDATE, "completed", Some("success")),
             check_run_in_suite(100, 11, CANDIDATE, "completed", Some("failure")),
         ];
@@ -2220,7 +2294,7 @@ mod tests {
     #[test]
     fn latest_pending_run_waits_after_an_earlier_success_in_the_same_workflow() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run_in_suite(100, 10, CANDIDATE, "completed", Some("success")),
             check_run_in_suite(100, 11, CANDIDATE, "in_progress", None),
         ];
@@ -2230,7 +2304,7 @@ mod tests {
     #[test]
     fn a_later_success_in_another_workflow_does_not_clear_a_failed_one() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
             check_run_in_suite(200, 11, CANDIDATE, "completed", Some("success")),
         ];
@@ -2247,7 +2321,7 @@ mod tests {
     #[test]
     fn a_later_success_in_another_workflow_does_not_clear_a_pending_one() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run_in_suite(100, 10, CANDIDATE, "in_progress", None),
             check_run_in_suite(200, 11, CANDIDATE, "completed", Some("success")),
         ];
@@ -2257,7 +2331,7 @@ mod tests {
     #[test]
     fn legitimate_same_name_sources_each_need_their_latest_attempt_to_pass() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
             check_run_in_suite(100, 12, CANDIDATE, "completed", Some("success")),
             check_run_in_suite(200, 11, CANDIDATE, "completed", Some("success")),
@@ -2274,7 +2348,7 @@ mod tests {
     #[test]
     fn a_missing_source_never_lets_one_check_id_clear_another() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run(10, CANDIDATE, "completed", Some("failure")),
             check_run(11, CANDIDATE, "completed", Some("success")),
         ];
@@ -2291,7 +2365,7 @@ mod tests {
     #[test]
     fn a_missing_source_does_not_hide_a_pending_check_behind_a_later_success() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run(10, CANDIDATE, "in_progress", None),
             check_run(11, CANDIDATE, "completed", Some("success")),
         ];
@@ -2301,7 +2375,7 @@ mod tests {
     #[test]
     fn refreshing_the_same_legacy_check_id_replaces_its_outcome() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run(10, CANDIDATE, "completed", Some("failure")),
             check_run(10, CANDIDATE, "completed", Some("success")),
         ];
@@ -2317,19 +2391,14 @@ mod tests {
     #[test]
     fn green_ci_alone_never_clears_delivery() {
         let mut snapshot = approved_snapshot();
-        snapshot
-            .delivery_task
-            .as_mut()
-            .expect("task")
-            .reviews
-            .clear();
+        snapshot.delivery_task_mut().expect("task").reviews.clear();
         assert_eq!(decide(&snapshot), Decision::Idle);
     }
 
     #[test]
     fn approved_with_failing_ci_routes_the_terminal_failure_and_pending_ci_waits() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks =
+        snapshot.delivery_task_mut().expect("task").checks =
             vec![check(CANDIDATE, "completed", Some("failure"))];
         assert_eq!(
             decide(&snapshot),
@@ -2341,14 +2410,14 @@ mod tests {
         );
         for checks in [vec![check(CANDIDATE, "in_progress", None)], Vec::new()] {
             let mut snapshot = approved_snapshot();
-            snapshot.delivery_task.as_mut().expect("task").checks = checks;
+            snapshot.delivery_task_mut().expect("task").checks = checks;
             assert_eq!(decide(&snapshot), Decision::Idle);
         }
     }
 
     fn changes_requested_snapshot(reviews: Vec<ReviewFact>) -> RepositorySnapshot {
         let mut snapshot = approved_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery.reviews = reviews;
         delivery.checks.clear();
         snapshot
@@ -2390,8 +2459,7 @@ mod tests {
             "compte-rendu",
         )]);
         review_snapshot
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .campaign_abandoned = true;
         assert_eq!(
@@ -2402,14 +2470,12 @@ mod tests {
 
         let mut unpublished = changes_requested_snapshot(Vec::new());
         unpublished
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .campaign_abandoned = true;
-        unpublished.delivery_task.as_mut().expect("task").pr = None;
+        unpublished.delivery_task_mut().expect("task").pr = None;
         unpublished
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .task
             .published_sha = None;
@@ -2421,7 +2487,7 @@ mod tests {
 
         let mut merged = approved_snapshot();
         {
-            let delivery = merged.delivery_task.as_mut().expect("task");
+            let delivery = merged.delivery_task_mut().expect("task");
             delivery.campaign_abandoned = true;
             delivery.task.authorization.merge = true;
             delivery.pr = Some(pr(CANDIDATE, "main"));
@@ -2445,12 +2511,11 @@ mod tests {
             "CHANGES_REQUESTED",
             "compte-rendu",
         )]);
-        snapshot.delivery_task.as_mut().expect("task").repairs =
-            vec![crate::store::RepairAttempt {
-                source_sha: CANDIDATE.to_owned(),
-                review_id: 5,
-                status: crate::store::CodeJobStatus::Succeeded,
-            }];
+        snapshot.delivery_task_mut().expect("task").repairs = vec![crate::store::RepairAttempt {
+            source_sha: CANDIDATE.to_owned(),
+            review_id: 5,
+            status: crate::store::CodeJobStatus::Succeeded,
+        }];
         assert_eq!(decide(&snapshot), Decision::Idle);
     }
 
@@ -2462,12 +2527,11 @@ mod tests {
             "CHANGES_REQUESTED",
             "compte-rendu",
         )]);
-        snapshot.delivery_task.as_mut().expect("task").repairs =
-            vec![crate::store::RepairAttempt {
-                source_sha: CANDIDATE.to_owned(),
-                review_id: 5,
-                status: crate::store::CodeJobStatus::Succeeded,
-            }];
+        snapshot.delivery_task_mut().expect("task").repairs = vec![crate::store::RepairAttempt {
+            source_sha: CANDIDATE.to_owned(),
+            review_id: 5,
+            status: crate::store::CodeJobStatus::Succeeded,
+        }];
         assert_eq!(
             decide(&snapshot),
             Decision::StartRepairCodeJob {
@@ -2498,8 +2562,7 @@ mod tests {
         ]);
         let mut snapshot = snapshot;
         snapshot
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .task
             .delivery
@@ -2542,7 +2605,7 @@ mod tests {
             "CHANGES_REQUESTED",
             "compte-rendu",
         )]);
-        snapshot.delivery_task.as_mut().expect("task").pr = Some(pr(STALE, "main"));
+        snapshot.delivery_task_mut().expect("task").pr = Some(pr(STALE, "main"));
         assert_eq!(
             decide(&snapshot),
             Decision::StartAdoptNotifyJob {
@@ -2555,7 +2618,7 @@ mod tests {
 
     fn check_failure_snapshot(checks: Vec<CheckFact>) -> RepositorySnapshot {
         let mut snapshot = changes_requested_snapshot(Vec::new());
-        snapshot.delivery_task.as_mut().expect("task").checks = checks;
+        snapshot.delivery_task_mut().expect("task").checks = checks;
         snapshot
     }
 
@@ -2597,7 +2660,7 @@ mod tests {
             "completed",
             Some("success"),
         )]);
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery.task.delivery.as_mut().expect("settings").checks =
             vec!["first".to_owned(), "second".to_owned()];
         assert_eq!(
@@ -2610,11 +2673,11 @@ mod tests {
             "a passing first check cannot erase a second name that never reported"
         );
 
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             named_check_run("first", 10, CANDIDATE, "completed", Some("success")),
             named_check_run("second", 11, CANDIDATE, "completed", Some("success")),
         ];
-        let delivery = snapshot.delivery_task.as_ref().expect("task");
+        let delivery = snapshot.delivery_task().expect("task");
         assert_eq!(
             selected_check_outcome(
                 delivery.task.delivery.as_ref().expect("settings"),
@@ -2628,7 +2691,7 @@ mod tests {
     #[test]
     fn no_configured_checks_keep_the_original_passing_delivery_rule() {
         let mut snapshot = approved_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery
             .task
             .delivery
@@ -2658,7 +2721,7 @@ mod tests {
     #[test]
     fn a_delivered_review_wakeup_does_not_suppress_a_later_ci_failure() {
         let mut snapshot = commented_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").notifications =
+        snapshot.delivery_task_mut().expect("task").notifications =
             vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
                 review_id: 5,
@@ -2671,7 +2734,7 @@ mod tests {
             "the review reply is still pending while CI has not reported"
         );
 
-        snapshot.delivery_task.as_mut().expect("task").checks =
+        snapshot.delivery_task_mut().expect("task").checks =
             vec![check_run(10, CANDIDATE, "completed", Some("failure"))];
         assert_eq!(
             decide(&snapshot),
@@ -2684,8 +2747,7 @@ mod tests {
         );
 
         snapshot
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .notifications
             .push(crate::store::NotifyAttempt {
@@ -2704,7 +2766,7 @@ mod tests {
     #[test]
     fn a_successful_rerun_resumes_the_approved_delivery() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
             check_run_in_suite(100, 11, CANDIDATE, "completed", Some("success")),
         ];
@@ -2721,7 +2783,7 @@ mod tests {
     #[test]
     fn an_independent_workflow_failure_is_not_cleared_by_a_later_success() {
         let mut snapshot = approved_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+        snapshot.delivery_task_mut().expect("task").checks = vec![
             check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
             check_run_in_suite(200, 11, CANDIDATE, "completed", Some("success")),
         ];
@@ -2739,7 +2801,7 @@ mod tests {
     fn a_successful_rerun_does_not_reuse_an_older_failure_wakeup() {
         let mut snapshot =
             check_failure_snapshot(vec![check_run(10, CANDIDATE, "completed", Some("failure"))]);
-        snapshot.delivery_task.as_mut().expect("task").notifications =
+        snapshot.delivery_task_mut().expect("task").notifications =
             vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
                 review_id: 0,
@@ -2747,7 +2809,7 @@ mod tests {
                 status: crate::store::CodeJobStatus::Succeeded,
             }];
         assert_eq!(decide(&snapshot), Decision::Idle);
-        snapshot.delivery_task.as_mut().expect("task").checks =
+        snapshot.delivery_task_mut().expect("task").checks =
             vec![check_run(11, CANDIDATE, "completed", Some("failure"))];
         assert_eq!(
             decide(&snapshot),
@@ -2764,14 +2826,13 @@ mod tests {
     fn a_check_failure_repair_decision_starts_one_repair() {
         let mut snapshot =
             check_failure_snapshot(vec![check_run(10, CANDIDATE, "completed", Some("failure"))]);
-        snapshot.delivery_task.as_mut().expect("task").decisions =
-            vec![crate::store::DecisionFact {
-                sha: CANDIDATE.to_owned(),
-                review_id: 0,
-                failed_run_ids: vec![10],
-                decision: crate::store::TaskDecision::Repair,
-                created_at_ms: 1,
-            }];
+        snapshot.delivery_task_mut().expect("task").decisions = vec![crate::store::DecisionFact {
+            sha: CANDIDATE.to_owned(),
+            review_id: 0,
+            failed_run_ids: vec![10],
+            decision: crate::store::TaskDecision::Repair,
+            created_at_ms: 1,
+        }];
         assert_eq!(
             decide(&snapshot),
             Decision::StartCheckFailureRepairCodeJob {
@@ -2780,18 +2841,17 @@ mod tests {
                 failed_run_ids: vec![10],
             }
         );
-        snapshot.delivery_task.as_mut().expect("task").repairs =
-            vec![crate::store::RepairAttempt {
-                source_sha: CANDIDATE.to_owned(),
-                review_id: 0,
-                status: crate::store::CodeJobStatus::Succeeded,
-            }];
+        snapshot.delivery_task_mut().expect("task").repairs = vec![crate::store::RepairAttempt {
+            source_sha: CANDIDATE.to_owned(),
+            review_id: 0,
+            status: crate::store::CodeJobStatus::Succeeded,
+        }];
         assert_eq!(decide(&snapshot), Decision::Idle);
     }
 
     fn commented_snapshot() -> RepositorySnapshot {
         let mut snapshot = approved_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery.reviews = vec![review(5, CANDIDATE, "COMMENTED", "compte-rendu")];
         delivery.checks.clear();
         snapshot
@@ -2835,7 +2895,7 @@ mod tests {
     #[test]
     fn a_completed_wakeup_waits_for_the_orchestrator_decision() {
         let mut snapshot = commented_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").notifications =
+        snapshot.delivery_task_mut().expect("task").notifications =
             vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
                 review_id: 5,
@@ -2852,7 +2912,7 @@ mod tests {
             crate::store::CodeJobStatus::Interrupted,
         ] {
             let mut snapshot = commented_snapshot();
-            snapshot.delivery_task.as_mut().expect("task").notifications =
+            snapshot.delivery_task_mut().expect("task").notifications =
                 vec![crate::store::NotifyAttempt {
                     sha: CANDIDATE.to_owned(),
                     review_id: 5,
@@ -2874,7 +2934,7 @@ mod tests {
     #[test]
     fn a_repair_decision_starts_a_repair_for_the_commented_review() {
         let mut snapshot = commented_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery.decisions = vec![decision(5, crate::store::TaskDecision::Repair)];
         delivery.notifications = vec![crate::store::NotifyAttempt {
             sha: CANDIDATE.to_owned(),
@@ -2896,7 +2956,7 @@ mod tests {
     fn a_merge_decision_still_enforces_merge_authority() {
         let mut snapshot = commented_snapshot();
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.decisions = vec![decision(5, crate::store::TaskDecision::Merge)];
             delivery.notifications = vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
@@ -2910,7 +2970,7 @@ mod tests {
             Decision::Idle,
             "a merge decision still waits for selected checks"
         );
-        snapshot.delivery_task.as_mut().expect("task").checks =
+        snapshot.delivery_task_mut().expect("task").checks =
             vec![check(CANDIDATE, "completed", Some("success"))];
         assert_eq!(
             decide(&snapshot),
@@ -2921,7 +2981,7 @@ mod tests {
             "a merge decision cannot grant merge authority"
         );
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.task = task(true);
             delivery.task.candidate_sha = Some(CANDIDATE.to_owned());
             delivery.task.published_sha = Some(CANDIDATE.to_owned());
@@ -2942,7 +3002,7 @@ mod tests {
     fn a_merge_decision_waits_for_selected_checks() {
         let mut snapshot = commented_snapshot();
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.task = task(true);
             delivery.task.candidate_sha = Some(CANDIDATE.to_owned());
             delivery.task.published_sha = Some(CANDIDATE.to_owned());
@@ -2957,7 +3017,7 @@ mod tests {
             }];
         }
         assert_eq!(decide(&snapshot), Decision::Idle);
-        snapshot.delivery_task.as_mut().expect("task").checks =
+        snapshot.delivery_task_mut().expect("task").checks =
             vec![check(CANDIDATE, "completed", Some("success"))];
         assert!(matches!(
             decide(&snapshot),
@@ -2968,7 +3028,7 @@ mod tests {
     #[test]
     fn a_newer_changes_requested_overrides_an_earlier_merge_decision() {
         let mut snapshot = commented_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery.decisions = vec![decision(5, crate::store::TaskDecision::Merge)];
         delivery.notifications = vec![crate::store::NotifyAttempt {
             sha: CANDIDATE.to_owned(),
@@ -2999,7 +3059,7 @@ mod tests {
     fn changes_requested_while_awaiting_decision_starts_a_repair() {
         let mut snapshot = commented_snapshot();
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.task.status = TaskStatus::AwaitingDecision;
             delivery.notifications = vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
@@ -3030,7 +3090,7 @@ mod tests {
     fn a_newer_commented_review_requires_its_own_wakeup_and_decision() {
         let mut snapshot = commented_snapshot();
         {
-            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            let delivery = snapshot.delivery_task_mut().expect("task");
             delivery.decisions = vec![decision(5, crate::store::TaskDecision::Merge)];
             delivery.notifications = vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
@@ -3057,8 +3117,7 @@ mod tests {
             "a decision for an older review cannot clear a newer COMMENTED review"
         );
         snapshot
-            .delivery_task
-            .as_mut()
+            .delivery_task_mut()
             .expect("task")
             .notifications
             .push(crate::store::NotifyAttempt {
@@ -3077,7 +3136,7 @@ mod tests {
     #[test]
     fn a_decision_bound_to_another_sha_does_not_apply() {
         let mut snapshot = commented_snapshot();
-        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        let delivery = snapshot.delivery_task_mut().expect("task");
         delivery.decisions = vec![crate::store::DecisionFact {
             sha: STALE.to_owned(),
             review_id: 5,
@@ -3102,11 +3161,11 @@ mod tests {
     #[test]
     fn untrusted_or_stale_commented_reviews_never_wake_the_orchestrator() {
         let mut snapshot = commented_snapshot();
-        snapshot.delivery_task.as_mut().expect("task").reviews =
+        snapshot.delivery_task_mut().expect("task").reviews =
             vec![review(5, CANDIDATE, "COMMENTED", "bystander")];
         assert_eq!(decide(&snapshot), Decision::Idle);
 
-        snapshot.delivery_task.as_mut().expect("task").reviews =
+        snapshot.delivery_task_mut().expect("task").reviews =
             vec![review(5, STALE, "COMMENTED", "compte-rendu")];
         assert_eq!(decide(&snapshot), Decision::Idle);
     }

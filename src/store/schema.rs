@@ -22,7 +22,7 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -411,6 +411,13 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         migrate_to_v9(&transaction, path)?;
         version = 9;
     }
+    if version < 10 {
+        // Version 10 lets independent Tasks in one repository run delivery
+        // work concurrently while keeping local CodeJobs and MergeJobs
+        // serialized by their own scopes.
+        migrate_to_v10(&transaction, path)?;
+        version = 10;
+    }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
             "no migration step from schema version {version} to {SCHEMA_VERSION}"
@@ -591,6 +598,47 @@ fn migrate_to_v6(connection: &Connection, path: &Path) -> Result<()> {
         .map_err(|error| {
             Error::internal(format!(
                 "cannot initialize repository duration defaults in {}: {error}",
+                path.display()
+            ))
+        })?;
+    Ok(())
+}
+
+/// Split repository-wide job exclusion into Task delivery and per-repository
+/// merge serialization.
+fn migrate_to_v10(connection: &Connection, path: &Path) -> Result<()> {
+    for (table, column, declaration) in [
+        ("code_jobs", "task_id", "INTEGER"),
+        ("delivery_jobs", "task_id", "INTEGER"),
+        ("delivery_jobs", "kind", "TEXT NOT NULL DEFAULT 'merge'"),
+        ("notify_jobs", "task_id", "INTEGER"),
+    ] {
+        if table_exists(connection, table)? {
+            ensure_column(connection, table, column, declaration).map_err(|error| {
+                Error::internal(format!(
+                    "cannot prepare per-task job scope in {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+    }
+    connection
+        .execute_batch(
+            "DROP INDEX IF EXISTS code_jobs_one_running_per_repository;
+             DROP INDEX IF EXISTS delivery_jobs_one_running_per_repository;
+             DROP INDEX IF EXISTS notify_jobs_one_running_per_repository;
+             CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_running_per_task
+                 ON code_jobs(task_id) WHERE status = 'running';
+             CREATE UNIQUE INDEX IF NOT EXISTS delivery_jobs_one_running_per_task
+                 ON delivery_jobs(task_id) WHERE status = 'running';
+             CREATE UNIQUE INDEX IF NOT EXISTS merge_jobs_one_running_per_repository
+                 ON delivery_jobs(repository_id) WHERE status = 'running' AND kind = 'merge';
+             CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_task
+                 ON notify_jobs(task_id) WHERE status = 'running';",
+        )
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot split local and delivery job scopes in {}: {error}",
                 path.display()
             ))
         })?;
@@ -988,6 +1036,43 @@ mod tests {
                 has_column(&connection, table, column),
                 "{table}.{column} is missing from the current schema"
             );
+        }
+    }
+
+    #[test]
+    fn current_schema_splits_local_and_delivery_job_scopes() {
+        let temporary = TempDir::new().expect("temp");
+        let connection = open(temporary.path()).expect("database");
+        for index in [
+            "code_jobs_one_running_per_task",
+            "delivery_jobs_one_running_per_task",
+            "merge_jobs_one_running_per_repository",
+            "notify_jobs_one_running_per_task",
+        ] {
+            let exists: i64 = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type = 'index' AND name = ?1)",
+                    [index],
+                    |row| row.get(0),
+                )
+                .expect("index lookup");
+            assert_eq!(exists, 1, "{index} must exist");
+        }
+        for retired in [
+            "code_jobs_one_running_per_repository",
+            "delivery_jobs_one_running_per_repository",
+            "notify_jobs_one_running_per_repository",
+        ] {
+            let exists: i64 = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                     WHERE type = 'index' AND name = ?1)",
+                    [retired],
+                    |row| row.get(0),
+                )
+                .expect("index lookup");
+            assert_eq!(exists, 0, "{retired} must be retired");
         }
     }
 
