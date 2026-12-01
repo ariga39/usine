@@ -754,7 +754,7 @@ impl Engine {
             Error::internal(format!("code job {} has no synchronization seed", job.id))
         })?;
         let repository = &prepared.repository;
-        let already_contained = git::is_ancestor(
+        let already_contained = match git::is_ancestor(
             &repository.common_dir,
             &sync.latest_sha,
             &prepared.source_sha,
@@ -762,7 +762,10 @@ impl Engine {
             &control.shutdown,
         )
         .await?
-        .ok_or_else(|| Error::internal("interrupted while checking the base ancestry"))?;
+        {
+            Some(contained) => contained,
+            None => return Ok(SyncMerge::Interrupted(stopped_status(control)?)),
+        };
         if already_contained {
             return Err(Error::conflict(format!(
                 "candidate {} already contains base {}{}",
@@ -1860,7 +1863,10 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{CodeJobRequest, Engine, FreezeOutcome, RunControl, implementer_brief};
+    use super::{
+        CodeJobRequest, Engine, FreezeOutcome, PreparedRun, RunControl, SyncMerge, SyncSeed,
+        implementer_brief,
+    };
     use crate::store::{
         self, CodeJob, CodeJobStatus, RepairComment, RepairFeedback, Repository,
         RepositoryConfiguration, Task, TaskAuthorization, TaskStatus,
@@ -2105,6 +2111,41 @@ mod tests {
         let exchange = state.join("exchange");
         std::fs::create_dir_all(&exchange).expect("exchange");
         (engine, repository, job, exchange)
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_sync_ancestry_probe_is_an_interruption_not_an_internal_error() {
+        let temporary = TempDir::new().expect("temp");
+        let (engine, repository, job, _exchange) = repair_engine(temporary.path());
+        let task = engine
+            .with(|connection| store::get_task(connection, job.task_id))
+            .expect("task");
+        let configuration = engine
+            .with(|connection| store::get_repository_configuration(connection, repository.id))
+            .expect("configuration")
+            .expect("bound configuration");
+        let prepared = PreparedRun {
+            task,
+            source_sha: job.source_sha.clone(),
+            repository: repository.clone(),
+            configuration,
+            repair: None,
+            sync: Some(SyncSeed {
+                base_sha: job.source_sha.clone(),
+                latest_sha: job.source_sha.clone(),
+            }),
+            _repository_lock: crate::git::lock_repository(&repository.common_dir)
+                .expect("repository lock"),
+        };
+        let control = RunControl::detached();
+        control.cancel.cancel();
+        assert!(matches!(
+            engine
+                .clean_sync(&prepared, &job, &control)
+                .await
+                .expect("cancelled ancestry probe"),
+            SyncMerge::Interrupted(CodeJobStatus::Cancelled)
+        ));
     }
 
     #[tokio::test]
