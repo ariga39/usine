@@ -390,35 +390,28 @@ impl DeliveryRuntime {
                 let dispatched = self
                     .engine
                     .with(|connection| store::delivery_merge_dispatched(connection, task_id))?;
-                let (status, record_failure) = if dispatched {
+                let status = if dispatched {
                     // A dispatched merge only returns here on a known
                     // non-ambiguous GitHub failure, even if abandonment asked
                     // us to cancel while that response was in flight.
-                    (CodeJobStatus::Failed, true)
+                    CodeJobStatus::Failed
                 } else if control.shutdown.is_cancelled() {
-                    (CodeJobStatus::Interrupted, false)
+                    CodeJobStatus::Interrupted
                 } else if control.cancel.is_cancelled() {
-                    (CodeJobStatus::Cancelled, false)
+                    CodeJobStatus::Cancelled
                 } else {
-                    stop_status(control)
+                    CodeJobStatus::Failed
                 };
-                self.engine.with(|connection| {
-                    store::finish_delivery_job(
-                        connection,
-                        job.id,
-                        status,
-                        record_failure
-                            .then(|| truncate(error.to_string()))
-                            .as_deref(),
-                    )
-                })?;
-                if dispatched {
-                    self.engine
-                        .with(|connection| store::clear_task_dispatches(connection, task_id))?;
-                }
+                let failure = truncate(error.to_string());
                 if status == CodeJobStatus::Failed {
+                    // The known rejection, its cleared dispatch, and the Task
+                    // failure are one durable transition.
                     self.engine.with(|connection| {
-                        store::fail_delivery_task(connection, task_id, &truncate(error.to_string()))
+                        store::settle_merge_failure(connection, job.id, &failure)
+                    })?;
+                } else {
+                    self.engine.with(|connection| {
+                        store::finish_delivery_job(connection, job.id, status, None)
                     })?;
                 }
                 Err(error)
@@ -498,36 +491,17 @@ impl DeliveryRuntime {
                     Ok(())
                 }
                 Err(error) => {
+                    let failure = truncate(error.to_string());
                     self.engine.with(|connection| {
-                        store::finish_delivery_job(
-                            connection,
-                            job_id,
-                            CodeJobStatus::Failed,
-                            Some(&truncate(error.to_string())),
-                        )
+                        store::settle_merge_failure(connection, job_id, &failure)
                     })?;
-                    self.engine.with(|connection| {
-                        store::fail_delivery_task(connection, task.id, &error.to_string())
-                    })?;
-                    self.engine
-                        .with(|connection| store::clear_task_dispatches(connection, task.id))?;
                     Err(error)
                 }
             }
         } else if pull.state == "closed" {
             let failure = format!("pull request #{pr_number} closed without the expected merge");
-            self.engine.with(|connection| {
-                store::finish_delivery_job(
-                    connection,
-                    job_id,
-                    CodeJobStatus::Failed,
-                    Some(&truncate(failure.clone())),
-                )
-            })?;
             self.engine
-                .with(|connection| store::fail_delivery_task(connection, task.id, &failure))?;
-            self.engine
-                .with(|connection| store::clear_task_dispatches(connection, task.id))?;
+                .with(|connection| store::settle_merge_failure(connection, job_id, &failure))?;
             Err(Error::conflict(failure))
         } else {
             self.engine.with(|connection| {
@@ -685,6 +659,20 @@ impl DeliveryRuntime {
             .with(store::mark_running_delivery_jobs_interrupted)?;
         self.engine
             .with(store::mark_running_notify_jobs_interrupted)?;
+        // A previous daemon may have settled a known merge rejection but
+        // crashed before failing its Task. That rejection is already durable,
+        // so release the repository without another GitHub observation.
+        let failures = self
+            .engine
+            .with(|connection| store::failed_merge_jobs_awaiting_task_settlement(connection))?;
+        for job in failures {
+            let failure = job
+                .failure
+                .as_deref()
+                .unwrap_or("dispatched merge was rejected");
+            self.engine
+                .with(|connection| store::settle_merge_failure(connection, job.id, failure))?;
+        }
         let Some(client) = self.client.as_ref() else {
             return Ok(());
         };
@@ -761,37 +749,17 @@ impl DeliveryRuntime {
                             .with(|connection| store::clear_task_dispatches(connection, task.id))?;
                     }
                     Err(error) => {
-                        let failure = error.to_string();
+                        let failure = truncate(error.to_string());
                         self.engine.with(|connection| {
-                            store::settle_interrupted_merge(
-                                connection,
-                                job.id,
-                                CodeJobStatus::Failed,
-                                Some(&failure),
-                            )
+                            store::settle_merge_failure(connection, job.id, &failure)
                         })?;
-                        self.engine.with(|connection| {
-                            store::fail_delivery_task(connection, task.id, &failure)
-                        })?;
-                        self.engine
-                            .with(|connection| store::clear_task_dispatches(connection, task.id))?;
                     }
                 }
             } else if pull.state == "closed" {
                 let failure =
                     format!("pull request #{pr_number} closed without the expected merge");
-                self.engine.with(|connection| {
-                    store::settle_interrupted_merge(
-                        connection,
-                        job.id,
-                        CodeJobStatus::Failed,
-                        Some(&failure),
-                    )
-                })?;
                 self.engine
-                    .with(|connection| store::fail_delivery_task(connection, task.id, &failure))?;
-                self.engine
-                    .with(|connection| store::clear_task_dispatches(connection, task.id))?;
+                    .with(|connection| store::settle_merge_failure(connection, job.id, &failure))?;
             } else {
                 // A dispatched merge with an open PR may still merge; keep the
                 // dispatch so cancellation and another merge remain blocked.
@@ -2692,6 +2660,122 @@ mod tests {
             None,
             "a settled known merge failure releases durable delivery ownership"
         );
+    }
+
+    #[tokio::test]
+    async fn restart_settles_a_known_rejection_left_before_task_settlement() {
+        for dispatch_already_cleared in [false, true] {
+            let fixture = Fixture::new(true).await;
+            let control = RunControl::detached();
+            fixture
+                .runtime
+                .publish(fixture.task_id, &fixture.candidate, &control)
+                .await
+                .expect("publish");
+            fixture.approve();
+            let campaign_id = fixture.attach_to_campaign();
+            let task = fixture
+                .runtime
+                .engine
+                .with(|connection| store::get_task(connection, fixture.task_id))
+                .expect("task");
+            let job = fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::start_delivery_job(
+                        connection,
+                        task.repository_id,
+                        task.id,
+                        crate::store::DeliveryJobKind::Merge,
+                        &fixture.candidate,
+                        Some(1),
+                    )
+                })
+                .expect("merge job");
+            fixture
+                .runtime
+                .engine
+                .with(|connection| store::dispatch_delivery_job(connection, job.id))
+                .expect("dispatch");
+            fixture
+                .runtime
+                .engine
+                .with(|connection| store::abandon_campaign(connection, campaign_id))
+                .expect("abandon campaign");
+
+            // Reproduce the prior daemon's crash after the job settlement,
+            // with or without the dispatch marker already cleared.
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::finish_delivery_job(
+                        connection,
+                        job.id,
+                        CodeJobStatus::Failed,
+                        Some("merge rejected"),
+                    )?;
+                    if dispatch_already_cleared {
+                        store::clear_task_dispatches(connection, task.id)?;
+                    }
+                    Ok::<(), crate::error::Error>(())
+                })
+                .expect("partial settlement");
+            let interrupted = fixture
+                .runtime
+                .engine
+                .with(|connection| store::get_task(connection, fixture.task_id))
+                .expect("task");
+            assert_eq!(interrupted.status, TaskStatus::Checked);
+            assert!(interrupted.delivery_pending);
+            assert_eq!(
+                fixture
+                    .runtime
+                    .engine
+                    .with(|connection| {
+                        store::repository_delivery_owner(connection, interrupted.repository_id)
+                    })
+                    .expect("owner"),
+                Some(interrupted.id),
+                "the crash leaves durable delivery ownership"
+            );
+
+            fixture
+                .runtime
+                .recover_interrupted_jobs()
+                .await
+                .expect("recover known rejection");
+            let settled = fixture
+                .runtime
+                .engine
+                .with(|connection| store::get_task(connection, fixture.task_id))
+                .expect("task");
+            assert_eq!(settled.status, TaskStatus::Failed);
+            assert!(!settled.delivery_pending);
+            assert_eq!(settled.failure.as_deref(), Some("merge rejected"));
+            assert!(
+                !fixture
+                    .runtime
+                    .engine
+                    .with(|connection| {
+                        store::delivery_merge_dispatched(connection, fixture.task_id)
+                    })
+                    .expect("dispatch"),
+                "recovery clears the settled dispatch"
+            );
+            assert_eq!(
+                fixture
+                    .runtime
+                    .engine
+                    .with(|connection| {
+                        store::repository_delivery_owner(connection, settled.repository_id)
+                    })
+                    .expect("owner"),
+                None,
+                "recovery releases durable delivery ownership"
+            );
+        }
     }
 
     #[tokio::test]
