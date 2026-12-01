@@ -408,18 +408,33 @@ async fn decide_task(
                     "a decision cannot bind both a review and failed check runs",
                 ));
             }
+            if input.decision == TaskDecision::Adopt {
+                return Err(Error::invalid(
+                    "an adopt decision belongs to an external head, not a review",
+                ));
+            }
             store::record_decision(connection, id, &input.sha, review_id, input.decision)
         }
-        _ if input.failed_run_ids.is_empty() => Err(Error::invalid(
-            "a decision requires --review-id or at least one --failed-run-id",
+        _ if !input.failed_run_ids.is_empty() => {
+            if input.decision == TaskDecision::Adopt {
+                return Err(Error::invalid(
+                    "an adopt decision cannot bind failed check runs",
+                ));
+            }
+            store::record_check_failure_decision(
+                connection,
+                id,
+                &input.sha,
+                &input.failed_run_ids,
+                input.decision,
+            )
+        }
+        _ if input.decision == TaskDecision::Adopt => {
+            store::record_head_adoption_decision(connection, id, &input.sha, input.decision)
+        }
+        _ => Err(Error::invalid(
+            "a decision requires --review-id, --failed-run-id, or --decision adopt",
         )),
-        _ => store::record_check_failure_decision(
-            connection,
-            id,
-            &input.sha,
-            &input.failed_run_ids,
-            input.decision,
-        ),
     })?;
     state.coordinator.wake();
     Ok(Json(task))

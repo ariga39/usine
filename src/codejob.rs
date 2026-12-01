@@ -35,6 +35,9 @@ pub struct PreparedRun {
     repair: Option<RepairFeedback>,
     check_failure_run_ids: Option<Vec<i64>>,
     sync: Option<SyncSeed>,
+    /// Verify the source commit exactly as observed without running an
+    /// implementer or changing the commit.
+    verify_only: bool,
     _repository_lock: git::RepositoryLock,
 }
 
@@ -76,6 +79,10 @@ pub enum CodeJobRequest {
     Sync {
         candidate_sha: String,
         base_sha: String,
+    },
+    /// Fetch and verify one explicitly adopted external pull-request head.
+    Adopt {
+        head_sha: String,
     },
 }
 
@@ -265,7 +272,8 @@ impl Engine {
                     )));
                 }
                 let source_sha = task.base_sha.clone();
-                self.prepare_for(task, source_sha, None, None, None).await
+                self.prepare_for(task, source_sha, None, None, None, false)
+                    .await
             }
             CodeJobRequest::Repair {
                 reviewed_sha,
@@ -300,8 +308,15 @@ impl Engine {
                              on {reviewed_sha}"
                         ))
                     })?;
-                self.prepare_for(task, reviewed_sha.clone(), Some(feedback), None, None)
-                    .await
+                self.prepare_for(
+                    task,
+                    reviewed_sha.clone(),
+                    Some(feedback),
+                    None,
+                    None,
+                    false,
+                )
+                .await
             }
             CodeJobRequest::CheckFailureRepair {
                 reviewed_sha,
@@ -330,6 +345,7 @@ impl Engine {
                     Some(feedback),
                     Some(failed_run_ids.clone()),
                     None,
+                    false,
                 )
                 .await
             }
@@ -368,10 +384,97 @@ impl Engine {
                         base_sha: base_sha.clone(),
                         latest_sha,
                     }),
+                    false,
                 )
                 .await
             }
+            CodeJobRequest::Adopt { head_sha } => {
+                if !matches!(
+                    task.status,
+                    crate::store::TaskStatus::Checked | crate::store::TaskStatus::AwaitingDecision
+                ) || !task.delivery_pending
+                {
+                    return Err(Error::conflict(format!(
+                        "task {task_id} is {} without pending delivery and cannot adopt a head",
+                        task.status.as_str()
+                    )));
+                }
+                if task.candidate_sha.as_deref() == Some(head_sha.as_str())
+                    || task.published_sha.as_deref() == Some(head_sha.as_str())
+                {
+                    return Err(Error::conflict(format!(
+                        "task {task_id} already verified external head {head_sha}"
+                    )));
+                }
+                let settings = task.delivery.clone().ok_or_else(|| {
+                    Error::invalid(format!(
+                        "task {task_id} has no bound GitHub delivery settings"
+                    ))
+                })?;
+                self.fetch_pull_request_head(&task, &settings, head_sha)
+                    .await?;
+                self.prepare_for(task, head_sha.clone(), None, None, None, true)
+                    .await
+            }
         }
+    }
+
+    /// Fetch the task branch and require the exact observed head to still be
+    /// its tip before verifying an adoption.
+    async fn fetch_pull_request_head(
+        &self,
+        task: &Task,
+        settings: &crate::store::DeliverySettings,
+        observed_head: &str,
+    ) -> Result<()> {
+        if observed_head.len() != 40
+            || !observed_head
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(Error::invalid(format!(
+                "external head {observed_head} is not an exact commit"
+            )));
+        }
+        let branch = task
+            .branch
+            .as_deref()
+            .ok_or_else(|| Error::invalid(format!("task {} has no stable branch", task.id)))?;
+        let repository =
+            self.with(|connection| store::get_repository(connection, task.repository_id))?;
+        let remote_url = crate::delivery::github_remote_url(settings);
+        let destination = format!("refs/usine/{}/adopt/{}/head", self.namespace, task.id);
+        let cancel = CancellationToken::new();
+        let fetched = git::fetch_branch(
+            &repository.common_dir,
+            &remote_url,
+            branch,
+            &destination,
+            crate::delivery::github_token().as_deref(),
+            &cancel,
+            &cancel,
+        )
+        .await?
+        .is_some();
+        if !fetched {
+            return Err(Error::transient(format!(
+                "fetching {branch} for task {} was interrupted",
+                task.id
+            )));
+        }
+        let latest = git::rev_parse(&repository.common_dir, &destination).await?;
+        if !git::is_commit(&repository.common_dir, &latest).await? {
+            return Err(Error::invalid(format!(
+                "pull request branch {branch} resolved to {latest}, which is not a commit"
+            )));
+        }
+        if latest != observed_head {
+            return Err(Error::conflict(format!(
+                "pull request branch {branch} moved from observed {observed_head} to {latest}; \
+                 the adoption decision is stale"
+            )));
+        }
+        Ok(())
     }
 
     /// Fetch the registered base branch and require the observed base to be
@@ -436,6 +539,7 @@ impl Engine {
         repair: Option<RepairFeedback>,
         check_failure_run_ids: Option<Vec<i64>>,
         sync: Option<SyncSeed>,
+        verify_only: bool,
     ) -> Result<PreparedRun> {
         let task_id = task.id;
         let repository =
@@ -463,16 +567,18 @@ impl Engine {
             self.with(|connection| store::repository_delivery_owner(connection, repository.id))?
         {
             let continues_own_delivery =
-                (repair.is_some() || sync.is_some()) && existing == task_id;
+                (repair.is_some() || sync.is_some() || verify_only) && existing == task_id;
             if !continues_own_delivery {
-                return Err(Error::conflict(if repair.is_some() || sync.is_some() {
-                    format!(
-                        "repository {} is owned by another delivery Task",
-                        repository.id
-                    )
-                } else {
-                    format!("repository {} has an active delivery Task", repository.id)
-                }));
+                return Err(Error::conflict(
+                    if repair.is_some() || sync.is_some() || verify_only {
+                        format!(
+                            "repository {} is owned by another delivery Task",
+                            repository.id
+                        )
+                    } else {
+                        format!("repository {} has an active delivery Task", repository.id)
+                    },
+                ));
             }
         }
         if self.with(|connection| store::repository_cleanup_pending(connection, repository.id))? {
@@ -490,6 +596,7 @@ impl Engine {
             repair,
             check_failure_run_ids,
             sync,
+            verify_only,
             _repository_lock: repository_lock,
         })
     }
@@ -504,7 +611,26 @@ impl Engine {
             )));
         }
         let task_id = prepared.task.id;
-        let job = if let Some(sync) = &prepared.sync {
+        let job = if prepared.verify_only {
+            let started = self.with(|connection| {
+                store::start_adopt_code_job(
+                    connection,
+                    prepared.repository.id,
+                    prepared.task.id,
+                    &prepared.source_sha,
+                    &self.namespace,
+                )
+            })?;
+            match started {
+                Some(job) => job,
+                None => {
+                    return Err(Error::conflict(format!(
+                        "adoption request for task {task_id} is no longer effective; \
+                         discarded before creating a CodeJob"
+                    )));
+                }
+            }
+        } else if let Some(sync) = &prepared.sync {
             let started = self.with(|connection| {
                 store::start_sync_code_job(
                     connection,
@@ -621,39 +747,56 @@ impl Engine {
             return Ok(Completion::interrupted(status, None));
         }
         let run_dir = git::run_directory(&self.state_dir, job.id);
-        let candidate_sha = match &prepared.sync {
-            Some(_) => match self.clean_sync(prepared, job, control).await {
-                Ok(SyncMerge::Clean(sha)) => sha,
-                Ok(SyncMerge::Conflicts) => match self
+        let candidate_sha = if prepared.verify_only {
+            // Adoption verifies the externally pushed commit exactly as
+            // fetched. No implementer runs and no new commit is created.
+            prepared.source_sha.clone()
+        } else {
+            match &prepared.sync {
+                Some(_) => match self.clean_sync(prepared, job, control).await {
+                    Ok(SyncMerge::Clean(sha)) => sha,
+                    Ok(SyncMerge::Conflicts) => match self
+                        .run_implementer_phase(prepared, job, &run_dir, control)
+                        .await?
+                    {
+                        Implementation::Candidate(sha) => sha,
+                        Implementation::Done(completion) => return Ok(completion),
+                    },
+                    Ok(SyncMerge::Interrupted(status)) => {
+                        let cleanup = remove_directory(&run_dir).await;
+                        return Ok(Completion::interrupted(
+                            status,
+                            cleanup.err().map(|error| format!("{error}")),
+                        ));
+                    }
+                    Err(error) => {
+                        let cleanup = remove_directory(&run_dir).await;
+                        return Ok(Completion::failed(cleanup_failure(
+                            format!("cannot synchronize the candidate: {error}"),
+                            cleanup,
+                        )));
+                    }
+                },
+                None => match self
                     .run_implementer_phase(prepared, job, &run_dir, control)
                     .await?
                 {
                     Implementation::Candidate(sha) => sha,
                     Implementation::Done(completion) => return Ok(completion),
                 },
-                Ok(SyncMerge::Interrupted(status)) => {
-                    let cleanup = remove_directory(&run_dir).await;
-                    return Ok(Completion::interrupted(
-                        status,
-                        cleanup.err().map(|error| format!("{error}")),
-                    ));
-                }
-                Err(error) => {
-                    let cleanup = remove_directory(&run_dir).await;
-                    return Ok(Completion::failed(cleanup_failure(
-                        format!("cannot synchronize the candidate: {error}"),
-                        cleanup,
-                    )));
-                }
-            },
-            None => match self
-                .run_implementer_phase(prepared, job, &run_dir, control)
-                .await?
-            {
-                Implementation::Candidate(sha) => sha,
-                Implementation::Done(completion) => return Ok(completion),
-            },
+            }
         };
+        if prepared.verify_only {
+            // The verifier reads the private activation ref. Publish only the
+            // ref, not the Task candidate, so a crash before verification can
+            // never make the external head look locally verified.
+            git::set_ref(
+                &repository.common_dir,
+                &git::candidate_ref(&self.namespace, job.id),
+                &candidate_sha,
+            )
+            .await?;
+        }
 
         let verifier_dir = run_dir.join("verifier");
         let verifier_brief = verifier_dir.join("brief");
@@ -2220,6 +2363,7 @@ mod tests {
                 base_sha: job.source_sha.clone(),
                 latest_sha: job.source_sha.clone(),
             }),
+            verify_only: false,
             _repository_lock: crate::git::lock_repository(&repository.common_dir)
                 .expect("repository lock"),
         };

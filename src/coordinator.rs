@@ -366,6 +366,16 @@ impl Coordinator {
                 } => {
                     self.start_notify(snapshot.repository_id, task_id, sha, review_id);
                 }
+                Decision::StartAdoptNotifyJob { task_id, sha } => {
+                    self.start_adopt_notify(snapshot.repository_id, task_id, sha);
+                }
+                Decision::StartAdoptCodeJob { task_id, sha } => {
+                    self.start_automatic(
+                        snapshot.repository_id,
+                        task_id,
+                        CodeJobRequest::Adopt { head_sha: sha },
+                    );
+                }
                 Decision::StartCheckFailureNotifyJob {
                     task_id,
                     sha,
@@ -477,6 +487,38 @@ impl Coordinator {
                 Err(error) => {
                     eprintln!(
                         "usine: orchestrator wakeup for task {task_id} review {review_id} \
+                         failed: {error}"
+                    );
+                    (false, true)
+                }
+            };
+            coordinator.finish_run(task_id, delivered);
+            if retry && !coordinator.shutdown.is_cancelled() {
+                coordinator.retry_later();
+            }
+        });
+    }
+
+    fn start_adopt_notify(self: &Arc<Self>, repository_id: i64, task_id: i64, sha: String) {
+        let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
+            return;
+        };
+        let coordinator = Arc::clone(self);
+        self.tracker.spawn(async move {
+            let control = RunControl {
+                cancel: run.cancel.clone(),
+                shutdown: coordinator.shutdown.clone(),
+            };
+            let (delivered, retry) = match coordinator
+                .delivery
+                .notify_adoption_with_outcome(task_id, &sha, &control)
+                .await
+            {
+                Ok(NotifyOutcome::Delivered) => (true, false),
+                Ok(NotifyOutcome::Skipped) => (false, false),
+                Err(error) => {
+                    eprintln!(
+                        "usine: orchestrator adoption wakeup for task {task_id} head {sha} \
                          failed: {error}"
                     );
                     (false, true)

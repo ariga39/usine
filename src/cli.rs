@@ -336,15 +336,15 @@ pub enum TaskCommand {
         /// Durable Task identifier.
         task_id: i64,
     },
-    /// Record a review or failed-check decision for one exact head.
+    /// Record a review, failed-check, or external-head decision for one head.
     Decide {
         /// Durable Task identifier.
         task_id: i64,
-        /// Exact reviewed commit SHA bound to the decision.
+        /// Exact reviewed or externally pushed commit SHA bound to the decision.
         #[arg(long)]
         sha: String,
         /// GitHub review identifier bound to the decision; omit for terminal
-        /// selected-check failures.
+        /// selected-check failures or an external head.
         #[arg(long)]
         review_id: Option<i64>,
         /// Failed check run identifier from the check-failure wakeup; repeat
@@ -366,6 +366,7 @@ pub enum TaskCommand {
 pub enum DecisionArgument {
     Repair,
     Merge,
+    Adopt,
 }
 
 impl From<DecisionArgument> for crate::store::TaskDecision {
@@ -373,6 +374,7 @@ impl From<DecisionArgument> for crate::store::TaskDecision {
         match value {
             DecisionArgument::Repair => Self::Repair,
             DecisionArgument::Merge => Self::Merge,
+            DecisionArgument::Adopt => Self::Adopt,
         }
     }
 }

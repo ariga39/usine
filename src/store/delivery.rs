@@ -1106,9 +1106,9 @@ mod tests {
                 number: 12,
                 url: "https://example.invalid/pull/12".to_owned(),
                 state: "open".to_owned(),
-                head_sha: STALE.to_owned(),
+                head_sha: CANDIDATE.to_owned(),
                 head_ref: task.branch.clone().expect("branch"),
-                base_branch: "main".to_owned(),
+                base_branch: "release".to_owned(),
                 merged: false,
                 merge_commit_sha: None,
 
@@ -1116,7 +1116,7 @@ mod tests {
                 mergeable_state: None,
             },
         )
-        .expect("diverged pull request");
+        .expect("mismatched pull request");
         let snapshot = reconciliation_snapshots(&connection)
             .expect("snapshots")
             .into_iter()
