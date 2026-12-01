@@ -920,7 +920,10 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
-    use super::{fetch_branch, push_candidate, rev_parse, transient_push_failure};
+    use super::{
+        MergeTree, create_merge_commit, fetch_branch, merge_tree, push_candidate, rev_parse,
+        transient_push_failure,
+    };
 
     fn git(path: &Path, arguments: &[&str]) -> String {
         let output = Command::new("git")
@@ -976,6 +979,138 @@ mod tests {
         ] {
             assert!(!transient_push_failure(message), "{message}");
         }
+    }
+
+    #[tokio::test]
+    async fn host_merge_tree_creates_a_two_parent_commit_without_a_worktree() {
+        let temporary = TempDir::new().expect("temp");
+        let repository = temporary.path().join("repository");
+        let root = init_repository(&repository);
+        let candidate = {
+            std::fs::write(repository.join("candidate.txt"), "candidate\n").expect("file");
+            git(&repository, &["add", "."]);
+            git(
+                &repository,
+                &[
+                    "-c",
+                    "user.name=Usine Test",
+                    "-c",
+                    "user.email=usine@example.invalid",
+                    "commit",
+                    "-qm",
+                    "candidate",
+                ],
+            );
+            git(&repository, &["rev-parse", "HEAD"])
+        };
+        git(&repository, &["checkout", "-qb", "upstream", &root]);
+        std::fs::write(repository.join("upstream.txt"), "upstream\n").expect("file");
+        git(&repository, &["add", "."]);
+        git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "upstream",
+            ],
+        );
+        let upstream = git(&repository, &["rev-parse", "HEAD"]);
+
+        let tree = merge_tree(
+            repository.to_str().expect("path"),
+            &candidate,
+            &upstream,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("merge tree")
+        .expect("not interrupted");
+        let MergeTree::Clean(tree) = tree else {
+            panic!("independent additions must merge cleanly");
+        };
+        let merged = create_merge_commit(
+            repository.to_str().expect("path"),
+            &tree,
+            &candidate,
+            &upstream,
+            "Merge upstream",
+            "Usine Test",
+            "usine@example.invalid",
+        )
+        .await
+        .expect("merge commit");
+        assert_eq!(
+            git(&repository, &["rev-list", "--parents", "-n", "1", &merged])
+                .split_whitespace()
+                .count(),
+            3,
+            "the merge commit must have two parents"
+        );
+        assert_eq!(
+            git(&repository, &["show", &format!("{merged}:upstream.txt")]),
+            "upstream"
+        );
+        assert_eq!(
+            git(&repository, &["show", &format!("{merged}:candidate.txt")]),
+            "candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_merge_tree_reports_overlapping_changes_as_conflicts() {
+        let temporary = TempDir::new().expect("temp");
+        let repository = temporary.path().join("repository");
+        let root = init_repository(&repository);
+        std::fs::write(repository.join("README.md"), "candidate\n").expect("file");
+        git(&repository, &["add", "."]);
+        git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "candidate",
+            ],
+        );
+        let candidate = git(&repository, &["rev-parse", "HEAD"]);
+        git(&repository, &["checkout", "-qb", "upstream", &root]);
+        std::fs::write(repository.join("README.md"), "upstream\n").expect("file");
+        git(&repository, &["add", "."]);
+        git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "upstream",
+            ],
+        );
+        let upstream = git(&repository, &["rev-parse", "HEAD"]);
+
+        assert!(matches!(
+            merge_tree(
+                repository.to_str().expect("path"),
+                &candidate,
+                &upstream,
+                &CancellationToken::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("merge tree")
+            .expect("not interrupted"),
+            MergeTree::Conflicts
+        ));
     }
 
     #[tokio::test]
