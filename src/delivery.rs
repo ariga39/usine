@@ -1029,12 +1029,58 @@ impl DeliveryRuntime {
         else {
             return Ok(NotifyOutcome::Skipped);
         };
+        self.deliver_notify_job(job, sha, control).await
+    }
+
+    /// Wake the responsible orchestrator for terminal selected-check failures.
+    pub async fn notify_check_failure(
+        &self,
+        task_id: i64,
+        sha: &str,
+        failed_run_ids: &[i64],
+        control: &RunControl,
+    ) -> Result<()> {
+        self.notify_check_failure_with_outcome(task_id, sha, failed_run_ids, control)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn notify_check_failure_with_outcome(
+        &self,
+        task_id: i64,
+        sha: &str,
+        failed_run_ids: &[i64],
+        control: &RunControl,
+    ) -> Result<NotifyOutcome> {
+        let task = self
+            .engine
+            .with(|connection| store::get_task(connection, task_id))?;
+        let Some(job) = self.engine.with(|connection| {
+            store::start_check_failure_notify_job(
+                connection,
+                task.repository_id,
+                task_id,
+                sha,
+                failed_run_ids,
+            )
+        })?
+        else {
+            return Ok(NotifyOutcome::Skipped);
+        };
+        self.deliver_notify_job(job, sha, control).await
+    }
+
+    async fn deliver_notify_job(
+        &self,
+        job: store::NotifyJob,
+        sha: &str,
+        control: &RunControl,
+    ) -> Result<NotifyOutcome> {
         // Each new attempt uses the repository's current wake command so an
         // operator can configure or repair it after the Task was admitted.
-        // The payload keeps the Task's bound review trust, exact head, and
-        // triggering review identity.
+        // The payload keeps the Task's bound trigger identity and exact head.
         let Some(command) = self.engine.with(|connection| {
-            store::get_repository(connection, task.repository_id)
+            store::get_repository(connection, job.repository_id)
                 .map(|repository| repository.wake_command)
         })?
         else {
@@ -1047,7 +1093,20 @@ impl DeliveryRuntime {
             return Err(Error::unavailable(failure));
         };
         let payload = serde_json::to_string(&job.payload)?;
-        match run_wake_command(&command, &payload, task_id, sha, review_id, control).await {
+        let wake = if job.review_id == 0 {
+            run_check_failure_wake_command(
+                &command,
+                &payload,
+                job.task_id,
+                sha,
+                &job.failed_run_ids,
+                control,
+            )
+            .await
+        } else {
+            run_wake_command(&command, &payload, job.task_id, sha, job.review_id, control).await
+        };
+        match wake {
             WakeRun::Succeeded => {
                 self.engine.with(|connection| {
                     store::finish_notify_job(connection, job.id, CodeJobStatus::Succeeded, None)
@@ -1457,6 +1516,34 @@ async fn run_wake_command(
             ("USINE_TASK_ID", task_id.to_string()),
             ("USINE_NOTIFY_SHA", sha.to_owned()),
             ("USINE_NOTIFY_REVIEW_ID", review_id.to_string()),
+        ],
+        control,
+    )
+    .await
+}
+
+/// Run one configured host wake command for terminal selected-check failures.
+async fn run_check_failure_wake_command(
+    command: &str,
+    payload: &str,
+    task_id: i64,
+    sha: &str,
+    failed_run_ids: &[i64],
+    control: &RunControl,
+) -> WakeRun {
+    let failed_run_ids = failed_run_ids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    run_wake_command_with_environment(
+        command,
+        payload,
+        &[
+            ("USINE_TASK_ID", task_id.to_string()),
+            ("USINE_NOTIFY_SHA", sha.to_owned()),
+            ("USINE_NOTIFY_REVIEW_ID", "0".to_owned()),
+            ("USINE_NOTIFY_FAILED_RUN_IDS", failed_run_ids),
         ],
         control,
     )

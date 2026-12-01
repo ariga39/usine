@@ -390,7 +390,7 @@ async fn cancel_task(
 #[derive(Deserialize)]
 struct DecideTask {
     sha: String,
-    review_id: i64,
+    review_id: Option<i64>,
     decision: TaskDecision,
 }
 
@@ -399,8 +399,11 @@ async fn decide_task(
     RoutePath(id): RoutePath<i64>,
     Json(input): Json<DecideTask>,
 ) -> std::result::Result<Json<Task>, Error> {
-    let task = state.with(|connection| {
-        store::record_decision(connection, id, &input.sha, input.review_id, input.decision)
+    let task = state.with(|connection| match input.review_id {
+        Some(review_id) if review_id != 0 => {
+            store::record_decision(connection, id, &input.sha, review_id, input.decision)
+        }
+        _ => store::record_check_failure_decision(connection, id, &input.sha, input.decision),
     })?;
     state.coordinator.wake();
     Ok(Json(task))

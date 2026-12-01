@@ -31,6 +31,19 @@ pub enum Decision {
         sha: String,
         review_id: i64,
     },
+    /// Wake the responsible orchestrator once for terminal selected-check
+    /// failures on the exact candidate.
+    StartCheckFailureNotifyJob {
+        task_id: i64,
+        sha: String,
+        failed_run_ids: Vec<i64>,
+    },
+    /// Start one repair `CodeJob` for the exact failed selected checks.
+    StartCheckFailureRepairCodeJob {
+        task_id: i64,
+        reviewed_sha: String,
+        failed_run_ids: Vec<i64>,
+    },
     /// Push the verified candidate and create or reuse its pull request.
     StartPublishJob { task_id: i64, expected_sha: String },
     /// Finish without merging once the exact PR head is still cleared.
@@ -234,7 +247,7 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
         return false;
     }
     for name in &proposal.required_checks {
-        let passes = selected_check_passes(proposal.head_checks.iter().filter_map(|check| {
+        let latest = latest_check_results(proposal.head_checks.iter().filter_map(|check| {
             (&check.name == name).then_some((
                 check.check_suite_id,
                 check.run_id,
@@ -242,6 +255,10 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
                 check.conclusion.as_deref(),
             ))
         }));
+        let passes = !latest.is_empty()
+            && latest
+                .values()
+                .all(|(_, status, conclusion)| check_passed_parts(status, *conclusion));
         if !passes {
             return false;
         }
@@ -340,7 +357,9 @@ pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
         if !snapshot.author_configured
             && matches!(
                 decision,
-                Decision::StartRepairCodeJob { .. } | Decision::StartSyncCodeJob { .. }
+                Decision::StartRepairCodeJob { .. }
+                    | Decision::StartSyncCodeJob { .. }
+                    | Decision::StartCheckFailureRepairCodeJob { .. }
             )
         {
             return Decision::Idle;
@@ -574,16 +593,22 @@ pub(crate) fn decide_delivery(
         return sync_decision(snapshot, task_id, &candidate_sha, &pr.base_sha);
     }
     if verdict.approved {
-        if !selected_checks_pass(settings, snapshot, &candidate_sha) {
-            return Decision::Idle;
-        }
-        if !task.authorization.merge {
-            return Decision::FinishReviewedPr {
-                task_id,
-                expected_sha: candidate_sha,
-            };
-        }
-        return merge_or_sync(snapshot, task_id, &candidate_sha, pr.number, pr);
+        return match selected_check_outcome(settings, snapshot, &candidate_sha) {
+            SelectedCheckOutcome::Passed => {
+                if !task.authorization.merge {
+                    Decision::FinishReviewedPr {
+                        task_id,
+                        expected_sha: candidate_sha,
+                    }
+                } else {
+                    merge_or_sync(snapshot, task_id, &candidate_sha, pr.number, pr)
+                }
+            }
+            SelectedCheckOutcome::Pending => Decision::Idle,
+            SelectedCheckOutcome::Failed(failures) => {
+                decide_check_failure(snapshot, task_id, &candidate_sha, &failures)
+            }
+        };
     }
 
     // A decision is bound to its exact `(sha, review_id)` and only applies to
@@ -592,7 +617,12 @@ pub(crate) fn decide_delivery(
     // precedence over an earlier `merge` decision.
     let Some(trigger) = latest_commented(reviews.iter().copied(), &settings.trusted_reviewers)
     else {
-        return Decision::Idle;
+        return match selected_check_outcome(settings, snapshot, &candidate_sha) {
+            SelectedCheckOutcome::Failed(failures) => {
+                decide_check_failure(snapshot, task_id, &candidate_sha, &failures)
+            }
+            SelectedCheckOutcome::Pending | SelectedCheckOutcome::Passed => Decision::Idle,
+        };
     };
     if let Some(decision) = snapshot
         .decisions
@@ -614,19 +644,26 @@ pub(crate) fn decide_delivery(
                     }
                 }
             }
-            TaskDecision::Merge => {
-                if !selected_checks_pass(settings, snapshot, &candidate_sha) {
-                    return Decision::Idle;
-                }
-                if task.authorization.merge {
-                    merge_or_sync(snapshot, task_id, &candidate_sha, pr.number, pr)
-                } else {
-                    Decision::FinishReviewedPr {
-                        task_id,
-                        expected_sha: candidate_sha,
+            TaskDecision::Merge => match selected_check_outcome(
+                settings,
+                snapshot,
+                &candidate_sha,
+            ) {
+                SelectedCheckOutcome::Passed => {
+                    if task.authorization.merge {
+                        merge_or_sync(snapshot, task_id, &candidate_sha, pr.number, pr)
+                    } else {
+                        Decision::FinishReviewedPr {
+                            task_id,
+                            expected_sha: candidate_sha,
+                        }
                     }
                 }
-            }
+                SelectedCheckOutcome::Pending => Decision::Idle,
+                SelectedCheckOutcome::Failed(failures) => {
+                    decide_check_failure(snapshot, task_id, &candidate_sha, &failures)
+                }
+            },
         };
     }
     match snapshot.notification(&trigger.sha, trigger.review_id) {
@@ -726,6 +763,53 @@ fn sync_decision(
     }
 }
 
+/// Route one terminal selected-check failure through the decision channel.
+fn decide_check_failure(
+    snapshot: &DeliveryTaskSnapshot,
+    task_id: i64,
+    sha: &str,
+    failures: &[FailedCheck],
+) -> Decision {
+    let failed_run_ids = failed_run_ids(failures);
+    if let Some(decision) = snapshot.decisions.iter().find(|decision| {
+        decision.sha == sha && decision.review_id == 0 && decision.failed_run_ids == failed_run_ids
+    }) {
+        return match decision.decision {
+            TaskDecision::Repair => {
+                if snapshot.repair_attempt(sha, 0).is_some() {
+                    Decision::Idle
+                } else {
+                    Decision::StartCheckFailureRepairCodeJob {
+                        task_id,
+                        reviewed_sha: sha.to_owned(),
+                        failed_run_ids,
+                    }
+                }
+            }
+            // A merge decision cannot override a failed selected check. Keep
+            // the exact failure visible until a rerun or repair changes it.
+            TaskDecision::Merge => Decision::Idle,
+        };
+    }
+    match snapshot.check_failure_notification(sha, &failed_run_ids) {
+        None => Decision::StartCheckFailureNotifyJob {
+            task_id,
+            sha: sha.to_owned(),
+            failed_run_ids,
+        },
+        Some(notify) => match notify.status {
+            crate::store::CodeJobStatus::Failed | crate::store::CodeJobStatus::Interrupted => {
+                Decision::StartCheckFailureNotifyJob {
+                    task_id,
+                    sha: sha.to_owned(),
+                    failed_run_ids,
+                }
+            }
+            _ => Decision::Idle,
+        },
+    }
+}
+
 /// Select the newest trusted submitted `COMMENTED` review on the head.
 pub fn latest_commented<'a>(
     reviews: impl Iterator<Item = &'a ReviewFact>,
@@ -745,40 +829,111 @@ pub fn latest_commented<'a>(
         })
 }
 
-/// Whether every selected CI check passed on the exact candidate commit.
+/// One failed attempt among the latest selected checks on a candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedCheck {
+    pub name: String,
+    pub run_id: i64,
+    pub check_suite_id: i64,
+    pub conclusion: Option<String>,
+}
+
+/// The current outcome of every selected check on one exact SHA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectedCheckOutcome {
+    /// No selected check has reported yet, or a latest attempt is unfinished.
+    Pending,
+    /// Every latest selected attempt completed successfully.
+    Passed,
+    /// At least one latest selected attempt completed with a non-success result.
+    Failed(Vec<FailedCheck>),
+}
+
+/// Classify every selected check by the latest attempt of each source.
 ///
 /// GitHub replaces the check runs of a workflow run when it is rerun, but keeps
 /// that run's check suite. Runs are therefore grouped by their check suite and
 /// each source is judged by its latest run ID. A rerun supersedes its own
 /// earlier failure, while a same-named check from an independent workflow
-/// remains a separate source that must pass on its own. A latest run that is
-/// still pending keeps the caller waiting instead of failing.
+/// remains a separate source that must pass on its own. A terminal failure in
+/// any source is reported even while another source is still pending.
 ///
 /// Without a check suite, a check run ID cannot be paired with another source.
 /// Each such ID then stands alone, so one same-named result never supersedes an
 /// unrelated one. Refreshing the same ID replaces that ID's own outcome.
-pub fn selected_checks_pass(
+pub fn selected_check_outcome(
     settings: &DeliverySettings,
     snapshot: &DeliveryTaskSnapshot,
     sha: &str,
-) -> bool {
-    settings.checks.iter().all(|name| {
-        selected_check_passes(snapshot.checks_for(sha).filter_map(|check| {
+) -> SelectedCheckOutcome {
+    let mut any = false;
+    let mut pending = false;
+    let mut failures = Vec::new();
+    for name in &settings.checks {
+        let latest = latest_check_results(snapshot.checks_for(sha).filter_map(|check| {
             (&check.name == name).then_some((
                 check.check_suite_id,
                 check.run_id,
                 check.status.as_str(),
                 check.conclusion.as_deref(),
             ))
-        }))
-    })
+        }));
+        for (source, (run_id, status, conclusion)) in latest {
+            any = true;
+            if check_passed_parts(status, conclusion) {
+                continue;
+            }
+            if status.eq_ignore_ascii_case("completed") {
+                failures.push(FailedCheck {
+                    name: name.clone(),
+                    run_id,
+                    check_suite_id: if source.0 { source.1 } else { 0 },
+                    conclusion: conclusion.map(str::to_owned),
+                });
+            } else {
+                pending = true;
+            }
+        }
+    }
+    if !failures.is_empty() {
+        failures.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.check_suite_id.cmp(&right.check_suite_id))
+                .then_with(|| left.run_id.cmp(&right.run_id))
+        });
+        SelectedCheckOutcome::Failed(failures)
+    } else if !any || pending {
+        SelectedCheckOutcome::Pending
+    } else {
+        SelectedCheckOutcome::Passed
+    }
 }
 
-/// Judge each distinct source by its latest attempt, then require every source
-/// to pass. An absent suite makes the check run ID itself the source identity.
-fn selected_check_passes<'a>(
-    checks: impl Iterator<Item = (i64, i64, &'a str, Option<&'a str>)>,
+/// Whether every selected CI check passed on the exact candidate commit.
+pub fn selected_checks_pass(
+    settings: &DeliverySettings,
+    snapshot: &DeliveryTaskSnapshot,
+    sha: &str,
 ) -> bool {
+    selected_check_outcome(settings, snapshot, sha) == SelectedCheckOutcome::Passed
+}
+
+/// The sorted, deduplicated run IDs of the current terminal selected failures.
+pub fn failed_run_ids(failures: &[FailedCheck]) -> Vec<i64> {
+    let mut ids = failures
+        .iter()
+        .map(|failure| failure.run_id)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Judge each distinct source by its latest attempt.
+fn latest_check_results<'a>(
+    checks: impl Iterator<Item = (i64, i64, &'a str, Option<&'a str>)>,
+) -> std::collections::BTreeMap<(bool, i64), (i64, &'a str, Option<&'a str>)> {
     let mut latest = std::collections::BTreeMap::new();
     for (check_suite_id, run_id, status, conclusion) in checks {
         let source = if check_suite_id == 0 {
@@ -793,10 +948,7 @@ fn selected_check_passes<'a>(
             }
         }
     }
-    !latest.is_empty()
-        && latest
-            .values()
-            .all(|(_, status, conclusion)| check_passed_parts(status, *conclusion))
+    latest
 }
 
 fn check_passed_parts(status: &str, conclusion: Option<&str>) -> bool {
@@ -1754,7 +1906,14 @@ mod tests {
             check_run_in_suite(100, 10, CANDIDATE, "completed", Some("success")),
             check_run_in_suite(100, 11, CANDIDATE, "completed", Some("failure")),
         ];
-        assert_eq!(decide(&snapshot), Decision::Idle);
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![11],
+            }
+        );
     }
 
     #[test]
@@ -1774,7 +1933,14 @@ mod tests {
             check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
             check_run_in_suite(200, 11, CANDIDATE, "completed", Some("success")),
         ];
-        assert_eq!(decide(&snapshot), Decision::Idle);
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![10],
+            }
+        );
     }
 
     #[test]
@@ -1811,7 +1977,14 @@ mod tests {
             check_run(10, CANDIDATE, "completed", Some("failure")),
             check_run(11, CANDIDATE, "completed", Some("success")),
         ];
-        assert_eq!(decide(&snapshot), Decision::Idle);
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![10],
+            }
+        );
     }
 
     #[test]
@@ -1853,12 +2026,19 @@ mod tests {
     }
 
     #[test]
-    fn approved_with_failing_or_pending_ci_waits() {
-        for checks in [
-            vec![check(CANDIDATE, "completed", Some("failure"))],
-            vec![check(CANDIDATE, "in_progress", None)],
-            Vec::new(),
-        ] {
+    fn approved_with_failing_ci_routes_the_terminal_failure_and_pending_ci_waits() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks =
+            vec![check(CANDIDATE, "completed", Some("failure"))];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![1],
+            }
+        );
+        for checks in [vec![check(CANDIDATE, "in_progress", None)], Vec::new()] {
             let mut snapshot = approved_snapshot();
             snapshot.delivery_task.as_mut().expect("task").checks = checks;
             assert_eq!(decide(&snapshot), Decision::Idle);
@@ -2068,6 +2248,129 @@ mod tests {
         ));
     }
 
+    fn check_failure_snapshot(checks: Vec<CheckFact>) -> RepositorySnapshot {
+        let mut snapshot = changes_requested_snapshot(Vec::new());
+        snapshot.delivery_task.as_mut().expect("task").checks = checks;
+        snapshot
+    }
+
+    #[test]
+    fn a_terminal_selected_check_failure_requests_one_wakeup() {
+        let snapshot =
+            check_failure_snapshot(vec![check_run(10, CANDIDATE, "completed", Some("failure"))]);
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![10],
+            }
+        );
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![10],
+            },
+            "unchanged failure facts converge on the same wakeup"
+        );
+    }
+
+    #[test]
+    fn pending_latest_checks_keep_waiting_without_a_failure_wakeup() {
+        let snapshot = check_failure_snapshot(vec![check_run(10, CANDIDATE, "in_progress", None)]);
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn a_successful_rerun_resumes_the_approved_delivery() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
+            check_run_in_suite(100, 11, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+            },
+            "the latest run of the same workflow supersedes its failure"
+        );
+    }
+
+    #[test]
+    fn an_independent_workflow_failure_is_not_cleared_by_a_later_success() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
+            check_run_in_suite(200, 11, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![10],
+            }
+        );
+    }
+
+    #[test]
+    fn a_successful_rerun_does_not_reuse_an_older_failure_wakeup() {
+        let mut snapshot =
+            check_failure_snapshot(vec![check_run(10, CANDIDATE, "completed", Some("failure"))]);
+        snapshot.delivery_task.as_mut().expect("task").notifications =
+            vec![crate::store::NotifyAttempt {
+                sha: CANDIDATE.to_owned(),
+                review_id: 0,
+                failed_run_ids: vec![10],
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+        snapshot.delivery_task.as_mut().expect("task").checks =
+            vec![check_run(11, CANDIDATE, "completed", Some("failure"))];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![11],
+            },
+            "a new failed run identity needs its own wakeup"
+        );
+    }
+
+    #[test]
+    fn a_check_failure_repair_decision_starts_one_repair() {
+        let mut snapshot =
+            check_failure_snapshot(vec![check_run(10, CANDIDATE, "completed", Some("failure"))]);
+        snapshot.delivery_task.as_mut().expect("task").decisions =
+            vec![crate::store::DecisionFact {
+                sha: CANDIDATE.to_owned(),
+                review_id: 0,
+                failed_run_ids: vec![10],
+                decision: crate::store::TaskDecision::Repair,
+                created_at_ms: 1,
+            }];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![10],
+            }
+        );
+        snapshot.delivery_task.as_mut().expect("task").repairs =
+            vec![crate::store::RepairAttempt {
+                source_sha: CANDIDATE.to_owned(),
+                review_id: 0,
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
     fn commented_snapshot() -> RepositorySnapshot {
         let mut snapshot = approved_snapshot();
         let delivery = snapshot.delivery_task.as_mut().expect("task");
@@ -2083,6 +2386,7 @@ mod tests {
         crate::store::DecisionFact {
             sha: CANDIDATE.to_owned(),
             review_id,
+            failed_run_ids: Vec::new(),
             decision,
             created_at_ms: 1,
         }
@@ -2117,6 +2421,7 @@ mod tests {
             vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
                 review_id: 5,
+                failed_run_ids: Vec::new(),
                 status: crate::store::CodeJobStatus::Succeeded,
             }];
         assert_eq!(decide(&snapshot), Decision::Idle);
@@ -2133,6 +2438,7 @@ mod tests {
                 vec![crate::store::NotifyAttempt {
                     sha: CANDIDATE.to_owned(),
                     review_id: 5,
+                    failed_run_ids: Vec::new(),
                     status,
                 }];
             assert_eq!(
@@ -2155,6 +2461,7 @@ mod tests {
         delivery.notifications = vec![crate::store::NotifyAttempt {
             sha: CANDIDATE.to_owned(),
             review_id: 5,
+            failed_run_ids: Vec::new(),
             status: crate::store::CodeJobStatus::Succeeded,
         }];
         assert_eq!(
@@ -2176,6 +2483,7 @@ mod tests {
             delivery.notifications = vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
                 review_id: 5,
+                failed_run_ids: Vec::new(),
                 status: crate::store::CodeJobStatus::Succeeded,
             }];
         }
@@ -2226,6 +2534,7 @@ mod tests {
             delivery.notifications = vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
                 review_id: 5,
+                failed_run_ids: Vec::new(),
                 status: crate::store::CodeJobStatus::Succeeded,
             }];
         }
@@ -2246,6 +2555,7 @@ mod tests {
         delivery.notifications = vec![crate::store::NotifyAttempt {
             sha: CANDIDATE.to_owned(),
             review_id: 5,
+            failed_run_ids: Vec::new(),
             status: crate::store::CodeJobStatus::Succeeded,
         }];
         delivery.checks = vec![check(CANDIDATE, "completed", Some("success"))];
@@ -2276,6 +2586,7 @@ mod tests {
             delivery.notifications = vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
                 review_id: 5,
+                failed_run_ids: Vec::new(),
                 status: crate::store::CodeJobStatus::Succeeded,
             }];
             delivery.reviews.push(review_at(
@@ -2306,6 +2617,7 @@ mod tests {
             delivery.notifications = vec![crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
                 review_id: 5,
+                failed_run_ids: Vec::new(),
                 status: crate::store::CodeJobStatus::Succeeded,
             }];
             delivery.checks = vec![check(CANDIDATE, "completed", Some("success"))];
@@ -2334,6 +2646,7 @@ mod tests {
             .push(crate::store::NotifyAttempt {
                 sha: CANDIDATE.to_owned(),
                 review_id: 6,
+                failed_run_ids: Vec::new(),
                 status: crate::store::CodeJobStatus::Succeeded,
             });
         assert_eq!(
@@ -2350,12 +2663,14 @@ mod tests {
         delivery.decisions = vec![crate::store::DecisionFact {
             sha: STALE.to_owned(),
             review_id: 5,
+            failed_run_ids: Vec::new(),
             decision: crate::store::TaskDecision::Merge,
             created_at_ms: 1,
         }];
         delivery.notifications = vec![crate::store::NotifyAttempt {
             sha: CANDIDATE.to_owned(),
             review_id: 5,
+            failed_run_ids: Vec::new(),
             status: crate::store::CodeJobStatus::Succeeded,
         }];
         delivery.checks = vec![check(CANDIDATE, "completed", Some("success"))];

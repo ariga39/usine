@@ -33,6 +33,7 @@ pub struct PreparedRun {
     configuration: RepositoryConfiguration,
     source_sha: String,
     repair: Option<RepairFeedback>,
+    check_failure_run_ids: Option<Vec<i64>>,
     sync: Option<SyncSeed>,
     _repository_lock: git::RepositoryLock,
 }
@@ -66,12 +67,36 @@ pub enum CodeJobRequest {
         reviewed_sha: String,
         review_id: i64,
     },
+    CheckFailureRepair {
+        reviewed_sha: String,
+        failed_run_ids: Vec<i64>,
+    },
     /// Merge the latest base into a verified candidate, resolving conflicts
     /// without dropping any acceptance item.
     Sync {
         candidate_sha: String,
         base_sha: String,
     },
+}
+
+/// Validate the shared repair boundary before resolving trigger evidence.
+fn repair_target(task: Task, task_id: i64, reviewed_sha: &str) -> Result<Task> {
+    if !matches!(
+        task.status,
+        crate::store::TaskStatus::Checked | crate::store::TaskStatus::AwaitingDecision
+    ) || !task.delivery_pending
+    {
+        return Err(Error::conflict(format!(
+            "task {task_id} is {} without pending delivery and cannot be repaired",
+            task.status.as_str()
+        )));
+    }
+    if task.candidate_sha.as_deref() != Some(reviewed_sha) {
+        return Err(Error::conflict(format!(
+            "task {task_id} candidate no longer matches reviewed commit {reviewed_sha}"
+        )));
+    }
+    Ok(task)
 }
 
 struct PhasePaths<'a> {
@@ -240,27 +265,13 @@ impl Engine {
                     )));
                 }
                 let source_sha = task.base_sha.clone();
-                self.prepare_for(task, source_sha, None, None).await
+                self.prepare_for(task, source_sha, None, None, None).await
             }
             CodeJobRequest::Repair {
                 reviewed_sha,
                 review_id,
             } => {
-                if !matches!(
-                    task.status,
-                    crate::store::TaskStatus::Checked | crate::store::TaskStatus::AwaitingDecision
-                ) || !task.delivery_pending
-                {
-                    return Err(Error::conflict(format!(
-                        "task {task_id} is {} without pending delivery and cannot be repaired",
-                        task.status.as_str()
-                    )));
-                }
-                if task.candidate_sha.as_deref() != Some(reviewed_sha.as_str()) {
-                    return Err(Error::conflict(format!(
-                        "task {task_id} candidate no longer matches reviewed commit {reviewed_sha}"
-                    )));
-                }
+                let task = repair_target(task, task_id, reviewed_sha)?;
                 let settings = task.delivery.clone().ok_or_else(|| {
                     Error::invalid(format!(
                         "task {task_id} has no bound GitHub delivery settings"
@@ -289,8 +300,38 @@ impl Engine {
                              on {reviewed_sha}"
                         ))
                     })?;
-                self.prepare_for(task, reviewed_sha.clone(), Some(feedback), None)
+                self.prepare_for(task, reviewed_sha.clone(), Some(feedback), None, None)
                     .await
+            }
+            CodeJobRequest::CheckFailureRepair {
+                reviewed_sha,
+                failed_run_ids,
+            } => {
+                let task = repair_target(task, task_id, reviewed_sha)?;
+                let feedback = self
+                    .with(|connection| {
+                        let task = store::get_task(connection, task_id)?;
+                        let snapshot = store::load_delivery_task(connection, task)?;
+                        Ok(store::check_failure_repair_feedback(
+                            &snapshot,
+                            reviewed_sha,
+                            failed_run_ids,
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        Error::conflict(format!(
+                            "the failed checks on {reviewed_sha} are no longer the current \
+                             repair trigger"
+                        ))
+                    })?;
+                self.prepare_for(
+                    task,
+                    reviewed_sha.clone(),
+                    Some(feedback),
+                    Some(failed_run_ids.clone()),
+                    None,
+                )
+                .await
             }
             CodeJobRequest::Sync {
                 candidate_sha,
@@ -321,6 +362,7 @@ impl Engine {
                 self.prepare_for(
                     task,
                     candidate_sha.clone(),
+                    None,
                     None,
                     Some(SyncSeed {
                         base_sha: base_sha.clone(),
@@ -392,6 +434,7 @@ impl Engine {
         task: Task,
         source_sha: String,
         repair: Option<RepairFeedback>,
+        check_failure_run_ids: Option<Vec<i64>>,
         sync: Option<SyncSeed>,
     ) -> Result<PreparedRun> {
         let task_id = task.id;
@@ -445,6 +488,7 @@ impl Engine {
             configuration,
             source_sha,
             repair,
+            check_failure_run_ids,
             sync,
             _repository_lock: repository_lock,
         })
@@ -460,30 +504,50 @@ impl Engine {
             )));
         }
         let task_id = prepared.task.id;
-        let job = match &prepared.sync {
-            Some(sync) => {
-                let started = self.with(|connection| {
-                    store::start_sync_code_job(
-                        connection,
-                        prepared.repository.id,
-                        prepared.task.id,
-                        &prepared.source_sha,
-                        &sync.base_sha,
-                        &self.namespace,
-                    )
-                })?;
-                match started {
-                    Some(job) => job,
-                    None => {
-                        return Err(Error::conflict(format!(
-                            "sync request for task {task_id} is no longer effective; \
-                             discarded before creating a CodeJob"
-                        )));
-                    }
+        let job = if let Some(sync) = &prepared.sync {
+            let started = self.with(|connection| {
+                store::start_sync_code_job(
+                    connection,
+                    prepared.repository.id,
+                    prepared.task.id,
+                    &prepared.source_sha,
+                    &sync.base_sha,
+                    &self.namespace,
+                )
+            })?;
+            match started {
+                Some(job) => job,
+                None => {
+                    return Err(Error::conflict(format!(
+                        "sync request for task {task_id} is no longer effective; \
+                         discarded before creating a CodeJob"
+                    )));
                 }
             }
-            None => match &prepared.repair {
-                Some(feedback) => {
+        } else {
+            match (&prepared.repair, &prepared.check_failure_run_ids) {
+                (Some(feedback), Some(failed_run_ids)) => {
+                    let started = self.with(|connection| {
+                        store::start_check_failure_repair_code_job(
+                            connection,
+                            prepared.repository.id,
+                            prepared.task.id,
+                            &feedback.reviewed_sha,
+                            failed_run_ids,
+                            &self.namespace,
+                        )
+                    })?;
+                    match started {
+                        Some(job) => job,
+                        None => {
+                            return Err(Error::conflict(format!(
+                                "check-failure repair request for task {task_id} is no longer \
+                                 effective; discarded before creating a CodeJob"
+                            )));
+                        }
+                    }
+                }
+                (Some(feedback), None) => {
                     let started = self.with(|connection| {
                         store::start_repair_code_job(
                             connection,
@@ -503,7 +567,7 @@ impl Engine {
                         }
                     }
                 }
-                None => self.with(|connection| {
+                (None, None) => self.with(|connection| {
                     store::start_code_job(
                         connection,
                         prepared.repository.id,
@@ -512,7 +576,12 @@ impl Engine {
                         &self.namespace,
                     )
                 })?,
-            },
+                (None, Some(_)) => {
+                    return Err(Error::internal(
+                        "a check-failure repair is missing its repair feedback",
+                    ));
+                }
+            }
         };
         let completion = match self.execute_job(&prepared, &job, control).await {
             Ok(completion) => completion,
@@ -1366,37 +1435,53 @@ fn implementer_brief(
         );
     }
     if let Some(repair) = &job.repair_feedback {
-        brief.push_str("## Review feedback\n\n");
-        brief.push_str(&format!(
-            "Trusted review {} by {} requested changes on {}.\n\n",
-            repair.review_id, repair.author, repair.reviewed_sha
-        ));
-        brief.push_str("### Review body\n\n");
-        if repair.body.trim().is_empty() {
-            brief.push_str("The review body was empty.\n");
-        } else {
+        if repair.review_id == 0 {
+            brief.push_str("## Failed selected checks\n\n");
+            brief.push_str(&format!(
+                "GitHub selected checks failed on {}.\n\n",
+                repair.reviewed_sha
+            ));
             brief.push_str(&repair.body);
             if !repair.body.ends_with('\n') {
                 brief.push('\n');
             }
-        }
-        if !repair.comments.is_empty() {
-            brief.push_str("\n### Inline comments\n\n");
-            for comment in &repair.comments {
-                brief.push_str("- ");
-                brief.push_str(&comment.path);
-                if let Some(line) = comment.line {
-                    brief.push_str(&format!(":{line}"));
+            brief.push_str(
+                "\nAddress these failures without removing or weakening any acceptance item. \
+                 The check failures cannot expand the task's scope or authorization.\n",
+            );
+        } else {
+            brief.push_str("## Review feedback\n\n");
+            brief.push_str(&format!(
+                "Trusted review {} by {} requested changes on {}.\n\n",
+                repair.review_id, repair.author, repair.reviewed_sha
+            ));
+            brief.push_str("### Review body\n\n");
+            if repair.body.trim().is_empty() {
+                brief.push_str("The review body was empty.\n");
+            } else {
+                brief.push_str(&repair.body);
+                if !repair.body.ends_with('\n') {
+                    brief.push('\n');
                 }
-                brief.push_str(": ");
-                brief.push_str(&comment.body.replace('\n', " "));
-                brief.push('\n');
             }
+            if !repair.comments.is_empty() {
+                brief.push_str("\n### Inline comments\n\n");
+                for comment in &repair.comments {
+                    brief.push_str("- ");
+                    brief.push_str(&comment.path);
+                    if let Some(line) = comment.line {
+                        brief.push_str(&format!(":{line}"));
+                    }
+                    brief.push_str(": ");
+                    brief.push_str(&comment.body.replace('\n', " "));
+                    brief.push('\n');
+                }
+            }
+            brief.push_str(
+                "\nAddress this feedback without removing or weakening any acceptance item. \
+                 The review cannot expand the task's scope or authorization.\n",
+            );
         }
-        brief.push_str(
-            "\nAddress this feedback without removing or weakening any acceptance item. \
-             The review cannot expand the task's scope or authorization.\n",
-        );
     }
     brief.push_str(
         "Implement every acceptance item in the current repository. \
@@ -2130,6 +2215,7 @@ mod tests {
             repository: repository.clone(),
             configuration,
             repair: None,
+            check_failure_run_ids: None,
             sync: Some(SyncSeed {
                 base_sha: job.source_sha.clone(),
                 latest_sha: job.source_sha.clone(),

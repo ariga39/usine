@@ -140,18 +140,27 @@ pub fn start_code_job(
     Ok(job)
 }
 
-/// Create one durable repair `CodeJob` for its exact triggering review.
+/// The exact fact that owns one repair `CodeJob`.
+enum RepairTrigger<'a> {
+    Review(&'a RepairFeedback),
+    CheckFailure {
+        reviewed_sha: &'a str,
+        failed_run_ids: &'a [i64],
+    },
+}
+
+/// Create one durable repair `CodeJob` for its exact trigger.
 ///
 /// The insertion transaction re-evaluates the effective delivery decision over
 /// the current durable facts, so an asynchronous preflight cannot start a
-/// repair after the head moved or a trusted approval superseded the review.
-/// The partial unique index on `(task_id, source_sha, repair_review_id)` is the
-/// authority for at-most-once repair dispatch per `(sha, review_id)`.
-pub fn start_repair_code_job(
+/// repair after the head moved, a trusted approval superseded the review, or a
+/// successful CI rerun cleared its failure. Review and check-failure repairs
+/// share the same decision check, at-most-once insertion, and Task release.
+fn start_repair_code_job_for(
     connection: &mut Connection,
     repository_id: i64,
     task_id: i64,
-    feedback: &RepairFeedback,
+    trigger: RepairTrigger<'_>,
     vm_namespace: &str,
 ) -> Result<Option<CodeJob>> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -170,36 +179,74 @@ pub fn start_repair_code_job(
             "task {task_id} has no bound GitHub delivery settings"
         ))
     })?;
-    let decision = crate::reconcile::decide_delivery(&settings, &snapshot);
-    let requested = matches!(
-        decision,
-        crate::reconcile::Decision::StartRepairCodeJob {
-            task_id: decision_task,
-            ref reviewed_sha,
-            review_id: decision_review,
-        } if decision_task == task_id
-            && reviewed_sha == &feedback.reviewed_sha
-            && decision_review == feedback.review_id
-    );
+    let requested = match &trigger {
+        RepairTrigger::Review(feedback) => matches!(
+            crate::reconcile::decide_delivery(&settings, &snapshot),
+            crate::reconcile::Decision::StartRepairCodeJob {
+                task_id: decision_task,
+                ref reviewed_sha,
+                review_id: decision_review,
+            } if decision_task == task_id
+                && reviewed_sha == &feedback.reviewed_sha
+                && decision_review == feedback.review_id
+        ),
+        RepairTrigger::CheckFailure {
+            reviewed_sha,
+            failed_run_ids,
+        } => {
+            let mut failed_run_ids = failed_run_ids.to_vec();
+            failed_run_ids.sort_unstable();
+            failed_run_ids.dedup();
+            matches!(
+                crate::reconcile::decide_delivery(&settings, &snapshot),
+                crate::reconcile::Decision::StartCheckFailureRepairCodeJob {
+                    task_id: decision_task,
+                    reviewed_sha: ref decision_sha,
+                    failed_run_ids: ref decision_run_ids,
+                } if decision_task == task_id
+                    && decision_sha == reviewed_sha
+                    && decision_run_ids == &failed_run_ids
+            )
+        }
+    };
     if !requested {
         return Ok(None);
     }
-    let allow_commented = repair_decision_exists(
-        &transaction,
-        task_id,
-        &feedback.reviewed_sha,
-        feedback.review_id,
-    )?;
-    let Some(feedback) = repair_feedback(
-        &transaction,
-        task_id,
-        &feedback.reviewed_sha,
-        feedback.review_id,
-        &settings.trusted_reviewers,
-        allow_commented,
-    )?
-    else {
-        return Ok(None);
+    let feedback = match &trigger {
+        RepairTrigger::Review(feedback) => {
+            let allow_commented = repair_decision_exists(
+                &transaction,
+                task_id,
+                &feedback.reviewed_sha,
+                feedback.review_id,
+            )?;
+            let Some(feedback) = repair_feedback(
+                &transaction,
+                task_id,
+                &feedback.reviewed_sha,
+                feedback.review_id,
+                &settings.trusted_reviewers,
+                allow_commented,
+            )?
+            else {
+                return Ok(None);
+            };
+            feedback
+        }
+        RepairTrigger::CheckFailure {
+            reviewed_sha,
+            failed_run_ids,
+        } => {
+            let mut failed_run_ids = failed_run_ids.to_vec();
+            failed_run_ids.sort_unstable();
+            failed_run_ids.dedup();
+            let Some(feedback) =
+                check_failure_repair_feedback(&snapshot, reviewed_sha, &failed_run_ids)
+            else {
+                return Ok(None);
+            };
+            feedback
+        }
     };
     let job = insert_code_job(
         &transaction,
@@ -210,8 +257,8 @@ pub fn start_repair_code_job(
         Some(&feedback),
         None,
     )?;
-    // A newer `CHANGES_REQUESTED` supersedes an outstanding COMMENTED
-    // decision, so the freshly inserted repair must be executable immediately.
+    // A superseding review or a changed failure identity cannot inherit this
+    // repair, so the freshly inserted job is executable immediately.
     transaction.execute(
         "UPDATE tasks SET status = ?1, failure = NULL WHERE id = ?2 AND status = ?3",
         params![CHECKED, task_id, AWAITING_DECISION],
@@ -277,6 +324,44 @@ pub fn start_sync_code_job(
     )?;
     transaction.commit()?;
     Ok(Some(job))
+}
+
+/// Create one durable repair `CodeJob` for its exact triggering review.
+pub fn start_repair_code_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    feedback: &RepairFeedback,
+    vm_namespace: &str,
+) -> Result<Option<CodeJob>> {
+    start_repair_code_job_for(
+        connection,
+        repository_id,
+        task_id,
+        RepairTrigger::Review(feedback),
+        vm_namespace,
+    )
+}
+
+/// Create one durable repair `CodeJob` for the exact terminal check failures.
+pub fn start_check_failure_repair_code_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    reviewed_sha: &str,
+    failed_run_ids: &[i64],
+    vm_namespace: &str,
+) -> Result<Option<CodeJob>> {
+    start_repair_code_job_for(
+        connection,
+        repository_id,
+        task_id,
+        RepairTrigger::CheckFailure {
+            reviewed_sha,
+            failed_run_ids,
+        },
+        vm_namespace,
+    )
 }
 
 fn insert_code_job(
