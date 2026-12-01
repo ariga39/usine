@@ -3586,6 +3586,57 @@ exit 0
     }
 
     #[tokio::test]
+    async fn a_dirty_review_only_pull_request_finishes_reviewed_without_sync() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture.remote.lock().expect("pulls")[0]["mergeable_state"] = json!("dirty");
+
+        fixture
+            .runtime
+            .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("a review-only Task finishes at its approved verified head");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::ReviewedPr);
+        assert_eq!(
+            task.candidate_sha.as_deref(),
+            Some(fixture.candidate.as_str())
+        );
+        let jobs = fixture
+            .runtime
+            .engine
+            .with(|connection| store::list_code_jobs(connection, Some(fixture.task_id)))
+            .expect("code jobs");
+        assert!(
+            jobs.iter().all(|job| job.sync_base_sha.is_none()),
+            "a review-only Task must not start a sync CodeJob"
+        );
+        let sync_requests: i64 = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM delivery_jobs \
+                     WHERE task_id = ?1 AND sync_base_sha IS NOT NULL",
+                    [fixture.task_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("sync requests");
+        assert_eq!(sync_requests, 0);
+    }
+
+    #[tokio::test]
     async fn a_matching_human_merge_after_reviewed_pr_is_observed_and_recorded() {
         let fixture = Fixture::new(false).await;
         let control = RunControl::detached();

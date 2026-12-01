@@ -563,10 +563,14 @@ pub(crate) fn decide_delivery(
             review_id: trigger.review_id,
         };
     }
-    // A conflicting pull request cannot become mergeable through another
-    // merge attempt. Synchronize it as soon as GitHub reports the conflict,
-    // before review waits can strand the candidate on an outdated base.
-    if pr.mergeable_state.as_deref() == Some("dirty") && is_exact_sha(&pr.base_sha) {
+    // A conflicting merge-authorized pull request cannot become mergeable
+    // through another merge attempt. Synchronize it as soon as GitHub reports
+    // the conflict, before review waits can strand the candidate on an
+    // outdated base. A review-only Task still finishes at its verified head.
+    if task.authorization.merge
+        && pr.mergeable_state.as_deref() == Some("dirty")
+        && is_exact_sha(&pr.base_sha)
+    {
         return sync_decision(snapshot, task_id, &candidate_sha, &pr.base_sha);
     }
     if verdict.approved {
@@ -649,9 +653,10 @@ pub(crate) fn decide_delivery(
 
 /// Merge the exact head, or synchronize it first when the base moved.
 ///
-/// A `behind` pull request only needs synchronization once every other merge
-/// gate is satisfied. An explicit request recorded by a rejected merge is
-/// honoured the same way, so a 405/409 from GitHub never fails the Task.
+/// Only merge-authorized Tasks reach this point. A `behind` pull request is
+/// still merged normally; synchronization happens only after a rejection the
+/// delivery side attributed to the moving base. A generic 405/409 without that
+/// evidence remains a terminal merge rejection rather than a sync request.
 fn merge_or_sync(
     snapshot: &DeliveryTaskSnapshot,
     task_id: i64,
@@ -1490,7 +1495,7 @@ mod tests {
 
     #[test]
     fn synchronizes_a_conflicting_head_before_review_waits() {
-        let mut snapshot = approved_snapshot();
+        let mut snapshot = merge_ready_snapshot();
         set_base(&mut snapshot, "dirty");
         assert_eq!(
             decide(&snapshot),
@@ -1499,6 +1504,20 @@ mod tests {
                 expected_sha: CANDIDATE.to_owned(),
                 base_sha: BASE.to_owned(),
             }
+        );
+    }
+
+    #[test]
+    fn a_dirty_review_only_pull_request_finishes_at_its_approved_head() {
+        let mut snapshot = approved_snapshot();
+        set_base(&mut snapshot, "dirty");
+        assert_eq!(
+            decide(&snapshot),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+            },
+            "a review-only Task never synchronizes and keeps its approved head"
         );
     }
 
