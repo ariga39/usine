@@ -560,17 +560,25 @@ pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<
             INTERRUPTED
         ],
     )?;
-    // A synchronized merge commit that was never verified is discarded. The
-    // Task keeps its last verified candidate and remains retryable.
+    // A synchronized merge commit that was never verified is discarded. Only
+    // roll back when the current candidate is exactly the interrupted sync's
+    // recorded candidate; a later successful sync or repair already produced
+    // the verified result and must survive restart.
     transaction.execute(
         "UPDATE tasks SET candidate_sha = (\
-             SELECT source_sha FROM code_jobs c WHERE c.task_id = tasks.id \
-             AND c.sync_base_sha IS NOT NULL ORDER BY c.id DESC LIMIT 1\
+             SELECT c.source_sha FROM code_jobs c \
+             WHERE c.task_id = tasks.id AND c.sync_base_sha IS NOT NULL \
+               AND c.id = (SELECT MAX(latest.id) FROM code_jobs latest \
+                           WHERE latest.task_id = tasks.id) \
+               AND c.status = ?1 AND c.candidate_sha = tasks.candidate_sha\
          ) \
-         WHERE status IN (?1, ?2) AND id IN (\
-             SELECT task_id FROM code_jobs \
-             WHERE status = ?3 AND sync_base_sha IS NOT NULL)",
-        params![CHECKED, AWAITING_DECISION, INTERRUPTED],
+         WHERE status IN (?2, ?3) AND candidate_sha IS NOT NULL AND EXISTS (\
+             SELECT 1 FROM code_jobs c \
+             WHERE c.task_id = tasks.id AND c.sync_base_sha IS NOT NULL \
+               AND c.id = (SELECT MAX(latest.id) FROM code_jobs latest \
+                           WHERE latest.task_id = tasks.id) \
+               AND c.status = ?1 AND c.candidate_sha = tasks.candidate_sha)",
+        params![INTERRUPTED, CHECKED, AWAITING_DECISION],
     )?;
     let mut statement = transaction.prepare(
         "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
@@ -951,6 +959,82 @@ mod tests {
             .expect("an interrupted pair may be retried");
             assert_ne!(retried.id, job.id);
         }
+    }
+
+    #[test]
+    fn restart_preserves_a_successful_sync_after_an_earlier_interruption() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = sync_ready(&mut connection, TaskStatus::Checked);
+        let first = start_sync_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            CANDIDATE,
+            STALE,
+            "namespace",
+        )
+        .expect("sync")
+        .expect("sync started");
+        record_code_job_candidate(&mut connection, first.id, REPAIRED).expect("candidate");
+        finish_code_job(
+            &mut connection,
+            first.id,
+            CodeJobStatus::Interrupted,
+            Some(REPAIRED),
+            &[],
+            None,
+            false,
+        )
+        .expect("interrupted sync");
+        // Simulate a crash after the unverified merge commit was recorded but
+        // before the graceful interruption reset it.
+        connection
+            .execute(
+                "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+                rusqlite::params![REPAIRED, task_id],
+            )
+            .expect("unverified candidate state");
+        mark_running_jobs_interrupted(&mut connection).expect("restart rollback");
+        assert_eq!(
+            get_task(&connection, task_id)
+                .expect("task")
+                .candidate_sha
+                .as_deref(),
+            Some(CANDIDATE),
+            "an interrupted sync rolls back to its verified source"
+        );
+
+        let retry = start_sync_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            CANDIDATE,
+            STALE,
+            "namespace",
+        )
+        .expect("retry sync")
+        .expect("retry started");
+        record_code_job_candidate(&mut connection, retry.id, REPAIRED).expect("retry candidate");
+        finish_code_job(
+            &mut connection,
+            retry.id,
+            CodeJobStatus::Succeeded,
+            Some(REPAIRED),
+            &[],
+            None,
+            false,
+        )
+        .expect("successful retry");
+        mark_running_jobs_interrupted(&mut connection).expect("later restart");
+        assert_eq!(
+            get_task(&connection, task_id)
+                .expect("task")
+                .candidate_sha
+                .as_deref(),
+            Some(REPAIRED),
+            "restart must not overwrite the later verified sync candidate"
+        );
     }
 
     #[test]
