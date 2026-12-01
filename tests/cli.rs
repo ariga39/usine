@@ -1527,6 +1527,30 @@ fn check_failure_decisions_bind_to_the_delivered_failed_run_ids() {
             store::finish_notify_job(&mut connection, wake.id, CodeJobStatus::Succeeded, None)
                 .expect("delivered wakeup");
         }
+        store::upsert_review(
+            &mut connection,
+            task_id,
+            &store::ReviewFact {
+                review_id: 5,
+                sha: base_sha.clone(),
+                state: "COMMENTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "consider the boundary".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+            },
+        )
+        .expect("commented review");
+        let review_wake =
+            store::start_notify_job(&mut connection, repository_id, task_id, &base_sha, 5)
+                .expect("review notify")
+                .expect("review wakeup");
+        store::finish_notify_job(
+            &mut connection,
+            review_wake.id,
+            CodeJobStatus::Succeeded,
+            None,
+        )
+        .expect("delivered review wakeup");
     }
 
     daemon = Daemon::start(&state);
@@ -1550,6 +1574,29 @@ fn check_failure_decisions_bind_to_the_delivered_failed_run_ids() {
     );
     assert!(stale.contains("stale"), "{stale}");
 
+    let review = run_json(
+        &state,
+        &[
+            "task",
+            "decide",
+            &task_id_text,
+            "--sha",
+            &base_sha,
+            "--review-id",
+            "5",
+            "--decision",
+            "merge",
+        ],
+    );
+    assert_eq!(review["id"], json!(task_id));
+    assert_eq!(review["status"], json!("checked"));
+    assert!(
+        store::get_task(&store::open(&state).expect("database"), task_id)
+            .expect("task")
+            .delivery_pending,
+        "the reviewed Task is still actively delivering"
+    );
+
     let decided = run_json(
         &state,
         &[
@@ -1569,9 +1616,17 @@ fn check_failure_decisions_bind_to_the_delivered_failed_run_ids() {
 
     let connection = store::open(&state).expect("database");
     let (decisions, _) = store::delivery_control_facts(&connection, task_id).expect("decisions");
-    assert_eq!(decisions.len(), 1);
-    assert_eq!(decisions[0].review_id, 0);
-    assert_eq!(decisions[0].failed_run_ids, vec![11]);
+    assert_eq!(decisions.len(), 2);
+    let review = decisions
+        .iter()
+        .find(|decision| decision.review_id == 5)
+        .expect("review decision");
+    assert_eq!(review.failed_run_ids, Vec::<i64>::new());
+    let check_failure = decisions
+        .iter()
+        .find(|decision| decision.review_id == 0)
+        .expect("check failure decision");
+    assert_eq!(check_failure.failed_run_ids, vec![11]);
 }
 
 #[test]
