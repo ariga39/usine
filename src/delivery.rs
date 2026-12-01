@@ -415,13 +415,7 @@ impl DeliveryRuntime {
         self.engine
             .with(|connection| store::dispatch_delivery_job(connection, job_id))?;
         client
-            .merge_pull_request(
-                &settings.owner,
-                &settings.name,
-                pr_number,
-                expected_sha,
-                settings.merge_method.as_str(),
-            )
+            .merge_pull_request(&settings.owner, &settings.name, pr_number, expected_sha)
             .await
     }
 
@@ -2126,6 +2120,10 @@ mod tests {
         let merges = fixture.merges.lock().expect("merges");
         assert_eq!(merges.len(), 1);
         assert_eq!(merges[0]["sha"], fixture.candidate);
+        assert_eq!(
+            merges[0]["merge_method"], "merge",
+            "Wave 1 stores the method but keeps GitHub's merge method on the wire"
+        );
         let task = fixture
             .runtime
             .engine

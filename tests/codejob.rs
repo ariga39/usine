@@ -1684,6 +1684,66 @@ fn delivery_pending_keeps_repository_exclusive_within_the_owning_state_directory
 }
 
 #[test]
+fn waits_for_author_before_automatic_implementation_and_resumes_when_configured() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    let id = repository_id.to_string();
+    run_json(
+        &state,
+        &[
+            "repository",
+            "update",
+            &id,
+            "--image",
+            "usine-test:latest",
+            "--project-check",
+            "true",
+        ],
+    );
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["implement"],
+    );
+
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        task_get(&state, &task)["status"],
+        "admitted",
+        "a Task without a configured commit author must stay queued"
+    );
+    assert!(
+        fake.calls().is_empty(),
+        "automatic implementation must not start without an author"
+    );
+
+    run_json(
+        &state,
+        &[
+            "repository",
+            "update",
+            &id,
+            "--author-name",
+            "Usine Test",
+            "--author-email",
+            "usine@example.invalid",
+        ],
+    );
+    let checked = wait_for_task_status(&state, &task, "checked", Duration::from_secs(10));
+    assert_eq!(checked["status"], "checked");
+    assert_eq!(job_get(&state, &json!({ "id": 1 }))["status"], "succeeded");
+    daemon.stop();
+}
+
+#[test]
 fn on_demand_run_survives_client_disconnect() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());

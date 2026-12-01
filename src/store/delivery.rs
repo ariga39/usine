@@ -539,6 +539,16 @@ mod tests {
             },
         )
         .expect("configuration");
+        update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                author_name: Some(Some("Usine Test".to_owned())),
+                author_email: Some(Some("usine@example.invalid".to_owned())),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("commit author");
 
         let first = admit_task(
             &mut connection,
