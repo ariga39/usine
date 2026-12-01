@@ -845,6 +845,11 @@ fn job_get(state: &Path, job: &Value) -> Value {
     run_json(state, &["job", "get", &id])
 }
 
+fn job_get_for_task(state: &Path, task: &Value) -> Value {
+    let id = task["id"].as_i64().expect("task id").to_string();
+    run_json(state, &["job", "get", "--task", &id])
+}
+
 fn run_task(state: &Path, task: &Value) -> Value {
     let id = task["id"].as_i64().expect("task id").to_string();
     success(
@@ -1400,9 +1405,13 @@ fn runs_a_dual_vm_codejob_and_persists_check_evidence() {
         "exchange workspaces must be removed"
     );
 
+    assert_eq!(job_get_for_task(&state, &task), job);
+    assert!(failure(&state, &["job", "get", "--task", "999"]).contains("task 999 has no CodeJob"));
+
     daemon.stop();
     let daemon = Daemon::start(&state, &fake);
     assert_eq!(job_get(&state, &job), job);
+    assert_eq!(job_get_for_task(&state, &task), job);
     assert_eq!(task_get(&state, &task), task);
     daemon.stop();
 }

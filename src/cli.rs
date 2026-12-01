@@ -384,7 +384,15 @@ pub enum JobCommand {
     /// Show one CodeJob and its durable check evidence.
     Get {
         /// Durable CodeJob identifier.
-        job_id: i64,
+        #[arg(
+            value_name = "JOB_ID",
+            required_unless_present = "task",
+            conflicts_with = "task"
+        )]
+        job_id: Option<i64>,
+        /// Durable Task identifier; show that task's latest CodeJob.
+        #[arg(long, value_name = "TASK_ID", conflicts_with = "job_id")]
+        task: Option<i64>,
     },
 }
 
@@ -813,7 +821,15 @@ async fn execute(cli: &Cli) -> Result<()> {
             ),
         },
         Command::Job { command } => match command {
-            JobCommand::Get { job_id } => (Method::GET, format!("/jobs/{job_id}"), None),
+            JobCommand::Get { job_id, task } => match (job_id, task) {
+                (Some(job_id), None) => (Method::GET, format!("/jobs/{job_id}"), None),
+                (None, Some(task_id)) => (Method::GET, format!("/tasks/{task_id}/job"), None),
+                _ => {
+                    return Err(Error::invalid(
+                        "job get requires either JOB_ID or --task TASK_ID",
+                    ));
+                }
+            },
         },
         Command::Campaign { command } => match command {
             CampaignCommand::Publish {

@@ -750,6 +750,7 @@ fn parses_every_normal_cli_invocation() {
             "true",
         ][..],
         &["job", "get", "1"][..],
+        &["job", "get", "--task", "1"][..],
         &["campaign", "get", "1"][..],
         &["campaign", "abandon", "1"][..],
     ] {

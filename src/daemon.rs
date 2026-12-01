@@ -226,6 +226,7 @@ fn router(state: AppState) -> Router {
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/tasks/{id}/run", post(run_task))
         .route("/tasks/{id}/decide", post(decide_task))
+        .route("/tasks/{id}/job", get(get_task_code_job))
         .route("/jobs/{id}", get(get_code_job))
         .route("/campaigns", post(publish_campaign))
         .route("/campaigns/{id}", get(get_campaign))
@@ -458,6 +459,18 @@ async fn get_code_job(
     Ok(Json(
         state.with(|connection| store::get_code_job(connection, id))?,
     ))
+}
+
+/// Return the most recent CodeJob recorded for a Task, so an operator who lost
+/// the `task run` response can still reach its durable evidence.
+async fn get_task_code_job(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<CodeJob>, Error> {
+    Ok(Json(state.with(|connection| {
+        store::latest_code_job_for_task(connection, id)?
+            .ok_or_else(|| Error::not_found(format!("task {id} has no CodeJob")))
+    })?))
 }
 
 async fn publish_campaign(
