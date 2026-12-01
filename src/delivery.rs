@@ -2873,6 +2873,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_moved_open_reviewed_pr_stays_observed_until_the_candidate_merges() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture
+            .runtime
+            .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("reviewed");
+        let other_head = "b".repeat(40);
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            let pull = pulls.first_mut().expect("published pull request");
+            pull["head"]["sha"] = json!(other_head);
+        }
+
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe moved open head");
+        let observations = fixture
+            .runtime
+            .engine
+            .with(|connection| store::delivery_observations(connection))
+            .expect("observations");
+        assert_eq!(
+            observations.len(),
+            1,
+            "an open reviewed PR can still return to the candidate"
+        );
+
+        let observed = "e".repeat(40);
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            let pull = pulls.first_mut().expect("published pull request");
+            pull["state"] = json!("closed");
+            pull["merged"] = json!(true);
+            pull["head"]["sha"] = json!(fixture.candidate);
+            pull["merge_commit_sha"] = json!(observed);
+        }
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe restored candidate merge");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+        assert!(fixture.merges.lock().expect("merges").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_merged_reviewed_pr_on_the_wrong_base_or_head_ref_stops_polling() {
+        for wrong in ["base", "head_ref"] {
+            let fixture = Fixture::new(false).await;
+            let control = RunControl::detached();
+            fixture
+                .runtime
+                .publish(fixture.task_id, &fixture.candidate, &control)
+                .await
+                .expect("publish");
+            fixture.approve();
+            fixture
+                .runtime
+                .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+                .await
+                .expect("reviewed");
+            {
+                let mut pulls = fixture.remote.lock().expect("pulls");
+                let pull = pulls.first_mut().expect("published pull request");
+                pull["state"] = json!("closed");
+                pull["merged"] = json!(true);
+                pull["merge_commit_sha"] = json!("c".repeat(40));
+                if wrong == "base" {
+                    pull["base"]["ref"] = json!("other");
+                } else {
+                    pull["head"]["ref"] = json!("other");
+                }
+            }
+
+            fixture
+                .runtime
+                .observe_all()
+                .await
+                .expect("observe wrong delivery target");
+
+            let task = fixture
+                .runtime
+                .engine
+                .with(|connection| store::get_task(connection, fixture.task_id))
+                .expect("task");
+            assert_eq!(task.status, TaskStatus::ReviewedPr);
+            let observations = fixture
+                .runtime
+                .engine
+                .with(|connection| store::delivery_observations(connection))
+                .expect("observations");
+            assert!(
+                observations.is_empty(),
+                "a merge on the wrong {wrong} cannot satisfy delivery"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn ambiguous_open_merge_preserves_dispatch_until_late_observation() {
         let fixture = Fixture::new(true).await;
         let control = RunControl::detached();
