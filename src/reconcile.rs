@@ -1,7 +1,7 @@
 use sha2::Digest;
 
 use crate::store::{
-    Campaign, CampaignStatus, CheckFact, CheckStatus, DeliverySettings, DeliveryTaskSnapshot,
+    Campaign, CampaignStatus, CheckStatus, DeliverySettings, DeliveryTaskSnapshot,
     RepositorySnapshot, ReviewFact, TaskDecision, TaskStatus,
 };
 
@@ -70,6 +70,7 @@ pub fn campaign_evidence_hash(campaign: &Campaign) -> String {
                 (
                     &check.name,
                     check.run_id,
+                    check.check_suite_id,
                     &check.status,
                     check.conclusion.as_deref(),
                 )
@@ -226,15 +227,15 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
         return false;
     }
     for name in &proposal.required_checks {
-        let latest = proposal
-            .head_checks
-            .iter()
-            .filter(|check| &check.name == name)
-            .max_by_key(|check| check.run_id);
-        let Some(latest) = latest else {
-            return false;
-        };
-        if !check_passed_parts(&latest.status, latest.conclusion.as_deref()) {
+        let passes = selected_check_passes(proposal.head_checks.iter().filter_map(|check| {
+            (&check.name == name).then_some((
+                check.check_suite_id,
+                check.run_id,
+                check.status.as_str(),
+                check.conclusion.as_deref(),
+            ))
+        }));
+        if !passes {
             return false;
         }
     }
@@ -641,25 +642,56 @@ pub fn latest_commented<'a>(
 
 /// Whether every selected CI check passed on the exact candidate commit.
 ///
-/// Each name is judged by its latest run ID on that commit, so a rerun
-/// supersedes an earlier failure. A latest run that is still pending keeps the
-/// caller waiting instead of failing.
+/// GitHub replaces the check runs of a workflow run when it is rerun, but keeps
+/// that run's check suite. Runs are therefore grouped by their check suite and
+/// each source is judged by its latest run ID. A rerun supersedes its own
+/// earlier failure, while a same-named check from an independent workflow
+/// remains a separate source that must pass on its own. A latest run that is
+/// still pending keeps the caller waiting instead of failing.
+///
+/// Without a check suite, a check run ID cannot be paired with another source.
+/// Each such ID then stands alone, so one same-named result never supersedes an
+/// unrelated one. Refreshing the same ID replaces that ID's own outcome.
 pub fn selected_checks_pass(
     settings: &DeliverySettings,
     snapshot: &DeliveryTaskSnapshot,
     sha: &str,
 ) -> bool {
     settings.checks.iter().all(|name| {
-        snapshot
-            .checks_for(sha)
-            .filter(|check| check.name == *name)
-            .max_by_key(|check| check.run_id)
-            .is_some_and(check_passed)
+        selected_check_passes(snapshot.checks_for(sha).filter_map(|check| {
+            (&check.name == name).then_some((
+                check.check_suite_id,
+                check.run_id,
+                check.status.as_str(),
+                check.conclusion.as_deref(),
+            ))
+        }))
     })
 }
 
-fn check_passed(check: &CheckFact) -> bool {
-    check_passed_parts(&check.status, check.conclusion.as_deref())
+/// Judge each distinct source by its latest attempt, then require every source
+/// to pass. An absent suite makes the check run ID itself the source identity.
+fn selected_check_passes<'a>(
+    checks: impl Iterator<Item = (i64, i64, &'a str, Option<&'a str>)>,
+) -> bool {
+    let mut latest = std::collections::BTreeMap::new();
+    for (check_suite_id, run_id, status, conclusion) in checks {
+        let source = if check_suite_id == 0 {
+            (false, run_id)
+        } else {
+            (true, check_suite_id)
+        };
+        match latest.get(&source) {
+            Some((latest_run, _, _)) if *latest_run > run_id => {}
+            _ => {
+                latest.insert(source, (run_id, status, conclusion));
+            }
+        }
+    }
+    !latest.is_empty()
+        && latest
+            .values()
+            .all(|(_, status, conclusion)| check_passed_parts(status, *conclusion))
 }
 
 fn check_passed_parts(status: &str, conclusion: Option<&str>) -> bool {
@@ -882,10 +914,21 @@ mod tests {
     }
 
     fn check_run(run_id: i64, sha: &str, status: &str, conclusion: Option<&str>) -> CheckFact {
+        check_run_in_suite(0, run_id, sha, status, conclusion)
+    }
+
+    fn check_run_in_suite(
+        check_suite_id: i64,
+        run_id: i64,
+        sha: &str,
+        status: &str,
+        conclusion: Option<&str>,
+    ) -> CheckFact {
         CheckFact {
             sha: sha.to_owned(),
             name: "compte-rendu".to_owned(),
             run_id,
+            check_suite_id,
             status: status.to_owned(),
             conclusion: conclusion.map(str::to_owned),
         }
@@ -1384,11 +1427,11 @@ mod tests {
     }
 
     #[test]
-    fn latest_success_clears_an_earlier_failed_run() {
+    fn latest_success_clears_an_earlier_failed_run_in_the_same_workflow() {
         let mut snapshot = approved_snapshot();
         snapshot.delivery_task.as_mut().expect("task").checks = vec![
-            check_run(10, CANDIDATE, "completed", Some("failure")),
-            check_run(11, CANDIDATE, "completed", Some("success")),
+            check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
+            check_run_in_suite(100, 11, CANDIDATE, "completed", Some("success")),
         ];
         assert_eq!(
             decide(&snapshot),
@@ -1400,23 +1443,96 @@ mod tests {
     }
 
     #[test]
-    fn latest_failure_blocks_after_an_earlier_success() {
+    fn latest_failure_blocks_after_an_earlier_success_in_the_same_workflow() {
         let mut snapshot = approved_snapshot();
         snapshot.delivery_task.as_mut().expect("task").checks = vec![
-            check_run(10, CANDIDATE, "completed", Some("success")),
-            check_run(11, CANDIDATE, "completed", Some("failure")),
+            check_run_in_suite(100, 10, CANDIDATE, "completed", Some("success")),
+            check_run_in_suite(100, 11, CANDIDATE, "completed", Some("failure")),
         ];
         assert_eq!(decide(&snapshot), Decision::Idle);
     }
 
     #[test]
-    fn latest_pending_run_waits_after_an_earlier_success() {
+    fn latest_pending_run_waits_after_an_earlier_success_in_the_same_workflow() {
         let mut snapshot = approved_snapshot();
         snapshot.delivery_task.as_mut().expect("task").checks = vec![
-            check_run(10, CANDIDATE, "completed", Some("success")),
-            check_run(11, CANDIDATE, "in_progress", None),
+            check_run_in_suite(100, 10, CANDIDATE, "completed", Some("success")),
+            check_run_in_suite(100, 11, CANDIDATE, "in_progress", None),
         ];
         assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn a_later_success_in_another_workflow_does_not_clear_a_failed_one() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
+            check_run_in_suite(200, 11, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn a_later_success_in_another_workflow_does_not_clear_a_pending_one() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run_in_suite(100, 10, CANDIDATE, "in_progress", None),
+            check_run_in_suite(200, 11, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn legitimate_same_name_sources_each_need_their_latest_attempt_to_pass() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run_in_suite(100, 10, CANDIDATE, "completed", Some("failure")),
+            check_run_in_suite(100, 12, CANDIDATE, "completed", Some("success")),
+            check_run_in_suite(200, 11, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_source_never_lets_one_check_id_clear_another() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run(10, CANDIDATE, "completed", Some("failure")),
+            check_run(11, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn a_missing_source_does_not_hide_a_pending_check_behind_a_later_success() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run(10, CANDIDATE, "in_progress", None),
+            check_run(11, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn refreshing_the_same_legacy_check_id_replaces_its_outcome() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run(10, CANDIDATE, "completed", Some("failure")),
+            check_run(10, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+            }
+        );
     }
 
     #[test]
@@ -2044,12 +2160,16 @@ mod tests {
     }
 
     #[test]
-    fn a_campaign_check_is_judged_by_its_latest_run() {
+    fn a_campaign_check_is_judged_per_workflow_by_latest_attempt() {
         use crate::store::{CampaignDeliveryEvidence, NotifyHeadCheck};
 
-        let head_check = |run_id: i64, status: &str, conclusion: Option<&str>| NotifyHeadCheck {
+        let head_check = |check_suite_id: i64,
+                          run_id: i64,
+                          status: &str,
+                          conclusion: Option<&str>| NotifyHeadCheck {
             name: "compte-rendu".to_owned(),
             run_id,
+            check_suite_id,
             status: status.to_owned(),
             conclusion: conclusion.map(str::to_owned),
         };
@@ -2076,16 +2196,32 @@ mod tests {
         };
 
         assert!(campaign_evidence_satisfied(&delivered(vec![
-            head_check(10, "completed", Some("failure")),
-            head_check(11, "completed", Some("success")),
+            head_check(100, 10, "completed", Some("failure")),
+            head_check(100, 11, "completed", Some("success")),
         ])));
         assert!(!campaign_evidence_satisfied(&delivered(vec![
-            head_check(10, "completed", Some("success")),
-            head_check(11, "completed", Some("failure")),
+            head_check(100, 10, "completed", Some("success")),
+            head_check(100, 11, "completed", Some("failure")),
         ])));
         assert!(!campaign_evidence_satisfied(&delivered(vec![
-            head_check(10, "completed", Some("success")),
-            head_check(11, "in_progress", None),
+            head_check(100, 10, "completed", Some("success")),
+            head_check(100, 11, "in_progress", None),
+        ])));
+        assert!(!campaign_evidence_satisfied(&delivered(vec![
+            head_check(100, 10, "completed", Some("failure")),
+            head_check(200, 11, "completed", Some("success")),
+        ])));
+        assert!(!campaign_evidence_satisfied(&delivered(vec![
+            head_check(100, 10, "in_progress", None),
+            head_check(200, 11, "completed", Some("success")),
+        ])));
+        assert!(!campaign_evidence_satisfied(&delivered(vec![
+            head_check(0, 10, "completed", Some("failure")),
+            head_check(0, 11, "completed", Some("success")),
+        ])));
+        assert!(campaign_evidence_satisfied(&delivered(vec![
+            head_check(0, 10, "completed", Some("failure")),
+            head_check(0, 10, "completed", Some("success")),
         ])));
     }
 

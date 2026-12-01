@@ -486,7 +486,7 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
                 checks = job.checks;
             }
             let mut statement = connection.prepare(
-                "SELECT name, run_id, status, conclusion FROM github_check_runs \
+                "SELECT name, run_id, check_suite_id, status, conclusion FROM github_check_runs \
                  WHERE task_id = ?1 AND sha = COALESCE(?2, sha) ORDER BY name, run_id",
             )?;
             head_checks = statement
@@ -494,8 +494,9 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
                     Ok(NotifyHeadCheck {
                         name: row.get(0)?,
                         run_id: row.get(1)?,
-                        status: row.get(2)?,
-                        conclusion: row.get(3)?,
+                        check_suite_id: row.get(2)?,
+                        status: row.get(3)?,
+                        conclusion: row.get(4)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2141,6 +2142,7 @@ mod tests {
                 sha: CANDIDATE.to_owned(),
                 name: "old-check".to_owned(),
                 run_id: 1,
+                check_suite_id: 0,
                 status: "completed".to_owned(),
                 conclusion: Some("success".to_owned()),
             }],
@@ -2176,6 +2178,7 @@ mod tests {
             sha: CANDIDATE.to_owned(),
             name: "old-check".to_owned(),
             run_id: 1,
+            check_suite_id: 0,
             status: "completed".to_owned(),
             conclusion: Some("success".to_owned()),
         }];
@@ -2220,6 +2223,7 @@ mod tests {
                 sha: SHA.to_owned(),
                 name: "old-check".to_owned(),
                 run_id: 2,
+                check_suite_id: 0,
                 status: "completed".to_owned(),
                 conclusion: Some("success".to_owned()),
             }],

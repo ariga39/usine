@@ -1869,6 +1869,7 @@ fn wakes_campaign_assessment_once_and_accepts_matching_exact_sha_evidence() {
                 sha: candidate.clone(),
                 name: "compte-rendu".to_owned(),
                 run_id: 9,
+                check_suite_id: 0,
                 status: "completed".to_owned(),
                 conclusion: Some("success".to_owned()),
             }],
