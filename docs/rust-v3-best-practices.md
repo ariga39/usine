@@ -31,7 +31,7 @@ Caution about unnecessary dependencies is **not** a mandate to rebuild protocols
 
 - **MicroVM boundary owns execution safety:** Run implementer work (OpenCode v2) and candidate checks inside separate fresh ephemeral `microsandbox` microVMs (`implement VM → import & freeze commit → destroy implement VM → verify VM → destroy verify VM`). Give the implementer VM and verifier VM **separate exchange directories** so the implementer cannot tamper with inputs read by the verifier.
 - **Avoid host-level security theater:** Do not add host `env_clear()`, fake isolated `HOME` directories, host `.git/config` credential scanners, URL secret redactors, `SIGKILL` PID-table forensics, or SQLite symlink/hardlink checks.
-- **Keep host delivery credentials strictly on the host:** Hold the GitHub delivery token in memory inside `usine daemon` exclusively for GitHub REST API calls and host `git push` (never in command-line `argv`, `.git/config`, or any guest VM).
+- **Keep host delivery credentials strictly on the host:** Hold the GitHub delivery token in memory inside `usine daemon` exclusively for GitHub REST API calls, host `git push`, and a base-branch fetch whose origin is the authorized GitHub delivery destination (never in command-line `argv`, `.git/config`, any guest VM, or a local/unrelated origin).
 - **Ephemeral per attempt, never reused across PR rounds:** Destroy VMs immediately after each phase/attempt. Solve build speed with base images and caches/snapshots, never by keeping VMs alive while waiting on CI or reviews.
 
 ---

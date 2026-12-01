@@ -25,7 +25,7 @@ The entire system (single-task delivery and multi-task Campaigns) is built from 
 | Abstraction | Ownership | Lifecycle |
 | --- | --- | --- |
 | **`Repository`** | Canonical local Git repository identified by `git rev-parse --git-common-dir` (linked worktrees unify to one identity), plus optional updatable sandbox/check and GitHub delivery settings. | Durable configuration; updates affect future jobs only |
-| **`Task`** | One deliverable unit (one PR line): repository, `base_sha`, original acceptance items, `authorization.merge`, fixed task branch, PR metadata, current `head_sha`, and optional Campaign membership/dependencies. **Owns same-repository exclusivity** from start until terminal (`checked` for local-only repos; `merged`, `reviewed_pr`, `failed`, or `cancelled` for delivered repos). | Long-lived across repair rounds until terminal |
+| **`Task`** | One deliverable unit (one PR line): repository, resolved `base_sha`, original acceptance items, `authorization.merge`, fixed task branch, PR metadata, current `head_sha`, and optional Campaign membership/dependencies. **Owns same-repository exclusivity** from start until terminal (`checked` for local-only repos; `merged`, `reviewed_pr`, `failed`, or `cancelled` for delivered repos). | Long-lived across repair rounds until terminal |
 | **`Job`** | One single-shot, strictly forward-only execution whose terminal state is immutable:<br>• `CodeJob(source_sha, brief, checks)` → dual ephemeral VMs producing verified `candidate_sha`<br>• `PublishJob(candidate_sha, branch)` → non-force `git push` + PR create/reuse<br>• `MergeJob(pr_number, expected_sha)` → GitHub Merge API<br>• `NotifyJob(dedup_key, payload)` → deduplicated wakeup of the responsible AI orchestrator | Single-shot, immutable once terminal |
 | **`Facts`** | Durable observations in SQLite written by CLI/API inputs, `Job` completions, and GitHub polling (`reviews`, `checks`, `decisions`). State tables are the sole source of truth (no event-sourcing replay). | Append/upsert facts; deduplicated by natural keys |
 | **`Reconciler`** | Pure, level-triggered decision logic over the current durable snapshot of a repository's active `Task` (and `Campaign` in R2). Computes the single next `Job` or terminal state transition. | Pure function, I/O-free, idempotent |
@@ -103,10 +103,10 @@ flowchart LR
 
 Key guarantees:
 
-1. **Zero GitHub credentials in guests:** The GitHub delivery token stays in host daemon memory exclusively for GitHub REST calls and host `git push`.
+1. **Zero GitHub credentials in guests:** The GitHub delivery token stays in host daemon memory exclusively for GitHub REST calls, host `git push`, and a base-branch fetch whose origin is the authorized GitHub delivery destination. Local or unrelated origins receive no delivery credential.
 2. **Two separate ephemeral VMs per `CodeJob`:** The implementer VM and its exchange directory are destroyed **before** the verification VM starts. The verification VM boots fresh from the host-verified frozen candidate bundle so the implementer cannot tamper with verification inputs.
 3. **Objective candidate verification:** Worker exit status alone never proves completion, and a non-zero worker failure never silently passes. Dirty guest working trees are rejected before exporting a candidate bundle; on the host, Usine verifies a valid bundle, a commit distinct from `source_sha`, and valid ancestry from `source_sha`, then freezes that exact SHA.
-4. **Safe host Git isolation:** Importing a bundle fetches directly into a unique state-directory-namespaced ref without writing or reading the operator's `FETCH_HEAD`, preventing collisions across concurrent repositories or multiple state directories.
+4. **Safe host Git isolation:** Importing a bundle and resolving an omitted remote target both fetch directly into unique state-directory-namespaced refs without writing or reading the operator's `FETCH_HEAD`, preventing collisions across concurrent repositories or multiple state directories.
 5. **No long-lived VMs:** Every VM is destroyed at the end of its phase (`--max-duration` + `msb rm -f`). Build speed across attempts comes from base images and caches/snapshots, never from keeping VMs alive while waiting on CI or reviews.
 
 ---

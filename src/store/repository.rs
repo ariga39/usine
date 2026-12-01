@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::*;
 
 const DEFAULT_PROJECT_CHECK_TIMEOUT_MS: u64 = 900_000;
+const DEFAULT_MAX_DURATION_SECONDS: u64 = 3600;
 
 /// How GitHub should integrate one verified pull request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,7 +521,13 @@ pub fn update_repository(
             }
             Some(value)
         }
-        None => current.max_duration_seconds,
+        None => match current.max_duration_seconds {
+            Some(value) => Some(value),
+            None if update.image.is_some() || update.project_check.is_some() => {
+                Some(DEFAULT_MAX_DURATION_SECONDS)
+            }
+            None => None,
+        },
     };
     let project_check = match &update.project_check {
         Some(update) => {
@@ -722,6 +729,50 @@ mod tests {
         let update: RepositoryUpdate =
             serde_json::from_value(serde_json::json!({})).expect("omitted update");
         assert_eq!(update.wake_command, None);
+    }
+
+    #[test]
+    fn initial_configuration_defaults_duration_and_later_partials_preserve_explicit_duration() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-test-repository").expect("repository");
+        let initial = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                image: Some("image".to_owned()),
+                project_check: Some(ProjectCheckUpdate {
+                    command: Some("true".to_owned()),
+                    timeout_ms: None,
+                }),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("initial configuration");
+        assert_eq!(initial.max_duration_seconds, Some(3600));
+
+        let explicit = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                max_duration_seconds: Some(90),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("explicit duration");
+        assert_eq!(explicit.max_duration_seconds, Some(90));
+
+        let partial = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                image: Some("next-image".to_owned()),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("partial update");
+        assert_eq!(partial.max_duration_seconds, Some(90));
     }
 
     #[test]

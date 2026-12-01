@@ -954,8 +954,6 @@ fn exposes_repository_settings_and_resolves_omitted_remote_bases() {
             &id,
             "--image",
             "usine-test:latest",
-            "--max-duration-seconds",
-            "120",
             "--project-check",
             "true",
             "--author-name",
@@ -979,6 +977,7 @@ fn exposes_repository_settings_and_resolves_omitted_remote_bases() {
         ],
     );
     assert_eq!(updated["image"], "usine-test:latest");
+    assert_eq!(updated["max_duration_seconds"], 3600);
     assert_eq!(updated["merge_method"], "squash");
     assert_eq!(updated["author_name"], "Usine Test");
     assert_eq!(updated["delivery"]["merge_method"], "squash");
@@ -991,6 +990,13 @@ fn exposes_repository_settings_and_resolves_omitted_remote_bases() {
     assert_eq!(partial["image"], "usine-test:latest");
     assert_eq!(partial["checks"], json!(["ci"]));
     assert_eq!(partial["wake_command"], "wake");
+
+    let preserved = run_json(
+        &state,
+        &["repository", "update", &id, "--image", "usine-next:latest"],
+    );
+    assert_eq!(preserved["image"], "usine-next:latest");
+    assert_eq!(preserved["max_duration_seconds"], 90);
 
     let cleared = run_json(
         &state,
