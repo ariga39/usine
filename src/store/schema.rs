@@ -22,7 +22,7 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS notify_jobs (
     task_id        INTEGER NOT NULL REFERENCES tasks(id),
     sha            TEXT NOT NULL,
     review_id      INTEGER NOT NULL,
+    failed_run_ids TEXT NOT NULL DEFAULT '[]',
     status         TEXT NOT NULL,
     payload        TEXT NOT NULL,
     failure        TEXT,
@@ -120,9 +121,10 @@ CREATE TABLE IF NOT EXISTS task_decisions (
     task_id       INTEGER NOT NULL REFERENCES tasks(id),
     sha           TEXT NOT NULL,
     review_id     INTEGER NOT NULL,
+    failed_run_ids TEXT NOT NULL DEFAULT '[]',
     decision      TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
-    PRIMARY KEY (task_id, sha, review_id)
+    PRIMARY KEY (task_id, sha, review_id, failed_run_ids)
 );
 
 CREATE TABLE IF NOT EXISTS pull_requests (
@@ -245,10 +247,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS delivery_jobs_one_running_per_repository
     ON delivery_jobs(repository_id) WHERE status = 'running';
 
 CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_review
-    ON notify_jobs(task_id, sha, review_id) WHERE status = 'running';
+    ON notify_jobs(task_id, sha, review_id, failed_run_ids) WHERE status = 'running';
 
 CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_succeeded_per_review
-    ON notify_jobs(task_id, sha, review_id) WHERE status = 'succeeded';
+    ON notify_jobs(task_id, sha, review_id, failed_run_ids) WHERE status = 'succeeded';
 
 CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_repository
     ON notify_jobs(repository_id) WHERE status = 'running';
@@ -402,6 +404,15 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         migrate_to_v7(&transaction, path)?;
         version = 7;
     }
+    if version < 8 {
+        // Version 8 gives a terminal selected-check failure its own wakeup and
+        // decision identity without disturbing synchronization evidence.
+        transaction.execute_batch(SCHEMA).map_err(|error| {
+            Error::internal(format!("cannot initialize {}: {error}", path.display()))
+        })?;
+        migrate_to_v8(&transaction, path)?;
+        version = 8;
+    }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
             "no migration step from schema version {version} to {SCHEMA_VERSION}"
@@ -485,6 +496,71 @@ fn migrate_to_v7(connection: &Connection, path: &Path) -> Result<()> {
             ))
         })?;
     Ok(())
+}
+
+/// Add the failed-run identity to retryable orchestrator wakeups and decisions.
+///
+/// Review-bound rows keep an empty list. A check-failure wakeup and decision
+/// are identified by the exact candidate SHA and the failed run IDs observed on
+/// its latest selected attempts, so a successful rerun cannot inherit an older
+/// failure's decision.
+fn migrate_to_v8(connection: &Connection, path: &Path) -> Result<()> {
+    ensure_column(
+        connection,
+        "notify_jobs",
+        "failed_run_ids",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )
+    .map_err(|error| {
+        Error::internal(format!(
+            "cannot add check-failure wakeup identity in {}: {error}",
+            path.display()
+        ))
+    })?;
+    ensure_column(
+        connection,
+        "task_decisions",
+        "failed_run_ids",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )
+    .map_err(|error| {
+        Error::internal(format!(
+            "cannot add check-failure decision identity in {}: {error}",
+            path.display()
+        ))
+    })?;
+    connection
+        .execute_batch(
+            "DROP INDEX IF EXISTS notify_jobs_one_running_per_review;
+             DROP INDEX IF EXISTS notify_jobs_one_succeeded_per_review;
+             ALTER TABLE task_decisions RENAME TO task_decisions_v6;
+             CREATE TABLE task_decisions (
+                 task_id       INTEGER NOT NULL REFERENCES tasks(id),
+                 sha           TEXT NOT NULL,
+                 review_id     INTEGER NOT NULL,
+                 failed_run_ids TEXT NOT NULL DEFAULT '[]',
+                 decision      TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (task_id, sha, review_id, failed_run_ids)
+             );
+             INSERT INTO task_decisions
+                 (task_id, sha, review_id, failed_run_ids, decision, created_at_ms)
+             SELECT task_id, sha, review_id, failed_run_ids, decision, created_at_ms
+             FROM task_decisions_v6;
+             DROP TABLE task_decisions_v6;
+             CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_review
+                 ON notify_jobs(task_id, sha, review_id, failed_run_ids)
+                 WHERE status = 'running';
+             CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_succeeded_per_review
+                 ON notify_jobs(task_id, sha, review_id, failed_run_ids)
+                 WHERE status = 'succeeded';",
+        )
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot separate check-failure decisions in {}: {error}",
+                path.display()
+            ))
+        })
 }
 
 /// Initialize the sandbox duration default on pre-feature repository rows.
@@ -876,6 +952,8 @@ mod tests {
             ("pull_requests", "base_sha"),
             ("pull_requests", "mergeable_state"),
             ("github_check_runs", "check_suite_id"),
+            ("notify_jobs", "failed_run_ids"),
+            ("task_decisions", "failed_run_ids"),
         ] {
             assert!(
                 has_column(&connection, table, column),
@@ -1187,6 +1265,56 @@ mod tests {
             None,
             "an explicit clear must survive restart"
         );
+    }
+
+    #[test]
+    fn migrates_version_six_decisions_to_the_failed_run_identity() {
+        let temporary = TempDir::new().expect("temp");
+        let old = Connection::open(temporary.path().join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(
+            "PRAGMA user_version = 6;
+             CREATE TABLE tasks (
+                 id            INTEGER PRIMARY KEY,
+                 repository_id INTEGER NOT NULL,
+                 base_sha      TEXT NOT NULL,
+                 acceptance    TEXT NOT NULL,
+                 status        TEXT NOT NULL
+             );
+             CREATE TABLE task_decisions (
+                 task_id       INTEGER NOT NULL REFERENCES tasks(id),
+                 sha           TEXT NOT NULL,
+                 review_id     INTEGER NOT NULL,
+                 decision      TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (task_id, sha, review_id)
+             );
+             INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
+             VALUES (1, 1, '2222222222222222222222222222222222222222', '[]', 'awaiting_decision');
+             INSERT INTO task_decisions
+                 (task_id, sha, review_id, decision, created_at_ms)
+             VALUES (1, '2222222222222222222222222222222222222222', 5, 'merge', 1);",
+        )
+        .expect("version six schema");
+        drop(old);
+
+        let connection = open(temporary.path()).expect("migrated database");
+        let review: (i64, String, String) = connection
+            .query_row(
+                "SELECT review_id, failed_run_ids, decision FROM task_decisions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("review decision");
+        assert_eq!(review, (5, "[]".to_owned(), "merge".to_owned()));
+        connection
+            .execute(
+                "INSERT INTO task_decisions
+                     (task_id, sha, review_id, failed_run_ids, decision, created_at_ms)
+                 VALUES (1, '2222222222222222222222222222222222222222', 0, '[10]', 'repair', 2),
+                        (1, '2222222222222222222222222222222222222222', 0, '[11]', 'repair', 3)",
+                [],
+            )
+            .expect("distinct failed run identities are independent decisions");
     }
 
     #[test]

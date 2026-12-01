@@ -366,6 +366,32 @@ impl Coordinator {
                 } => {
                     self.start_notify(snapshot.repository_id, task_id, sha, review_id);
                 }
+                Decision::StartCheckFailureNotifyJob {
+                    task_id,
+                    sha,
+                    failed_run_ids,
+                } => {
+                    self.start_check_failure_notify(
+                        snapshot.repository_id,
+                        task_id,
+                        sha,
+                        failed_run_ids,
+                    );
+                }
+                Decision::StartCheckFailureRepairCodeJob {
+                    task_id,
+                    reviewed_sha,
+                    failed_run_ids,
+                } => {
+                    self.start_automatic(
+                        snapshot.repository_id,
+                        task_id,
+                        CodeJobRequest::CheckFailureRepair {
+                            reviewed_sha,
+                            failed_run_ids,
+                        },
+                    );
+                }
                 Decision::StartPublishJob {
                     task_id,
                     expected_sha,
@@ -452,6 +478,44 @@ impl Coordinator {
                     eprintln!(
                         "usine: orchestrator wakeup for task {task_id} review {review_id} \
                          failed: {error}"
+                    );
+                    (false, true)
+                }
+            };
+            coordinator.finish_run(task_id, delivered);
+            if retry && !coordinator.shutdown.is_cancelled() {
+                coordinator.retry_later();
+            }
+        });
+    }
+
+    fn start_check_failure_notify(
+        self: &Arc<Self>,
+        repository_id: i64,
+        task_id: i64,
+        sha: String,
+        failed_run_ids: Vec<i64>,
+    ) {
+        let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
+            return;
+        };
+        let coordinator = Arc::clone(self);
+        self.tracker.spawn(async move {
+            let control = RunControl {
+                cancel: run.cancel.clone(),
+                shutdown: coordinator.shutdown.clone(),
+            };
+            let (delivered, retry) = match coordinator
+                .delivery
+                .notify_check_failure_with_outcome(task_id, &sha, &failed_run_ids, &control)
+                .await
+            {
+                Ok(NotifyOutcome::Delivered) => (true, false),
+                Ok(NotifyOutcome::Skipped) => (false, false),
+                Err(error) => {
+                    eprintln!(
+                        "usine: orchestrator wakeup for task {task_id} failed checks \
+                         {failed_run_ids:?} failed: {error}"
                     );
                     (false, true)
                 }

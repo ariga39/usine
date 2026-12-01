@@ -95,6 +95,9 @@ impl TaskDecision {
 pub struct DecisionFact {
     pub sha: String,
     pub review_id: i64,
+    /// Empty for a review decision; the exact failed run IDs for a
+    /// terminal-check decision.
+    pub failed_run_ids: Vec<i64>,
     pub decision: TaskDecision,
     pub created_at_ms: i64,
 }
@@ -104,6 +107,8 @@ pub struct DecisionFact {
 pub struct NotifyAttempt {
     pub sha: String,
     pub review_id: i64,
+    /// Empty for a review wakeup; the exact failed run IDs otherwise.
+    pub failed_run_ids: Vec<i64>,
     pub status: CodeJobStatus,
 }
 
@@ -138,6 +143,12 @@ pub struct NotifyPayload {
     pub review: RepairFeedback,
     pub local_checks: Vec<CheckEvidence>,
     pub head_checks: Vec<NotifyHeadCheck>,
+    /// Empty for a review wakeup; the exact failed run IDs otherwise.
+    #[serde(default)]
+    pub failed_run_ids: Vec<i64>,
+    /// The current terminal failures carried by a check-failure wakeup.
+    #[serde(default)]
+    pub failed_checks: Vec<NotifyHeadCheck>,
 }
 
 /// One durable orchestrator wakeup attempt.
@@ -148,6 +159,8 @@ pub struct NotifyJob {
     pub task_id: i64,
     pub sha: String,
     pub review_id: i64,
+    /// Empty for a review wakeup; the exact failed run IDs otherwise.
+    pub failed_run_ids: Vec<i64>,
     pub status: CodeJobStatus,
     pub payload: NotifyPayload,
     pub failure: Option<String>,
@@ -222,15 +235,31 @@ impl DeliveryTaskSnapshot {
     }
 
     pub fn notification(&self, sha: &str, review_id: i64) -> Option<&NotifyAttempt> {
+        self.latest_notification(|notify| {
+            notify.sha == sha && notify.review_id == review_id && notify.failed_run_ids.is_empty()
+        })
+    }
+
+    /// The authoritative check-failure wakeup for one exact failure identity.
+    pub fn check_failure_notification(
+        &self,
+        sha: &str,
+        failed_run_ids: &[i64],
+    ) -> Option<&NotifyAttempt> {
+        self.latest_notification(|notify| {
+            notify.sha == sha && notify.review_id == 0 && notify.failed_run_ids == failed_run_ids
+        })
+    }
+
+    fn latest_notification(
+        &self,
+        matches: impl Fn(&NotifyAttempt) -> bool,
+    ) -> Option<&NotifyAttempt> {
         let mut latest = None;
-        for notify in self
-            .notifications
-            .iter()
-            .filter(|notify| notify.sha == sha && notify.review_id == review_id)
-        {
+        for notify in self.notifications.iter().filter(|notify| matches(notify)) {
             match notify.status {
                 // A running or successful attempt is authoritative: the
-                // review must not be woken again while either is durable.
+                // trigger must not be woken again while either is durable.
                 CodeJobStatus::Running | CodeJobStatus::Succeeded => return Some(notify),
                 CodeJobStatus::Failed | CodeJobStatus::Interrupted | CodeJobStatus::Cancelled => {
                     latest = Some(notify)
@@ -402,7 +431,7 @@ fn load_review_facts(connection: &Connection, task_id: i64) -> Result<Vec<Review
 
 fn load_decision_facts(connection: &Connection, task_id: i64) -> Result<Vec<DecisionFact>> {
     let mut statement = connection.prepare(
-        "SELECT sha, review_id, decision, created_at_ms \
+        "SELECT sha, review_id, failed_run_ids, decision, created_at_ms \
          FROM task_decisions WHERE task_id = ?1 ORDER BY created_at_ms, review_id",
     )?;
     let rows = statement
@@ -411,25 +440,29 @@ fn load_decision_facts(connection: &Connection, task_id: i64) -> Result<Vec<Deci
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(sha, review_id, decision, created_at_ms)| {
-            Ok(DecisionFact {
-                sha,
-                review_id,
-                decision: TaskDecision::parse(&decision)?,
-                created_at_ms,
-            })
-        })
+        .map(
+            |(sha, review_id, failed_run_ids, decision, created_at_ms)| {
+                Ok(DecisionFact {
+                    sha,
+                    review_id,
+                    failed_run_ids: decode_run_ids(&failed_run_ids)?,
+                    decision: TaskDecision::parse(&decision)?,
+                    created_at_ms,
+                })
+            },
+        )
         .collect()
 }
 
 fn load_notify_attempts(connection: &Connection, task_id: i64) -> Result<Vec<NotifyAttempt>> {
     let mut statement = connection.prepare(
-        "SELECT sha, review_id, status FROM notify_jobs \
+        "SELECT sha, review_id, failed_run_ids, status FROM notify_jobs \
          WHERE task_id = ?1 ORDER BY created_at_ms, id",
     )?;
     let rows = statement
@@ -438,18 +471,34 @@ fn load_notify_attempts(connection: &Connection, task_id: i64) -> Result<Vec<Not
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(sha, review_id, status)| {
+        .map(|(sha, review_id, failed_run_ids, status)| {
             Ok(NotifyAttempt {
                 sha,
                 review_id,
+                failed_run_ids: decode_run_ids(&failed_run_ids)?,
                 status: CodeJobStatus::parse(&status)?,
             })
         })
         .collect()
+}
+
+fn encode_run_ids(run_ids: &[i64]) -> Result<String> {
+    let mut run_ids = run_ids.to_vec();
+    run_ids.sort_unstable();
+    run_ids.dedup();
+    Ok(serde_json::to_string(&run_ids)?)
+}
+
+fn decode_run_ids(value: &str) -> Result<Vec<i64>> {
+    let mut run_ids = serde_json::from_str::<Vec<i64>>(value)?;
+    run_ids.sort_unstable();
+    run_ids.dedup();
+    Ok(run_ids)
 }
 
 /// Load exactly the decision and wakeup facts that gate one delivery action.
@@ -760,20 +809,62 @@ fn notify_retry_delay_ms(failures: i64) -> i64 {
         .min(NOTIFY_RETRY_MAX_MS)
 }
 
+/// The exact fact that owns one orchestrator wakeup and its decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotifyTrigger {
+    Review(i64),
+    CheckFailure(Vec<i64>),
+}
+
+impl NotifyTrigger {
+    fn review(review_id: i64) -> Self {
+        Self::Review(review_id)
+    }
+
+    fn check_failure(failed_run_ids: &[i64]) -> Self {
+        let mut failed_run_ids = failed_run_ids.to_vec();
+        failed_run_ids.sort_unstable();
+        failed_run_ids.dedup();
+        Self::CheckFailure(failed_run_ids)
+    }
+
+    fn review_id(&self) -> i64 {
+        match self {
+            Self::Review(review_id) => *review_id,
+            Self::CheckFailure(_) => 0,
+        }
+    }
+
+    fn failed_run_ids(&self) -> &[i64] {
+        match self {
+            Self::Review(_) => &[],
+            Self::CheckFailure(failed_run_ids) => failed_run_ids,
+        }
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::Review(review_id) => format!("review {review_id}"),
+            Self::CheckFailure(failed_run_ids) => {
+                format!("failed checks {failed_run_ids:?}")
+            }
+        }
+    }
+}
+
 /// Create one retryable `NotifyJob` and keep its Task in `awaiting_decision`.
 ///
-/// The transaction re-evaluates the pure delivery decision so a poll that
-/// already moved the facts cannot wake the orchestrator for a stale review.
-/// A running attempt is never duplicated, a successful attempt is terminal,
-/// and a failed attempt is retried after a bounded exponential backoff. An
-/// interrupted attempt is retried immediately on daemon restart. Every failed
-/// attempt remains durable with its diagnostic.
-pub fn start_notify_job(
+/// Review wakeups and terminal selected-check failures share the durable
+/// attempt lifecycle: a running attempt is never duplicated, a successful
+/// attempt is terminal, a failed attempt retries after bounded exponential
+/// backoff, and an interrupted attempt retries immediately after restart. The
+/// trigger identity keeps their facts distinct.
+fn start_notify_job_for(
     connection: &mut Connection,
     repository_id: i64,
     task_id: i64,
     sha: &str,
-    review_id: i64,
+    trigger: NotifyTrigger,
 ) -> Result<Option<NotifyJob>> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get_task(&transaction, task_id)?;
@@ -791,27 +882,40 @@ pub fn start_notify_job(
             "task {task_id} has no bound GitHub delivery settings"
         ))
     })?;
-    let requested = matches!(
-        crate::reconcile::decide_delivery(&settings, &snapshot),
-        crate::reconcile::Decision::StartNotifyJob {
-            task_id: decision_task,
-            sha: decision_sha,
-            review_id: decision_review,
-        } if decision_task == task_id
-            && decision_sha == sha
-            && decision_review == review_id
-    );
+    let requested = match &trigger {
+        NotifyTrigger::Review(review_id) => matches!(
+            crate::reconcile::decide_delivery(&settings, &snapshot),
+            crate::reconcile::Decision::StartNotifyJob {
+                task_id: decision_task,
+                sha: decision_sha,
+                review_id: decision_review,
+            } if decision_task == task_id
+                && decision_sha == sha
+                && decision_review == *review_id
+        ),
+        NotifyTrigger::CheckFailure(failed_run_ids) => matches!(
+            crate::reconcile::decide_delivery(&settings, &snapshot),
+            crate::reconcile::Decision::StartCheckFailureNotifyJob {
+                task_id: decision_task,
+                sha: decision_sha,
+                failed_run_ids: decision_run_ids,
+            } if decision_task == task_id
+                && decision_sha == sha
+                && decision_run_ids == *failed_run_ids
+        ),
+    };
     if !requested {
         return Ok(None);
     }
     let now = now_ms()?;
+    let encoded = encode_run_ids(trigger.failed_run_ids())?;
     let mut statement = transaction.prepare(
         "SELECT status, created_at_ms, finished_at_ms FROM notify_jobs \
-         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 \
+         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND failed_run_ids = ?4 \
          ORDER BY created_at_ms, id",
     )?;
     let attempts = statement
-        .query_map(params![task_id, sha, review_id], |row| {
+        .query_map(params![task_id, sha, trigger.review_id(), encoded], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
@@ -848,36 +952,45 @@ pub fn start_notify_job(
             _ => return Ok(None),
         }
     }
-    let review = repair_feedback(
-        &transaction,
-        task_id,
-        sha,
-        review_id,
-        &settings.trusted_reviewers,
-        true,
-    )?
-    .ok_or_else(|| {
-        Error::conflict(format!(
-            "review {review_id} is no longer a trusted COMMENTED review on {sha}"
-        ))
-    })?;
-    let payload = notify_payload(&transaction, &snapshot, &settings, review)?;
+    let payload = match &trigger {
+        NotifyTrigger::Review(review_id) => {
+            let review = repair_feedback(
+                &transaction,
+                task_id,
+                sha,
+                *review_id,
+                &settings.trusted_reviewers,
+                true,
+            )?
+            .ok_or_else(|| {
+                Error::conflict(format!(
+                    "review {review_id} is no longer a trusted COMMENTED review on {sha}"
+                ))
+            })?;
+            notify_payload(&transaction, &snapshot, &settings, review)?
+        }
+        NotifyTrigger::CheckFailure(failed_run_ids) => {
+            check_failure_notify_payload(&transaction, &snapshot, &settings, sha, failed_run_ids)?
+        }
+    };
     let payload = serde_json::to_string(&payload)?;
     if let Err(error) = transaction.execute(
         "INSERT INTO notify_jobs \
-             (repository_id, task_id, sha, review_id, status, payload, created_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (repository_id, task_id, sha, review_id, failed_run_ids, status, payload, \
+              created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             repository_id,
             task_id,
             sha,
-            review_id,
+            trigger.review_id(),
+            encoded,
             CodeJobStatus::Running.as_str(),
             payload,
             now
         ],
     ) {
-        return Err(map_notify_job_error(error, sha, review_id));
+        return Err(map_notify_job_error(error, sha, &trigger));
     }
     transaction.execute(
         "UPDATE tasks SET status = ?1 WHERE id = ?2 AND status = ?3",
@@ -888,17 +1001,165 @@ pub fn start_notify_job(
     Ok(Some(job))
 }
 
-fn map_notify_job_error(error: rusqlite::Error, sha: &str, review_id: i64) -> Error {
+/// Create one retryable orchestrator wakeup for one exact review.
+pub fn start_notify_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+) -> Result<Option<NotifyJob>> {
+    start_notify_job_for(
+        connection,
+        repository_id,
+        task_id,
+        sha,
+        NotifyTrigger::review(review_id),
+    )
+}
+
+fn map_notify_job_error(error: rusqlite::Error, sha: &str, trigger: &NotifyTrigger) -> Error {
     match &error {
         rusqlite::Error::SqliteFailure(code, _)
             if code.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
             Error::conflict(format!(
-                "an orchestrator wakeup is already running or successful for review \
-                 {review_id} on {sha}"
+                "an orchestrator wakeup is already running or successful for {} on {sha}",
+                trigger.description()
             ))
         }
         _ => Error::Database(error),
+    }
+}
+
+/// Create one retryable wakeup for the exact terminal selected-check failures.
+///
+/// The failure identity is the candidate SHA plus its current failed run IDs.
+/// A later successful rerun changes that identity, so it neither reuses this
+/// wakeup nor inherits its decision.
+pub fn start_check_failure_notify_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    sha: &str,
+    failed_run_ids: &[i64],
+) -> Result<Option<NotifyJob>> {
+    start_notify_job_for(
+        connection,
+        repository_id,
+        task_id,
+        sha,
+        NotifyTrigger::check_failure(failed_run_ids),
+    )
+}
+
+/// Build the bounded repair brief for the exact current failed selected checks.
+pub fn check_failure_repair_feedback(
+    snapshot: &DeliveryTaskSnapshot,
+    sha: &str,
+    failed_run_ids: &[i64],
+) -> Option<RepairFeedback> {
+    let settings = snapshot.task.delivery.as_ref()?;
+    let crate::reconcile::SelectedCheckOutcome::Failed(failures) =
+        crate::reconcile::selected_check_outcome(settings, snapshot, sha)
+    else {
+        return None;
+    };
+    if crate::reconcile::failed_run_ids(&failures) != failed_run_ids {
+        return None;
+    }
+    let mut body = format!("Selected GitHub checks failed on {sha}:\n");
+    for failure in &failures {
+        body.push_str(&format!(
+            "- {} (run {}): {}\n",
+            failure.name,
+            failure.run_id,
+            failure.conclusion.as_deref().unwrap_or("unknown")
+        ));
+    }
+    Some(RepairFeedback {
+        review_id: 0,
+        reviewed_sha: sha.to_owned(),
+        author: "GitHub checks".to_owned(),
+        body,
+        comments: Vec::new(),
+    })
+}
+
+fn check_failure_notify_payload(
+    connection: &Connection,
+    snapshot: &DeliveryTaskSnapshot,
+    settings: &DeliverySettings,
+    sha: &str,
+    failed_run_ids: &[i64],
+) -> Result<NotifyPayload> {
+    let review = check_failure_repair_feedback(snapshot, sha, failed_run_ids).ok_or_else(|| {
+        Error::conflict(format!(
+            "the selected check failures on {sha} changed before the wakeup was recorded"
+        ))
+    })?;
+    let local_checks = bounded_local_checks(connection, snapshot.task.id)?;
+    let head_checks = snapshot
+        .checks_for(sha)
+        .map(notify_head_check)
+        .take(MAX_NOTIFY_LOCAL_CHECKS)
+        .collect::<Vec<_>>();
+    let failed_checks = match crate::reconcile::selected_check_outcome(settings, snapshot, sha) {
+        crate::reconcile::SelectedCheckOutcome::Failed(failures) => failures
+            .into_iter()
+            .map(|failure| NotifyHeadCheck {
+                name: failure.name,
+                run_id: failure.run_id,
+                check_suite_id: failure.check_suite_id,
+                status: "completed".to_owned(),
+                conclusion: failure.conclusion,
+            })
+            .take(MAX_NOTIFY_LOCAL_CHECKS)
+            .collect(),
+        crate::reconcile::SelectedCheckOutcome::Pending
+        | crate::reconcile::SelectedCheckOutcome::Passed => Vec::new(),
+    };
+    Ok(NotifyPayload {
+        task_id: snapshot.task.id,
+        repository_id: snapshot.task.repository_id,
+        sha: sha.to_owned(),
+        review_id: 0,
+        base_sha: snapshot.task.base_sha.clone(),
+        branch: snapshot.task.branch.clone(),
+        pr_number: snapshot.task.pr_number,
+        pr_url: snapshot.task.pr_url.clone(),
+        head_sha: snapshot.pr.as_ref().map(|pr| pr.head_sha.clone()),
+        base_branch: settings.base_branch.clone(),
+        merge_authorized: snapshot.task.authorization.merge,
+        acceptance: snapshot.task.acceptance.clone(),
+        review_state: "CHECKS_FAILED".to_owned(),
+        review,
+        local_checks,
+        head_checks,
+        failed_run_ids: failed_run_ids.to_vec(),
+        failed_checks,
+    })
+}
+
+fn bounded_local_checks(connection: &Connection, task_id: i64) -> Result<Vec<CheckEvidence>> {
+    let mut local_checks = match latest_code_job_for_task(connection, task_id)? {
+        Some(job) => job.checks,
+        None => Vec::new(),
+    };
+    local_checks.truncate(MAX_NOTIFY_LOCAL_CHECKS);
+    for check in &mut local_checks {
+        check.output = truncate_text(std::mem::take(&mut check.output), MAX_NOTIFY_CHECK_OUTPUT);
+    }
+    Ok(local_checks)
+}
+
+fn notify_head_check(check: &CheckFact) -> NotifyHeadCheck {
+    NotifyHeadCheck {
+        name: check.name.clone(),
+        run_id: check.run_id,
+        check_suite_id: check.check_suite_id,
+        status: check.status.clone(),
+        conclusion: check.conclusion.clone(),
     }
 }
 
@@ -908,23 +1169,10 @@ fn notify_payload(
     settings: &DeliverySettings,
     review: RepairFeedback,
 ) -> Result<NotifyPayload> {
-    let mut local_checks = match latest_code_job_for_task(connection, snapshot.task.id)? {
-        Some(job) => job.checks,
-        None => Vec::new(),
-    };
-    local_checks.truncate(MAX_NOTIFY_LOCAL_CHECKS);
-    for check in &mut local_checks {
-        check.output = truncate_text(std::mem::take(&mut check.output), MAX_NOTIFY_CHECK_OUTPUT);
-    }
+    let local_checks = bounded_local_checks(connection, snapshot.task.id)?;
     let head_checks = snapshot
         .checks_for(&review.reviewed_sha)
-        .map(|check| NotifyHeadCheck {
-            name: check.name.clone(),
-            run_id: check.run_id,
-            check_suite_id: check.check_suite_id,
-            status: check.status.clone(),
-            conclusion: check.conclusion.clone(),
-        })
+        .map(notify_head_check)
         .take(MAX_NOTIFY_LOCAL_CHECKS)
         .collect();
     Ok(NotifyPayload {
@@ -944,14 +1192,16 @@ fn notify_payload(
         review,
         local_checks,
         head_checks,
+        failed_run_ids: Vec::new(),
+        failed_checks: Vec::new(),
     })
 }
 
 pub fn get_notify_job(connection: &Connection, id: i64) -> Result<NotifyJob> {
     let stored = connection
         .query_row(
-            "SELECT id, repository_id, task_id, sha, review_id, status, payload, failure, \
-                    created_at_ms, finished_at_ms \
+            "SELECT id, repository_id, task_id, sha, review_id, failed_run_ids, status, payload, \
+                    failure, created_at_ms, finished_at_ms \
              FROM notify_jobs WHERE id = ?1",
             [id],
             stored_notify_job_row,
@@ -963,8 +1213,8 @@ pub fn get_notify_job(connection: &Connection, id: i64) -> Result<NotifyJob> {
 
 pub fn list_notify_jobs(connection: &Connection, task_id: i64) -> Result<Vec<NotifyJob>> {
     let mut statement = connection.prepare(
-        "SELECT id, repository_id, task_id, sha, review_id, status, payload, failure, \
-                created_at_ms, finished_at_ms \
+        "SELECT id, repository_id, task_id, sha, review_id, failed_run_ids, status, payload, \
+                failure, created_at_ms, finished_at_ms \
          FROM notify_jobs WHERE task_id = ?1 ORDER BY id",
     )?;
     let rows = statement
@@ -1017,18 +1267,30 @@ pub fn mark_running_notify_jobs_interrupted(connection: &mut Connection) -> Resu
     Ok(())
 }
 
-/// Record one `(sha, review_id)`-bound orchestrator decision.
+/// The exact fact that owns one recorded decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecisionTrigger {
+    Review(i64),
+    CheckFailure,
+}
+
+/// Record one trigger-bound orchestrator decision.
 ///
-/// The decision is accepted only after a successful wakeup for that exact
-/// trusted `COMMENTED` review on the exact current head. It cannot change the
-/// review fact, repository trust, merge authority, or selected checks.
-pub fn record_decision(
+/// Review and check-failure decisions share the same current-head, open-PR,
+/// trusted-settings, confirmed-wakeup, durable-decision and Task-release
+/// policy. Only the trigger evidence and its wakeup identity differ.
+fn record_decision_for(
     connection: &mut Connection,
     task_id: i64,
     sha: &str,
-    review_id: i64,
+    trigger: DecisionTrigger,
     decision: TaskDecision,
 ) -> Result<Task> {
+    if trigger == DecisionTrigger::CheckFailure && decision != TaskDecision::Repair {
+        return Err(Error::conflict(
+            "terminal selected-check failures can only be repaired, not merged",
+        ));
+    }
     let created_at_ms = now_ms()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get_task(&transaction, task_id)?;
@@ -1071,78 +1333,114 @@ pub fn record_decision(
             "task {task_id} has no trusted delivery settings for a decision"
         ))
     })?;
-    let review = transaction
-        .query_row(
-            "SELECT sha, state, author FROM github_reviews \
-             WHERE task_id = ?1 AND review_id = ?2",
-            params![task_id, review_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
+    let (review_id, failed_run_ids, description) = match trigger {
+        DecisionTrigger::Review(review_id) => {
+            let review = transaction
+                .query_row(
+                    "SELECT sha, state, author FROM github_reviews \
+                     WHERE task_id = ?1 AND review_id = ?2",
+                    params![task_id, review_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    Error::conflict(format!(
+                        "review {review_id} does not exist for task {task_id}"
+                    ))
+                })?;
+            if review.0 != sha || review.1 != "COMMENTED" {
+                return Err(Error::conflict(format!(
+                    "review {review_id} is not a COMMENTED review on {sha}"
+                )));
+            }
+            if !settings
+                .trusted_reviewers
+                .iter()
+                .any(|trusted| trusted.eq_ignore_ascii_case(&review.2))
+            {
+                return Err(Error::conflict(format!(
+                    "review {review_id} is not from a trusted reviewer"
+                )));
+            }
+            let reviews = load_review_facts(&transaction, task_id)?;
+            let newest = crate::reconcile::latest_commented(
+                reviews.iter().filter(|review| review.sha == sha),
+                &settings.trusted_reviewers,
+            )
+            .ok_or_else(|| {
+                Error::conflict(format!(
+                    "task {task_id} has no trusted COMMENTED review on {sha}"
                 ))
-            },
-        )
-        .optional()?
-        .ok_or_else(|| {
-            Error::conflict(format!(
-                "review {review_id} does not exist for task {task_id}"
-            ))
-        })?;
-    if review.0 != sha || review.1 != "COMMENTED" {
-        return Err(Error::conflict(format!(
-            "review {review_id} is not a COMMENTED review on {sha}"
-        )));
-    }
-    if !settings
-        .trusted_reviewers
-        .iter()
-        .any(|trusted| trusted.eq_ignore_ascii_case(&review.2))
-    {
-        return Err(Error::conflict(format!(
-            "review {review_id} is not from a trusted reviewer"
-        )));
-    }
-    let reviews = load_review_facts(&transaction, task_id)?;
-    let newest = crate::reconcile::latest_commented(
-        reviews.iter().filter(|review| review.sha == sha),
-        &settings.trusted_reviewers,
-    )
-    .ok_or_else(|| {
-        Error::conflict(format!(
-            "task {task_id} has no trusted COMMENTED review on {sha}"
-        ))
-    })?;
-    if newest.review_id != review_id {
-        return Err(Error::conflict(format!(
-            "review {review_id} was superseded by COMMENTED review {} on {sha}",
-            newest.review_id
-        )));
-    }
+            })?;
+            if newest.review_id != review_id {
+                return Err(Error::conflict(format!(
+                    "review {review_id} was superseded by COMMENTED review {} on {sha}",
+                    newest.review_id
+                )));
+            }
+            (
+                review_id,
+                Vec::new(),
+                format!("review {review_id} on {sha}"),
+            )
+        }
+        DecisionTrigger::CheckFailure => {
+            let snapshot = load_delivery_task(&transaction, task)?;
+            let crate::reconcile::SelectedCheckOutcome::Failed(failures) =
+                crate::reconcile::selected_check_outcome(&settings, &snapshot, sha)
+            else {
+                return Err(Error::conflict(format!(
+                    "task {task_id} has no terminal selected-check failure on {sha}"
+                )));
+            };
+            let failed_run_ids = crate::reconcile::failed_run_ids(&failures);
+            let description = format!("the failed checks {failed_run_ids:?} on {sha}");
+            (0, failed_run_ids, description)
+        }
+    };
+    let encoded = encode_run_ids(&failed_run_ids)?;
     let wakeup: i64 = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM notify_jobs \
-         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND status = ?4)",
-        params![task_id, sha, review_id, CodeJobStatus::Succeeded.as_str()],
+         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND failed_run_ids = ?4 \
+           AND status = ?5)",
+        params![
+            task_id,
+            sha,
+            review_id,
+            encoded,
+            CodeJobStatus::Succeeded.as_str()
+        ],
         |row| row.get(0),
     )?;
     if wakeup == 0 {
         return Err(Error::conflict(format!(
-            "responsible orchestrator wakeup for review {review_id} on {sha} is not confirmed"
+            "responsible orchestrator wakeup for {description} is not confirmed"
         )));
     }
     if let Err(error) = transaction.execute(
-        "INSERT INTO task_decisions (task_id, sha, review_id, decision, created_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![task_id, sha, review_id, decision.as_str(), created_at_ms],
+        "INSERT INTO task_decisions \
+             (task_id, sha, review_id, failed_run_ids, decision, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            task_id,
+            sha,
+            review_id,
+            encoded,
+            decision.as_str(),
+            created_at_ms
+        ],
     ) {
         return Err(match &error {
             rusqlite::Error::SqliteFailure(code, _)
                 if code.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
-                Error::conflict(format!(
-                    "a decision is already recorded for review {review_id} on {sha}"
-                ))
+                Error::conflict(format!("a decision is already recorded for {description}"))
             }
             _ => Error::Database(error),
         });
@@ -1154,6 +1452,46 @@ pub fn record_decision(
     let task = get_task(&transaction, task_id)?;
     transaction.commit()?;
     Ok(task)
+}
+
+/// Record one `(sha, review_id)`-bound orchestrator decision.
+///
+/// The decision is accepted only after a successful wakeup for that exact
+/// trusted `COMMENTED` review on the exact current head. It cannot change the
+/// review fact, repository trust, merge authority, or selected checks.
+pub fn record_decision(
+    connection: &mut Connection,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+    decision: TaskDecision,
+) -> Result<Task> {
+    let trigger = if review_id == 0 {
+        DecisionTrigger::CheckFailure
+    } else {
+        DecisionTrigger::Review(review_id)
+    };
+    record_decision_for(connection, task_id, sha, trigger, decision)
+}
+
+/// Record a repair decision for the exact terminal selected-check failures.
+///
+/// The decision is accepted only for the current candidate and only after a
+/// successful wakeup for the same failed run IDs. A successful rerun changes
+/// the current failure set, so the older decision no longer applies.
+pub fn record_check_failure_decision(
+    connection: &mut Connection,
+    task_id: i64,
+    sha: &str,
+    decision: TaskDecision,
+) -> Result<Task> {
+    record_decision_for(
+        connection,
+        task_id,
+        sha,
+        DecisionTrigger::CheckFailure,
+        decision,
+    )
 }
 
 /// Whether an exact repair decision exists for this review.
@@ -1178,6 +1516,7 @@ struct StoredNotifyJob {
     task_id: i64,
     sha: String,
     review_id: i64,
+    failed_run_ids: String,
     status: String,
     payload: String,
     failure: Option<String>,
@@ -1193,6 +1532,7 @@ impl StoredNotifyJob {
             task_id: self.task_id,
             sha: self.sha,
             review_id: self.review_id,
+            failed_run_ids: decode_run_ids(&self.failed_run_ids)?,
             status: CodeJobStatus::parse(&self.status)?,
             payload: serde_json::from_str(&self.payload)?,
             failure: self.failure,
@@ -1209,11 +1549,12 @@ fn stored_notify_job_row(row: &Row<'_>) -> rusqlite::Result<StoredNotifyJob> {
         task_id: row.get(2)?,
         sha: row.get(3)?,
         review_id: row.get(4)?,
-        status: row.get(5)?,
-        payload: row.get(6)?,
-        failure: row.get(7)?,
-        created_at_ms: row.get(8)?,
-        finished_at_ms: row.get(9)?,
+        failed_run_ids: row.get(5)?,
+        status: row.get(6)?,
+        payload: row.get(7)?,
+        failure: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        finished_at_ms: row.get(10)?,
     })
 }
 
@@ -1627,6 +1968,134 @@ mod tests {
             jobs[0].failure.as_deref(),
             Some("wake failed"),
             "the failed attempt keeps its diagnostic"
+        );
+    }
+
+    #[test]
+    fn check_failure_wakeups_share_the_retry_lifecycle_and_keep_failed_evidence() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = check_failure_ready(&mut connection);
+        local_check_evidence(&connection, task_id);
+
+        let job = start_check_failure_notify_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            CANDIDATE,
+            &[10],
+        )
+        .expect("notify")
+        .expect("check failure wakeup");
+        assert_eq!(job.review_id, 0);
+        assert_eq!(job.failed_run_ids, vec![10]);
+        assert_eq!(job.payload.failed_run_ids, vec![10]);
+        assert_eq!(job.payload.failed_checks.len(), 1);
+        assert_eq!(job.payload.failed_checks[0].run_id, 10);
+        assert_eq!(job.payload.review_state, "CHECKS_FAILED");
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision
+        );
+        assert!(
+            start_check_failure_notify_job(
+                &mut connection,
+                repository_id,
+                task_id,
+                CANDIDATE,
+                &[10],
+            )
+            .expect("deduplicated wakeup")
+            .is_none()
+        );
+        finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("notify finished");
+
+        replace_observations(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[],
+            &[],
+            &[CheckFact {
+                sha: CANDIDATE.to_owned(),
+                name: "compte-rendu".to_owned(),
+                run_id: 11,
+                check_suite_id: 100,
+                status: "completed".to_owned(),
+                conclusion: Some("failure".to_owned()),
+            }],
+        )
+        .expect("new failed run");
+        let next = start_check_failure_notify_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            CANDIDATE,
+            &[11],
+        )
+        .expect("notify new identity")
+        .expect("a new failed run identity gets its own wakeup");
+        assert_ne!(next.id, job.id);
+        assert_eq!(next.failed_run_ids, vec![11]);
+    }
+
+    #[test]
+    fn a_check_failure_repair_decision_releases_a_repair_job() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = check_failure_ready(&mut connection);
+        let job = start_check_failure_notify_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            CANDIDATE,
+            &[10],
+        )
+        .expect("notify")
+        .expect("check failure wakeup");
+        finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("notify finished");
+
+        let task = record_check_failure_decision(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            TaskDecision::Repair,
+        )
+        .expect("repair decision");
+        assert_eq!(task.status, TaskStatus::Checked);
+        let snapshot = load_delivery_task(&connection, task).expect("snapshot");
+        assert_eq!(snapshot.decisions.len(), 1);
+        assert_eq!(snapshot.decisions[0].review_id, 0);
+        assert_eq!(snapshot.decisions[0].failed_run_ids, vec![10]);
+
+        let repair = start_check_failure_repair_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            CANDIDATE,
+            &[10],
+            "test-namespace",
+        )
+        .expect("repair")
+        .expect("repair CodeJob");
+        assert_eq!(repair.repair_review_id, Some(0));
+        assert_eq!(repair.source_sha, CANDIDATE);
+        let feedback = repair.repair_feedback.expect("repair feedback");
+        assert!(feedback.body.contains("compte-rendu"));
+        assert!(feedback.body.contains("run 10"));
+        assert!(
+            start_check_failure_repair_code_job(
+                &mut connection,
+                repository_id,
+                task_id,
+                CANDIDATE,
+                &[10],
+                "test-namespace",
+            )
+            .expect("deduplicated repair")
+            .is_none()
         );
     }
 

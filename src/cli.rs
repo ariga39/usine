@@ -336,16 +336,17 @@ pub enum TaskCommand {
         /// Durable Task identifier.
         task_id: i64,
     },
-    /// Record a COMMENTED-review decision for one exact head and review.
+    /// Record a review or failed-check decision for one exact head.
     Decide {
         /// Durable Task identifier.
         task_id: i64,
         /// Exact reviewed commit SHA bound to the decision.
         #[arg(long)]
         sha: String,
-        /// GitHub review identifier bound to the decision.
+        /// GitHub review identifier bound to the decision; omit for terminal
+        /// selected-check failures.
         #[arg(long)]
-        review_id: i64,
+        review_id: Option<i64>,
         /// What the responsible orchestrator decided.
         #[arg(long, value_enum)]
         decision: DecisionArgument,

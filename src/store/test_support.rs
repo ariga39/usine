@@ -151,6 +151,45 @@ pub(crate) fn comment_by(
 }
 
 pub(crate) fn commented_ready(connection: &mut rusqlite::Connection) -> (i64, i64) {
+    let (task_id, repository_id) = delivery_ready(connection);
+    upsert_review(
+        connection,
+        task_id,
+        &ReviewFact {
+            review_id: 5,
+            sha: CANDIDATE.to_owned(),
+            state: "COMMENTED".to_owned(),
+            author: "compte-rendu".to_owned(),
+            body: "consider the boundary".to_owned(),
+            submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+        },
+    )
+    .expect("commented review");
+    (task_id, repository_id)
+}
+
+pub(crate) fn check_failure_ready(connection: &mut rusqlite::Connection) -> (i64, i64) {
+    let (task_id, repository_id) = delivery_ready(connection);
+    replace_observations(
+        connection,
+        task_id,
+        CANDIDATE,
+        &[],
+        &[],
+        &[CheckFact {
+            sha: CANDIDATE.to_owned(),
+            name: "compte-rendu".to_owned(),
+            run_id: 10,
+            check_suite_id: 100,
+            status: "completed".to_owned(),
+            conclusion: Some("failure".to_owned()),
+        }],
+    )
+    .expect("failed checks");
+    (task_id, repository_id)
+}
+
+fn delivery_ready(connection: &mut rusqlite::Connection) -> (i64, i64) {
     let task_id = checked_task(connection);
     let repository_id = connection
         .query_row(
@@ -177,19 +216,6 @@ pub(crate) fn commented_ready(connection: &mut rusqlite::Connection) -> (i64, i6
         },
     )
     .expect("pull request");
-    upsert_review(
-        connection,
-        task_id,
-        &ReviewFact {
-            review_id: 5,
-            sha: CANDIDATE.to_owned(),
-            state: "COMMENTED".to_owned(),
-            author: "compte-rendu".to_owned(),
-            body: "consider the boundary".to_owned(),
-            submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
-        },
-    )
-    .expect("commented review");
     (task_id, repository_id)
 }
 
