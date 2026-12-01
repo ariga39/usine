@@ -352,16 +352,6 @@ impl DeliveryRuntime {
         control: &RunControl,
     ) -> Result<()> {
         let (task, _common_dir, settings) = self.delivery_context(task_id, expected_sha)?;
-        // A dispatched merge owns its outcome even if a transient observation
-        // shows another head. Never refresh or re-dispatch over that state.
-        if self
-            .engine
-            .with(|connection| store::delivery_merge_dispatched(connection, task_id))?
-        {
-            return Err(Error::busy(format!(
-                "merge outcome for task {task_id} is still being observed"
-            )));
-        }
         let expected = Decision::StartMergeJob {
             task_id,
             expected_sha: expected_sha.to_owned(),
@@ -664,12 +654,16 @@ impl DeliveryRuntime {
         let (decisions, notifications) = self
             .engine
             .with(|connection| store::delivery_control_facts(connection, task.id))?;
-        let campaign_abandoned = self
-            .engine
-            .with(|connection| store::task_in_abandoned_campaign(connection, task.id))?;
+        let (campaign_abandoned, merge_dispatched) = self.engine.with(|connection| {
+            Ok((
+                store::task_in_abandoned_campaign(connection, task.id)?,
+                store::delivery_merge_dispatched(connection, task.id)?,
+            ))
+        })?;
         let snapshot = DeliveryTaskSnapshot {
             task: task.clone(),
             campaign_abandoned,
+            merge_dispatched,
             pr: Some(pull_fact(pull)),
             reviews: reviews.to_vec(),
             review_comments: Vec::new(),
@@ -808,12 +802,7 @@ impl DeliveryRuntime {
         let pull = client
             .get_pull_request(&settings.owner, &settings.name, pr_number)
             .await?;
-        // Keep a temporary head mismatch out of durable Task facts so normal
-        // reconciliation cannot fail a Task whose merge request is still
-        // outstanding. A final merge or closure is always recorded.
-        let final_or_expected =
-            pull.merged || pull.state == "closed" || pull.head_sha == job.expected_sha;
-        if final_or_expected && (task.pr_number.is_none() || task.pr_number == Some(pr_number)) {
+        if task.pr_number.is_none() || task.pr_number == Some(pr_number) {
             self.record_pull_request(task.id, pull.clone())?;
         }
         if current {
@@ -1178,15 +1167,6 @@ impl DeliveryRuntime {
                 observation.pr_number,
             )
             .await?;
-        if let Some(dispatched_sha) = self.engine.with(|connection| {
-            store::dispatched_merge_expected_sha(connection, observation.task_id)
-        })? {
-            if pull.state == "open" && pull.head_sha != dispatched_sha {
-                // The pull request can return to the dispatched head, so a
-                // temporary mismatch must not become durable Task divergence.
-                return Ok(());
-            }
-        }
         if observation.status == TaskStatus::ReviewedPr {
             return self.observe_reviewed_pr(observation, pull).await;
         }
@@ -1778,6 +1758,7 @@ mod tests {
         merge_response_release: Arc<Notify>,
         merge_without_sha: Arc<AtomicBool>,
         observed_merge_commit: Arc<Mutex<Option<String>>>,
+        merge_moves_head_to: Arc<Mutex<Option<String>>>,
     }
 
     async fn list_pulls(State(state): State<FakeGitHub>) -> Json<Value> {
@@ -1866,6 +1847,16 @@ mod tests {
     ) -> (StatusCode, Json<Value>) {
         let requested_sha = body["sha"].clone();
         state.merges.lock().expect("merges").push(body);
+        if let Some(moved) = state
+            .merge_moves_head_to
+            .lock()
+            .expect("moved merge head")
+            .take()
+        {
+            if let Some(pull) = state.pulls.lock().expect("pulls").first_mut() {
+                pull["head"]["sha"] = json!(moved);
+            }
+        }
         if state.hold_merge_response.load(Ordering::SeqCst) {
             state.merge_response_started.notify_one();
             state.merge_response_release.notified().await;
@@ -1991,6 +1982,7 @@ mod tests {
         merge_response_release: Arc<Notify>,
         merge_without_sha: Arc<AtomicBool>,
         observed_merge_commit: Arc<Mutex<Option<String>>>,
+        merge_moves_head_to: Arc<Mutex<Option<String>>>,
         runtime: DeliveryRuntime,
         task_id: i64,
         candidate: String,
@@ -2109,6 +2101,7 @@ mod tests {
                 merge_response_release: Arc::new(Notify::new()),
                 merge_without_sha: Arc::new(AtomicBool::new(false)),
                 observed_merge_commit: Arc::new(Mutex::new(None)),
+                merge_moves_head_to: Arc::new(Mutex::new(None)),
             };
             let router = Router::new()
                 .route("/repos/o/r/pulls", get(list_pulls).post(create_pull))
@@ -2156,6 +2149,7 @@ mod tests {
                 merge_response_release: fake.merge_response_release,
                 merge_without_sha: fake.merge_without_sha,
                 observed_merge_commit: fake.observed_merge_commit,
+                merge_moves_head_to: fake.merge_moves_head_to,
                 runtime,
                 task_id: task.id,
                 candidate,
@@ -3211,6 +3205,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ambiguous_merge_owns_a_head_write_before_its_immediate_observation() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        let moved = "d".repeat(40);
+        *fixture
+            .merge_moves_head_to
+            .lock()
+            .expect("moved merge head") = Some(moved.clone());
+        fixture.merge_5xx.store(true, Ordering::SeqCst);
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("ambiguous merge");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+        let recorded_head = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                Ok(connection.query_row(
+                    "SELECT head_sha FROM pull_requests WHERE task_id = ?1",
+                    [fixture.task_id],
+                    |row| row.get::<_, String>(0),
+                )?)
+            })
+            .expect("recorded pull request");
+        assert_eq!(
+            recorded_head, moved,
+            "the immediate ambiguous response observation records the moved head"
+        );
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::Idle,
+            "a recorded moved head cannot fail or compete with the dispatch"
+        );
+        assert!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch")
+        );
+
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["head"]["sha"] = json!(fixture.candidate);
+        }
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe restored head");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::Idle,
+            "the restored open head still waits for the dispatched merge"
+        );
+
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["state"] = json!("closed");
+            pulls[0]["merged"] = json!(true);
+            pulls[0]["merge_commit_sha"] = json!(fixture.candidate);
+        }
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe matching merge");
+        fixture
+            .runtime
+            .confirm_merged(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("confirm matching merge");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+        assert_eq!(
+            fixture.merges.lock().expect("merges").len(),
+            1,
+            "the immediate moved-head write must not repeat the merge"
+        );
+    }
+
+    #[tokio::test]
     async fn an_ambiguous_merge_keeps_its_claim_across_a_moved_and_restored_head() {
         let fixture = Fixture::new(true).await;
         let control = RunControl::detached();
@@ -3273,6 +3370,11 @@ mod tests {
                 .expect("dispatch"),
             "the moved head keeps the durable merge dispatch"
         );
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::Idle,
+            "ordinary reconciliation waits while the dispatched merge is open"
+        );
         let error = fixture
             .runtime
             .merge(fixture.task_id, &fixture.candidate, 1, &control)
@@ -3309,6 +3411,11 @@ mod tests {
                 })
                 .expect("dispatch"),
             "the restored head still owns the dispatched merge outcome"
+        );
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::Idle,
+            "a restored open head still waits for a definitive merge"
         );
 
         {
@@ -3353,6 +3460,80 @@ mod tests {
             fixture.merges.lock().expect("merges").len(),
             1,
             "moved, restored, and observed heads must not repeat the merge"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_review_before_merge_settlement_cannot_start_competing_work() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture.merge_5xx.store(true, Ordering::SeqCst);
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("ambiguous merge");
+
+        fixture.comment(2, "CHANGES_REQUESTED", "please change this before merging");
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe the later review");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::Idle,
+            "a new review cannot start repair while the merge is dispatched"
+        );
+        let jobs = fixture
+            .runtime
+            .engine
+            .with(|connection| store::list_code_jobs(connection, Some(fixture.task_id)))
+            .expect("code jobs");
+        assert!(
+            jobs.iter().all(|job| job.repair_review_id.is_none()),
+            "no repair may start before the dispatched merge settles"
+        );
+
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["state"] = json!("closed");
+            pulls[0]["merged"] = json!(true);
+            pulls[0]["merge_commit_sha"] = json!(fixture.candidate);
+        }
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe matching merge");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::ConfirmMerged {
+                task_id: fixture.task_id
+            }
+        );
+        fixture
+            .runtime
+            .confirm_merged(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("confirm matching merge");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+        assert_eq!(
+            fixture.merges.lock().expect("merges").len(),
+            1,
+            "the review must not cause a second merge"
         );
     }
 
@@ -3514,7 +3695,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_wakeup_keeps_ownership_for_an_unresolved_dispatched_merge() {
+    async fn a_commented_review_cannot_start_a_wakeup_while_the_merge_is_dispatched() {
         let fixture = Fixture::new(true).await;
         let control = RunControl::detached();
         fixture
@@ -3535,39 +3716,28 @@ mod tests {
             .observe_all()
             .await
             .expect("observe commented");
-        assert!(matches!(
+        assert_eq!(
             fixture.decision(),
-            crate::reconcile::Decision::StartNotifyJob { .. }
-        ));
-        let marker = fixture.repository_path.with_file_name("wakeup-started");
-        fixture.configure_wake(Some(format!(
-            ": > {}; sleep 60",
-            marker.to_str().expect("utf8")
-        )));
-        let notify = fixture
-            .runtime
-            .notify(fixture.task_id, &fixture.candidate, 1, &control);
-        tokio::pin!(notify);
-        while !marker.exists() {
-            tokio::select! {
-                result = &mut notify => panic!("wakeup ended before cancellation: {result:?}"),
-                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
-            }
-        }
-        control.cancel.cancel();
-        let error = notify
-            .await
-            .expect_err("cancelled wakeup must fail")
-            .to_string();
-        assert!(error.contains("cancellation"), "{error}");
+            crate::reconcile::Decision::Idle,
+            "a review cannot start a wakeup while the merge is dispatched"
+        );
 
         let task = fixture
             .runtime
             .engine
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
-        assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert_eq!(task.status, TaskStatus::Checked);
         assert!(task.delivery_pending);
+        let notifications = fixture
+            .runtime
+            .engine
+            .with(|connection| store::list_notify_jobs(connection, task.id))
+            .expect("notify jobs");
+        assert!(
+            notifications.is_empty(),
+            "no wakeup may start before the dispatched merge settles"
+        );
         assert!(
             fixture
                 .runtime

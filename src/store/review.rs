@@ -166,6 +166,10 @@ pub struct DeliveryTaskSnapshot {
     /// The Task was published by a Campaign that has terminally abandoned.
     /// Such a Task must not start new work; it may only observe delivery facts.
     pub campaign_abandoned: bool,
+    /// A merge request for this Task is still owned by its dispatched job.
+    /// Ordinary reconciliation must wait for a definitive outcome instead of
+    /// starting competing work or failing on a reversible observation.
+    pub merge_dispatched: bool,
     pub pr: Option<PullRequestFact>,
     pub reviews: Vec<ReviewFact>,
     pub review_comments: Vec<ReviewCommentFact>,
@@ -296,8 +300,10 @@ pub(crate) fn load_delivery_task(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
+    let merge_dispatched = delivery_merge_dispatched(connection, task.id)?;
     Ok(DeliveryTaskSnapshot {
         campaign_abandoned: task_in_abandoned_campaign(connection, task.id)?,
+        merge_dispatched,
         task,
         pr,
         reviews,
