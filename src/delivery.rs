@@ -1497,6 +1497,7 @@ fn selected_checks(
                     sha: head_sha.to_owned(),
                     name: run.name.clone(),
                     run_id: run.id,
+                    check_suite_id: run.check_suite_id,
                     status: run.status.clone(),
                     conclusion: run.conclusion.clone(),
                 },
@@ -3805,12 +3806,14 @@ mod tests {
         *fixture.checks.lock().expect("checks") = vec![
             json!({
                 "id": 10,
+                "check_suite": { "id": 100 },
                 "name": "compte-rendu",
                 "status": "completed",
                 "conclusion": "failure",
             }),
             json!({
                 "id": 11,
+                "check_suite": { "id": 100 },
                 "name": "compte-rendu",
                 "status": "completed",
                 "conclusion": "success",
@@ -3872,6 +3875,131 @@ mod tests {
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
         assert_eq!(task.status, TaskStatus::Checked);
+    }
+
+    #[tokio::test]
+    async fn same_named_check_in_another_workflow_still_blocks_merge() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe approved");
+        *fixture.checks.lock().expect("checks") = vec![
+            json!({
+                "id": 10,
+                "check_suite": { "id": 100 },
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "failure",
+            }),
+            json!({
+                "id": 11,
+                "check_suite": { "id": 200 },
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "success",
+            }),
+        ];
+        let error = fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("an independent workflow keeps its own failed outcome");
+        assert!(matches!(error, crate::error::Error::Busy(_)));
+        assert!(fixture.merges.lock().expect("merges").is_empty());
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+    }
+
+    #[tokio::test]
+    async fn same_named_checks_without_suite_identity_cannot_supersede_each_other() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe approved");
+        *fixture.checks.lock().expect("checks") = vec![
+            json!({
+                "id": 10,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "failure",
+            }),
+            json!({
+                "id": 11,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "success",
+            }),
+        ];
+        let error = fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("unrelated check IDs cannot supersede each other by name");
+        assert!(matches!(error, crate::error::Error::Busy(_)));
+        assert!(fixture.merges.lock().expect("merges").is_empty());
+    }
+
+    #[tokio::test]
+    async fn refreshing_the_same_check_id_replaces_its_legacy_outcome() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe approved");
+        *fixture.checks.lock().expect("checks") = vec![json!({
+            "id": 10,
+            "name": "compte-rendu",
+            "status": "completed",
+            "conclusion": "failure",
+        })];
+        let error = fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("the legacy failure still blocks");
+        assert!(matches!(error, crate::error::Error::Busy(_)));
+        *fixture.checks.lock().expect("checks") = vec![json!({
+            "id": 10,
+            "name": "compte-rendu",
+            "status": "completed",
+            "conclusion": "success",
+        })];
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("refreshing the same check ID replaces its outcome");
+        assert_eq!(fixture.merges.lock().expect("merges").len(), 1);
     }
 
     #[tokio::test]

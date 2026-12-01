@@ -37,6 +37,10 @@ pub struct ReviewCommentObservation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckObservation {
     pub id: i64,
+    /// The check suite groups the runs of one workflow run. A rerun keeps the
+    /// suite but replaces the runs, while an independent workflow gets its own
+    /// suite. Zero means GitHub supplied no suite identity.
+    pub check_suite_id: i64,
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
@@ -283,11 +287,18 @@ impl GitHubClient {
                 .await?;
             let link = self.authorized_next(response.headers())?;
             let page = self.decode::<CheckRunsPage>(response).await?;
-            runs.extend(page.check_runs.into_iter().map(|run| CheckObservation {
-                id: run.id,
-                name: run.name,
-                status: run.status,
-                conclusion: run.conclusion,
+            runs.extend(page.check_runs.into_iter().map(|run| {
+                CheckObservation {
+                    id: run.id,
+                    check_suite_id: run
+                        .check_suite
+                        .map(|suite| suite.id)
+                        .or(run.check_suite_id)
+                        .unwrap_or_default(),
+                    name: run.name,
+                    status: run.status,
+                    conclusion: run.conclusion,
+                }
             }));
             next = link;
         }
@@ -499,9 +510,18 @@ struct CheckRunsPage {
 #[derive(Debug, Deserialize)]
 struct CheckRunJson {
     id: i64,
+    #[serde(default)]
+    check_suite: Option<CheckSuiteJson>,
+    #[serde(default)]
+    check_suite_id: Option<i64>,
     name: String,
     status: String,
     conclusion: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckSuiteJson {
+    id: i64,
 }
 
 #[cfg(test)]
@@ -568,6 +588,7 @@ mod tests {
         let body = if page == 1 {
             json!({ "check_runs": [{
                 "id": 10,
+                "check_suite": { "id": 100 },
                 "name": "compte-rendu",
                 "status": "completed",
                 "conclusion": "success"
@@ -665,6 +686,7 @@ mod tests {
             .await
             .expect("checks");
         assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].check_suite_id, 100);
         assert_eq!(checks[1].name, "project");
         server.abort();
     }

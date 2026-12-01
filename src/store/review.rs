@@ -103,6 +103,9 @@ pub struct NotifyAttempt {
 pub struct NotifyHeadCheck {
     pub name: String,
     pub run_id: i64,
+    /// The workflow run's check suite. Zero marks a legacy or ungrouped check.
+    #[serde(default)]
+    pub check_suite_id: i64,
     pub status: String,
     pub conclusion: Option<String>,
 }
@@ -149,6 +152,9 @@ pub struct CheckFact {
     pub sha: String,
     pub name: String,
     pub run_id: i64,
+    /// The check suite identifies the workflow run whose attempts these runs
+    /// belong to. Zero marks a legacy or ungrouped check.
+    pub check_suite_id: i64,
     pub status: String,
     pub conclusion: Option<String>,
 }
@@ -261,7 +267,7 @@ pub(crate) fn load_delivery_task(
     let decisions = load_decision_facts(connection, task.id)?;
     let notifications = load_notify_attempts(connection, task.id)?;
     let mut statement = connection.prepare(
-        "SELECT sha, name, run_id, status, conclusion \
+        "SELECT sha, name, run_id, check_suite_id, status, conclusion \
          FROM github_check_runs WHERE task_id = ?1 ORDER BY name, run_id",
     )?;
     let checks = statement
@@ -270,8 +276,9 @@ pub(crate) fn load_delivery_task(
                 sha: row.get(0)?,
                 name: row.get(1)?,
                 run_id: row.get(2)?,
-                status: row.get(3)?,
-                conclusion: row.get(4)?,
+                check_suite_id: row.get(3)?,
+                status: row.get(4)?,
+                conclusion: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -476,13 +483,14 @@ fn replace_checks_in(
     for check in checks {
         connection.execute(
             "INSERT OR REPLACE INTO github_check_runs \
-                 (task_id, sha, name, run_id, status, conclusion) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (task_id, sha, name, run_id, check_suite_id, status, conclusion) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 task_id,
                 check.sha,
                 check.name,
                 check.run_id,
+                check.check_suite_id,
                 check.status,
                 check.conclusion
             ],
@@ -765,6 +773,7 @@ fn notify_payload(
         .map(|check| NotifyHeadCheck {
             name: check.name.clone(),
             run_id: check.run_id,
+            check_suite_id: check.check_suite_id,
             status: check.status.clone(),
             conclusion: check.conclusion.clone(),
         })

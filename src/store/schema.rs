@@ -22,7 +22,7 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS github_check_runs (
     sha        TEXT NOT NULL,
     name       TEXT NOT NULL,
     run_id     INTEGER NOT NULL,
+    check_suite_id INTEGER NOT NULL DEFAULT 0,
     status     TEXT NOT NULL,
     conclusion TEXT,
     PRIMARY KEY (task_id, sha, name, run_id)
@@ -362,6 +363,15 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         })?;
         migrate_to_v3(&transaction, path)?;
         version = 3;
+    }
+    if version < 4 {
+        // Version 4 records each selected check's GitHub check suite so an
+        // attempt is ordered only against the workflow run it belongs to.
+        transaction.execute_batch(SCHEMA).map_err(|error| {
+            Error::internal(format!("cannot initialize {}: {error}", path.display()))
+        })?;
+        migrate_to_v4(&transaction, path)?;
+        version = 4;
     }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
@@ -583,6 +593,25 @@ fn migrate_to_v2(connection: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Record which check suite owns each observed check run.
+///
+/// Earlier rows keep suite `0`; their separate check IDs remain distinct
+/// sources instead of superseding one another by display name.
+fn migrate_to_v4(connection: &Connection, path: &Path) -> Result<()> {
+    ensure_column(
+        connection,
+        "github_check_runs",
+        "check_suite_id",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .map_err(|error| {
+        Error::internal(format!(
+            "cannot add check suite identity in {}: {error}",
+            path.display()
+        ))
+    })
+}
+
 fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
     let exists: i64 = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -726,6 +755,8 @@ mod tests {
             ("tasks", "merge_authorized"),
             ("code_jobs", "repair_review_id"),
             ("code_jobs", "repair_feedback"),
+            ("pull_requests", "merge_commit_sha"),
+            ("github_check_runs", "check_suite_id"),
         ] {
             assert!(
                 has_column(&connection, table, column),
@@ -876,6 +907,87 @@ mod tests {
             )
             .expect("old tables");
         assert_eq!(old_tables, 0);
+    }
+
+    #[test]
+    fn migrates_version_three_check_rows_without_losing_integrated_shas() {
+        let temporary = TempDir::new().expect("temp");
+        let old = Connection::open(temporary.path().join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(
+            "PRAGMA user_version = 3;
+             CREATE TABLE repositories (
+                 id         INTEGER PRIMARY KEY,
+                 common_dir TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE tasks (
+                 id            INTEGER PRIMARY KEY,
+                 repository_id INTEGER NOT NULL REFERENCES repositories(id),
+                 base_sha      TEXT NOT NULL,
+                 acceptance    TEXT NOT NULL,
+                 status        TEXT NOT NULL
+             );
+             CREATE TABLE pull_requests (
+                 task_id          INTEGER PRIMARY KEY REFERENCES tasks(id),
+                 number           INTEGER NOT NULL,
+                 url              TEXT NOT NULL,
+                 state            TEXT NOT NULL,
+                 head_sha         TEXT NOT NULL,
+                 head_ref         TEXT NOT NULL,
+                 base_branch      TEXT NOT NULL,
+                 merged           INTEGER NOT NULL DEFAULT 0,
+                 merge_commit_sha TEXT
+             );
+             CREATE TABLE github_check_runs (
+                 task_id    INTEGER NOT NULL REFERENCES tasks(id),
+                 sha        TEXT NOT NULL,
+                 name       TEXT NOT NULL,
+                 run_id     INTEGER NOT NULL,
+                 status     TEXT NOT NULL,
+                 conclusion TEXT,
+                 PRIMARY KEY (task_id, sha, name, run_id)
+             );
+             INSERT INTO repositories (id, common_dir) VALUES (1, '/tmp/legacy-repository');
+             INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
+             VALUES (1, 1, '0123456789abcdef0123456789abcdef01234567', '[]', 'merged');
+             INSERT INTO pull_requests
+                 (task_id, number, url, state, head_sha, head_ref, base_branch, merged,
+                  merge_commit_sha)
+             VALUES (1, 9, 'https://example.invalid/pull/9', 'closed',
+                 '2222222222222222222222222222222222222222',
+                 'usine/test/task-1', 'main', 1,
+                 '3333333333333333333333333333333333333333');
+             INSERT INTO github_check_runs
+                 (task_id, sha, name, run_id, status, conclusion)
+             VALUES (1, '2222222222222222222222222222222222222222',
+                 'compte-rendu', 10, 'completed', 'failure');",
+        )
+        .expect("version three schema");
+        drop(old);
+
+        let connection = open(temporary.path()).expect("migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, SCHEMA_VERSION);
+        let integrated: String = connection
+            .query_row(
+                "SELECT merge_commit_sha FROM pull_requests WHERE task_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("integrated sha");
+        assert_eq!(integrated, "3333333333333333333333333333333333333333");
+        let (run_id, check_suite_id, conclusion): (i64, i64, String) = connection
+            .query_row(
+                "SELECT run_id, check_suite_id, conclusion FROM github_check_runs \
+                 WHERE task_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("legacy check row");
+        assert_eq!(run_id, 10);
+        assert_eq!(check_suite_id, 0);
+        assert_eq!(conclusion, "failure");
     }
 
     #[test]
