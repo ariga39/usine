@@ -232,6 +232,96 @@ pub fn get_delivery_job(connection: &Connection, id: i64) -> Result<DeliveryJob>
     stored.into_job()
 }
 
+/// Settle a MergeJob whose GitHub rejection is already known.
+///
+/// The job status, its dispatched marker, and the Task failure commit in one
+/// transaction. A crash can therefore never leave a checked Task owning the
+/// repository after its dispatched merge was definitively rejected.
+pub fn settle_merge_failure(connection: &mut Connection, job_id: i64, failure: &str) -> Result<()> {
+    let finished_at_ms = now_ms()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let job = get_delivery_job(&transaction, job_id)?;
+    if job.kind != DeliveryJobKind::Merge {
+        return Err(Error::internal(format!(
+            "delivery job {job_id} is not a merge job"
+        )));
+    }
+    match job.status {
+        CodeJobStatus::Running | CodeJobStatus::Interrupted => {
+            transaction.execute(
+                "UPDATE delivery_jobs \
+                 SET status = ?1, failure = ?2, finished_at_ms = ?3, dispatched = 0 \
+                 WHERE id = ?4 AND status IN (?5, ?6)",
+                params![
+                    CodeJobStatus::Failed.as_str(),
+                    failure,
+                    finished_at_ms,
+                    job_id,
+                    CodeJobStatus::Running.as_str(),
+                    INTERRUPTED
+                ],
+            )?;
+        }
+        CodeJobStatus::Failed => {
+            // A previous daemon settled the job but crashed before the Task.
+            transaction.execute(
+                "UPDATE delivery_jobs SET dispatched = 0 WHERE id = ?1",
+                [job_id],
+            )?;
+        }
+        _ => {
+            return Err(Error::conflict(format!(
+                "delivery job {job_id} has no known merge rejection to settle"
+            )));
+        }
+    }
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
+         WHERE id = ?3 AND status IN (?4, ?5) AND delivery_pending = 1",
+        params![
+            TaskStatus::Failed.as_str(),
+            failure,
+            job.task_id,
+            TaskStatus::Checked.as_str(),
+            TaskStatus::AwaitingDecision.as_str()
+        ],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Merge jobs already recorded as failed whose Task still owns delivery.
+///
+/// These are the durable evidence of a crash between the job's settlement and
+/// the Task's settlement. The rejection is known, so restart settles them
+/// without waiting for another GitHub response.
+pub fn failed_merge_jobs_awaiting_task_settlement(
+    connection: &Connection,
+) -> Result<Vec<DeliveryJob>> {
+    let mut statement = connection.prepare(
+        "SELECT j.id, j.repository_id, j.task_id, j.kind, j.status, j.expected_sha, \
+                j.pr_number, j.failure, j.dispatched, j.created_at_ms, j.finished_at_ms \
+         FROM delivery_jobs j \
+         JOIN tasks t ON t.id = j.task_id \
+         WHERE j.kind = ?1 AND j.status = ?2 \
+           AND t.status IN (?3, ?4) AND t.delivery_pending = 1 \
+         ORDER BY j.id",
+    )?;
+    let jobs = statement
+        .query_map(
+            params![
+                DeliveryJobKind::Merge.as_str(),
+                CodeJobStatus::Failed.as_str(),
+                CHECKED,
+                AWAITING_DECISION
+            ],
+            delivery_job_row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    jobs.into_iter().map(StoredDeliveryJob::into_job).collect()
+}
+
 /// Settle a MergeJob that was interrupted while its GitHub outcome was unknown.
 pub fn settle_interrupted_merge(
     connection: &mut Connection,
@@ -629,5 +719,51 @@ mod tests {
             get_task(&connection, first.id).expect("first task").status,
             super::TaskStatus::Checked
         );
+    }
+
+    #[test]
+    fn merge_failure_settlement_commits_job_dispatch_and_task_together() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        let task = get_task(&connection, task_id).expect("task");
+        let job = start_delivery_job(
+            &mut connection,
+            task.repository_id,
+            task.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(12),
+        )
+        .expect("merge job");
+        dispatch_delivery_job(&mut connection, job.id).expect("dispatch");
+
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_task_settlement \
+                 BEFORE UPDATE OF status ON tasks WHEN NEW.status = 'failed' \
+                 BEGIN SELECT RAISE(ABORT, 'task settlement failed'); END;",
+            )
+            .expect("trigger");
+        settle_merge_failure(&mut connection, job.id, "merge rejected")
+            .expect_err("task settlement failure must abort the transition");
+
+        let job = get_delivery_job(&connection, job.id).expect("job");
+        assert_eq!(job.status, CodeJobStatus::Running);
+        assert!(job.dispatched);
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+
+        connection
+            .execute_batch("DROP TRIGGER reject_task_settlement;")
+            .expect("drop trigger");
+        settle_merge_failure(&mut connection, job.id, "merge rejected").expect("settle");
+        let job = get_delivery_job(&connection, job.id).expect("job");
+        assert_eq!(job.status, CodeJobStatus::Failed);
+        assert!(!job.dispatched);
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(!task.delivery_pending);
     }
 }
