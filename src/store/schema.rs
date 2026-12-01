@@ -22,7 +22,7 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -240,8 +240,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_running_per_repository
 CREATE UNIQUE INDEX IF NOT EXISTS delivery_jobs_one_running_per_repository
     ON delivery_jobs(repository_id) WHERE status = 'running';
 
-CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_per_review
-    ON notify_jobs(task_id, sha, review_id);
+CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_review
+    ON notify_jobs(task_id, sha, review_id) WHERE status = 'running';
+
+CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_succeeded_per_review
+    ON notify_jobs(task_id, sha, review_id) WHERE status = 'succeeded';
 
 CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_repository
     ON notify_jobs(repository_id) WHERE status = 'running';
@@ -373,6 +376,13 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         migrate_to_v4(&transaction, path)?;
         version = 4;
     }
+    if version < 5 {
+        // Version 5 permits retry attempts after a failed or interrupted
+        // orchestrator wakeup while keeping one running and one successful
+        // notification per reviewed commit.
+        migrate_to_v5(&transaction, path)?;
+        version = 5;
+    }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
             "no migration step from schema version {version} to {SCHEMA_VERSION}"
@@ -398,6 +408,25 @@ fn migrate_to_v3(connection: &Connection, path: &Path) -> Result<()> {
             path.display()
         ))
     })
+}
+
+/// Replace single-shot wakeup deduplication with retryable at-most-once
+/// running and successful attempts.
+fn migrate_to_v5(connection: &Connection, path: &Path) -> Result<()> {
+    connection
+        .execute_batch(
+            "DROP INDEX IF EXISTS notify_jobs_one_per_review;
+             CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_review
+                 ON notify_jobs(task_id, sha, review_id) WHERE status = 'running';
+             CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_succeeded_per_review
+                 ON notify_jobs(task_id, sha, review_id) WHERE status = 'succeeded';",
+        )
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot allow retryable wakeups in {}: {error}",
+                path.display()
+            ))
+        })
 }
 
 /// Fill in the columns that earlier version-0 Usine v3 files may lack.
@@ -678,6 +707,17 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .expect("columns");
         columns.iter().any(|name| name == column)
+    }
+
+    fn has_index(connection: &Connection, index: &str) -> bool {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                 WHERE type = 'index' AND name = ?1)",
+                [index],
+                |row| row.get(0),
+            )
+            .expect("index")
     }
 
     #[test]
@@ -988,6 +1028,106 @@ mod tests {
         assert_eq!(run_id, 10);
         assert_eq!(check_suite_id, 0);
         assert_eq!(conclusion, "failure");
+    }
+
+    #[test]
+    fn migrates_version_four_wakeups_to_retryable_attempts_without_losing_suite_identity() {
+        let temporary = TempDir::new().expect("temp");
+        let old = Connection::open(temporary.path().join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(
+            "PRAGMA user_version = 4;
+             CREATE TABLE repositories (
+                 id         INTEGER PRIMARY KEY,
+                 common_dir TEXT NOT NULL UNIQUE
+             );
+             CREATE TABLE tasks (
+                 id            INTEGER PRIMARY KEY,
+                 repository_id INTEGER NOT NULL REFERENCES repositories(id),
+                 base_sha      TEXT NOT NULL,
+                 acceptance    TEXT NOT NULL,
+                 status        TEXT NOT NULL
+             );
+             CREATE TABLE notify_jobs (
+                 id             INTEGER PRIMARY KEY,
+                 repository_id  INTEGER NOT NULL REFERENCES repositories(id),
+                 task_id        INTEGER NOT NULL REFERENCES tasks(id),
+                 sha            TEXT NOT NULL,
+                 review_id      INTEGER NOT NULL,
+                 status         TEXT NOT NULL,
+                 payload        TEXT NOT NULL,
+                 failure        TEXT,
+                 created_at_ms  INTEGER NOT NULL,
+                 finished_at_ms INTEGER
+             );
+             CREATE UNIQUE INDEX notify_jobs_one_per_review
+                 ON notify_jobs(task_id, sha, review_id);
+             CREATE TABLE github_check_runs (
+                 task_id        INTEGER NOT NULL REFERENCES tasks(id),
+                 sha            TEXT NOT NULL,
+                 name           TEXT NOT NULL,
+                 run_id         INTEGER NOT NULL,
+                 check_suite_id INTEGER NOT NULL DEFAULT 0,
+                 status         TEXT NOT NULL,
+                 conclusion     TEXT,
+                 PRIMARY KEY (task_id, sha, name, run_id)
+             );
+             INSERT INTO repositories (id, common_dir) VALUES (1, '/tmp/legacy-repository');
+             INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
+             VALUES (1, 1, '0123456789abcdef0123456789abcdef01234567', '[]', 'awaiting_decision');
+             INSERT INTO notify_jobs
+                 (id, repository_id, task_id, sha, review_id, status, payload, failure,
+                  created_at_ms, finished_at_ms)
+             VALUES (1, 1, 1, '0123456789abcdef0123456789abcdef01234567', 5,
+                 'failed', '{}', 'wake failed', 1, 2);
+             INSERT INTO github_check_runs
+                 (task_id, sha, name, run_id, check_suite_id, status, conclusion)
+             VALUES (1, '0123456789abcdef0123456789abcdef01234567',
+                 'compte-rendu', 10, 44, 'completed', 'success');",
+        )
+        .expect("version four schema");
+        drop(old);
+
+        let connection = open(temporary.path()).expect("migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, 5);
+        assert!(
+            !has_index(&connection, "notify_jobs_one_per_review"),
+            "single-shot deduplication must not block retries"
+        );
+        assert!(has_index(&connection, "notify_jobs_one_running_per_review"));
+        assert!(has_index(
+            &connection,
+            "notify_jobs_one_succeeded_per_review"
+        ));
+        let (status, failure): (String, Option<String>) = connection
+            .query_row(
+                "SELECT status, failure FROM notify_jobs WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("durable failed attempt");
+        assert_eq!(status, "failed");
+        assert_eq!(failure.as_deref(), Some("wake failed"));
+        connection
+            .execute(
+                "INSERT INTO notify_jobs
+                     (id, repository_id, task_id, sha, review_id, status, payload, failure,
+                      created_at_ms, finished_at_ms)
+                 VALUES (2, 1, 1, '0123456789abcdef0123456789abcdef01234567', 5,
+                     'interrupted', '{}', 'restart interrupted the wakeup', 3, 4)",
+                [],
+            )
+            .expect("a failed attempt may be followed by a retry");
+        let check_suite_id: i64 = connection
+            .query_row(
+                "SELECT check_suite_id FROM github_check_runs WHERE task_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check suite identity");
+        assert_eq!(check_suite_id, 44);
     }
 
     #[test]

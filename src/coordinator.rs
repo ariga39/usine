@@ -8,7 +8,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::campaign;
 use crate::codejob::{CodeJobRequest, Engine, PreparedRun, RunControl, RunOutcome};
-use crate::delivery::DeliveryRuntime;
+use crate::delivery::{DeliveryRuntime, NotifyOutcome};
 use crate::error::{Error, Result};
 use crate::reconcile::{self, Decision};
 use crate::store::{self, CodeJobStatus, Task, TaskStatus};
@@ -427,16 +427,25 @@ impl Coordinator {
                 cancel: run.cancel.clone(),
                 shutdown: coordinator.shutdown.clone(),
             };
-            if let Err(error) = coordinator
+            let (delivered, retry) = match coordinator
                 .delivery
-                .notify(task_id, &sha, review_id, &control)
+                .notify_with_outcome(task_id, &sha, review_id, &control)
                 .await
             {
-                eprintln!(
-                    "usine: orchestrator wakeup for task {task_id} review {review_id} failed: {error}"
-                );
+                Ok(NotifyOutcome::Delivered) => (true, false),
+                Ok(NotifyOutcome::Skipped) => (false, false),
+                Err(error) => {
+                    eprintln!(
+                        "usine: orchestrator wakeup for task {task_id} review {review_id} \
+                         failed: {error}"
+                    );
+                    (false, true)
+                }
+            };
+            coordinator.finish_run(task_id, delivered);
+            if retry && !coordinator.shutdown.is_cancelled() {
+                coordinator.retry_later();
             }
-            coordinator.finish_run(task_id, true);
         });
     }
 

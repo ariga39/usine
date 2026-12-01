@@ -191,9 +191,22 @@ impl DeliveryTaskSnapshot {
     }
 
     pub fn notification(&self, sha: &str, review_id: i64) -> Option<&NotifyAttempt> {
-        self.notifications
+        let mut latest = None;
+        for notify in self
+            .notifications
             .iter()
-            .find(|notify| notify.sha == sha && notify.review_id == review_id)
+            .filter(|notify| notify.sha == sha && notify.review_id == review_id)
+        {
+            match notify.status {
+                // A running or successful attempt is authoritative: the
+                // review must not be woken again while either is durable.
+                CodeJobStatus::Running | CodeJobStatus::Succeeded => return Some(notify),
+                CodeJobStatus::Failed | CodeJobStatus::Interrupted | CodeJobStatus::Cancelled => {
+                    latest = Some(notify)
+                }
+            }
+        }
+        latest
     }
 }
 
@@ -658,12 +671,32 @@ pub(crate) fn truncate_text(value: String, limit: usize) -> String {
     format!("{}…", &value[..end])
 }
 
-/// Create one deduplicated `NotifyJob` and move its Task to `awaiting_decision`.
+/// Base delay before retrying a failed orchestrator wakeup.
+const NOTIFY_RETRY_BASE_MS: i64 = 1_000;
+
+/// Longest delay between orchestrator wakeup retries.
+const NOTIFY_RETRY_MAX_MS: i64 = 5 * 60 * 1_000;
+
+fn notify_retry_delay_ms(failures: i64) -> i64 {
+    if failures <= 1 {
+        return NOTIFY_RETRY_BASE_MS;
+    }
+    // Sixteen doublings already exceed the cap, so a huge durable attempt
+    // count cannot overflow or make the calculation unbounded.
+    let exponent = (failures - 1).min(16) as u32;
+    NOTIFY_RETRY_BASE_MS
+        .saturating_mul(1_i64 << exponent)
+        .min(NOTIFY_RETRY_MAX_MS)
+}
+
+/// Create one retryable `NotifyJob` and keep its Task in `awaiting_decision`.
 ///
 /// The transaction re-evaluates the pure delivery decision so a poll that
 /// already moved the facts cannot wake the orchestrator for a stale review.
-/// The unique `(task_id, sha, review_id)` index is the authority for
-/// at-most-once wakeup per review.
+/// A running attempt is never duplicated, a successful attempt is terminal,
+/// and a failed attempt is retried after a bounded exponential backoff. An
+/// interrupted attempt is retried immediately on daemon restart. Every failed
+/// attempt remains durable with its diagnostic.
 pub fn start_notify_job(
     connection: &mut Connection,
     repository_id: i64,
@@ -700,6 +733,50 @@ pub fn start_notify_job(
     if !requested {
         return Ok(None);
     }
+    let now = now_ms()?;
+    let mut statement = transaction.prepare(
+        "SELECT status, created_at_ms, finished_at_ms FROM notify_jobs \
+         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 \
+         ORDER BY created_at_ms, id",
+    )?;
+    let attempts = statement
+        .query_map(params![task_id, sha, review_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let mut failures = 0i64;
+    let mut latest = None;
+    for (status, created_at_ms, finished_at_ms) in attempts {
+        let status = CodeJobStatus::parse(&status)?;
+        match status {
+            CodeJobStatus::Running | CodeJobStatus::Succeeded => return Ok(None),
+            CodeJobStatus::Failed => {
+                failures += 1;
+                latest = Some((status, created_at_ms, finished_at_ms));
+            }
+            CodeJobStatus::Interrupted | CodeJobStatus::Cancelled => {
+                latest = Some((status, created_at_ms, finished_at_ms));
+            }
+        }
+    }
+    if let Some((status, created_at_ms, finished_at_ms)) = latest {
+        match status {
+            // Restart recovery retries an interrupted attempt immediately.
+            CodeJobStatus::Interrupted => {}
+            CodeJobStatus::Failed => {
+                let finished_at_ms = finished_at_ms.unwrap_or(created_at_ms);
+                if now < finished_at_ms.saturating_add(notify_retry_delay_ms(failures)) {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
     let review = repair_feedback(
         &transaction,
         task_id,
@@ -715,7 +792,6 @@ pub fn start_notify_job(
     })?;
     let payload = notify_payload(&transaction, &snapshot, &settings, review)?;
     let payload = serde_json::to_string(&payload)?;
-    let created_at_ms = now_ms()?;
     if let Err(error) = transaction.execute(
         "INSERT INTO notify_jobs \
              (repository_id, task_id, sha, review_id, status, payload, created_at_ms) \
@@ -727,7 +803,7 @@ pub fn start_notify_job(
             review_id,
             CodeJobStatus::Running.as_str(),
             payload,
-            created_at_ms
+            now
         ],
     ) {
         return Err(map_notify_job_error(error, sha, review_id));
@@ -747,7 +823,8 @@ fn map_notify_job_error(error: rusqlite::Error, sha: &str, review_id: i64) -> Er
             if code.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
             Error::conflict(format!(
-                "an orchestrator wakeup is already recorded for review {review_id} on {sha}"
+                "an orchestrator wakeup is already running or successful for review \
+                 {review_id} on {sha}"
             ))
         }
         _ => Error::Database(error),
@@ -825,7 +902,12 @@ pub fn list_notify_jobs(connection: &Connection, task_id: i64) -> Result<Vec<Not
     rows.into_iter().map(StoredNotifyJob::into_job).collect()
 }
 
-/// Finish one `NotifyJob`; a genuine wakeup failure also fails its Task.
+/// Finish one `NotifyJob`.
+///
+/// A failure records its diagnostic on the Task but leaves the Task in
+/// `awaiting_decision` so the verified PR survives a bounded retry. A later
+/// successful attempt clears that current diagnostic; every attempt row stays
+/// durable.
 pub fn finish_notify_job(
     connection: &mut Connection,
     job_id: i64,
@@ -847,17 +929,24 @@ pub fn finish_notify_job(
         "UPDATE notify_jobs SET status = ?1, failure = ?2, finished_at_ms = ?3 WHERE id = ?4",
         params![status.as_str(), failure, finished_at_ms, job_id],
     )?;
-    if status == CodeJobStatus::Failed {
-        transaction.execute(
-            "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
-             WHERE id = ?3 AND status = ?4",
-            params![
-                FAILED,
-                failure.unwrap_or("responsible orchestrator wakeup failed"),
-                job.task_id,
-                AWAITING_DECISION
-            ],
-        )?;
+    match status {
+        CodeJobStatus::Failed => {
+            transaction.execute(
+                "UPDATE tasks SET failure = ?1 WHERE id = ?2 AND status = ?3",
+                params![
+                    failure.unwrap_or("responsible orchestrator wakeup failed"),
+                    job.task_id,
+                    AWAITING_DECISION
+                ],
+            )?;
+        }
+        CodeJobStatus::Succeeded => {
+            transaction.execute(
+                "UPDATE tasks SET failure = NULL WHERE id = ?1 AND status = ?2",
+                params![job.task_id, AWAITING_DECISION],
+            )?;
+        }
+        _ => {}
     }
     let job = get_notify_job(&transaction, job_id)?;
     transaction.commit()?;
@@ -866,8 +955,8 @@ pub fn finish_notify_job(
 
 /// Mark wakeups interrupted by a prior daemon instance.
 ///
-/// Their Task stays in `awaiting_decision` until the reconciler fails it
-/// closed: an unconfirmed wakeup must never silently wait for a human.
+/// Their Task stays in `awaiting_decision`; reconciliation retries the
+/// interrupted attempt immediately so a restart preserves the verified PR.
 pub fn mark_running_notify_jobs_interrupted(connection: &mut Connection) -> Result<()> {
     let finished_at_ms = now_ms()?;
     connection.execute(
@@ -1400,6 +1489,97 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_wakeup_retries_immediately_on_restart() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+
+        let interrupted = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("notify started");
+        mark_running_notify_jobs_interrupted(&mut connection)
+            .expect("mark interrupted wakeups for restart");
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision,
+            "restart recovery must preserve the verified PR"
+        );
+
+        let retry = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("retry")
+            .expect("an interrupted wakeup retries immediately");
+        assert_ne!(retry.id, interrupted.id);
+        let jobs = list_notify_jobs(&connection, task_id).expect("jobs");
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].status, CodeJobStatus::Interrupted);
+        assert_eq!(jobs[1].status, CodeJobStatus::Running);
+    }
+
+    #[test]
+    fn wakeup_retry_backoff_is_exponential_and_bounded() {
+        assert_eq!(super::notify_retry_delay_ms(0), 1_000);
+        assert_eq!(super::notify_retry_delay_ms(1), 1_000);
+        assert_eq!(super::notify_retry_delay_ms(2), 2_000);
+        assert_eq!(super::notify_retry_delay_ms(3), 4_000);
+        assert_eq!(super::notify_retry_delay_ms(64), super::NOTIFY_RETRY_MAX_MS);
+        assert_eq!(
+            super::notify_retry_delay_ms(i64::MAX),
+            super::NOTIFY_RETRY_MAX_MS
+        );
+    }
+
+    #[test]
+    fn a_successful_retry_clears_the_current_diagnostic_and_stays_terminal() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = commented_ready(&mut connection);
+
+        let failed = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("notify started");
+        finish_notify_job(
+            &mut connection,
+            failed.id,
+            CodeJobStatus::Failed,
+            Some("wake failed"),
+        )
+        .expect("failed wakeup");
+        connection
+            .execute(
+                "UPDATE notify_jobs SET finished_at_ms = finished_at_ms - 60000 WHERE id = ?1",
+                [failed.id],
+            )
+            .expect("expire backoff");
+        let succeeded = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("retry")
+            .expect("retry started");
+        finish_notify_job(
+            &mut connection,
+            succeeded.id,
+            CodeJobStatus::Succeeded,
+            None,
+        )
+        .expect("successful retry");
+
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert!(task.failure.is_none());
+        assert!(
+            start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+                .expect("deduplicated wakeup")
+                .is_none(),
+            "a successful notification is never repeated"
+        );
+        let jobs = list_notify_jobs(&connection, task_id).expect("jobs");
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(
+            jobs[0].failure.as_deref(),
+            Some("wake failed"),
+            "the failed attempt keeps its diagnostic"
+        );
+    }
+
+    #[test]
     fn a_decision_is_bound_to_its_sha_and_preserves_the_commented_fact() {
         let temporary = TempDir::new().expect("temp");
         let mut connection = open(temporary.path()).expect("database");
@@ -1579,10 +1759,32 @@ mod tests {
             Some("wake failed"),
         )
         .expect("failed notify");
-        assert_eq!(
-            get_task(&connection, task_id).expect("task").status,
-            TaskStatus::Failed
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert!(task.delivery_pending);
+        assert_eq!(task.failure.as_deref(), Some("wake failed"));
+        assert!(
+            start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+                .expect("retry check")
+                .is_none(),
+            "a failed wakeup waits for its bounded backoff"
         );
+
+        connection
+            .execute(
+                "UPDATE notify_jobs SET finished_at_ms = finished_at_ms - 60000 WHERE id = ?1",
+                [job.id],
+            )
+            .expect("expire backoff");
+        let retry = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("retry")
+            .expect("retry started after backoff");
+        assert_ne!(retry.id, job.id, "each retry keeps its own diagnostics");
+        let jobs = list_notify_jobs(&connection, task_id).expect("jobs");
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].status, CodeJobStatus::Failed);
+        assert_eq!(jobs[0].failure.as_deref(), Some("wake failed"));
+        assert_eq!(jobs[1].status, CodeJobStatus::Running);
     }
 
     #[test]

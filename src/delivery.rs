@@ -21,6 +21,16 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_WAKE_DIAGNOSTIC_BYTES: usize = 8192;
 const GITHUB_BASE: &str = "https://github.com";
 
+/// Whether one reconcile pass delivered an orchestrator wakeup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotifyOutcome {
+    /// The configured wake command completed successfully.
+    Delivered,
+    /// No command ran because an attempt is running, already succeeded, or is
+    /// waiting for its durable retry backoff.
+    Skipped,
+}
+
 /// Canonical host URL for a repository's GitHub delivery target.
 pub(crate) fn github_remote_url(settings: &DeliverySettings) -> String {
     format!("{GITHUB_BASE}/{}/{}.git", settings.owner, settings.name)
@@ -879,11 +889,13 @@ impl DeliveryRuntime {
         Ok(())
     }
 
-    /// Wake the responsible orchestrator exactly once for one `COMMENTED` review.
+    /// Wake the responsible orchestrator for one `COMMENTED` review.
     ///
-    /// The bounded payload is written to the configured host command's stdin.
-    /// A missing command, a non-zero exit, or a timeout fails the Task closed
-    /// instead of silently waiting for human intervention.
+    /// A running attempt is never duplicated and a successful attempt is
+    /// terminal. The bounded payload is written to the configured host
+    /// command's stdin. A missing command, a non-zero exit, or a timeout
+    /// records a durable failed attempt and keeps the Task in
+    /// `awaiting_decision`; later reconciliation retries with bounded backoff.
     pub async fn notify(
         &self,
         task_id: i64,
@@ -891,6 +903,18 @@ impl DeliveryRuntime {
         review_id: i64,
         control: &RunControl,
     ) -> Result<()> {
+        self.notify_with_outcome(task_id, sha, review_id, control)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn notify_with_outcome(
+        &self,
+        task_id: i64,
+        sha: &str,
+        review_id: i64,
+        control: &RunControl,
+    ) -> Result<NotifyOutcome> {
         let task = self
             .engine
             .with(|connection| store::get_task(connection, task_id))?;
@@ -898,7 +922,7 @@ impl DeliveryRuntime {
             store::start_notify_job(connection, task.repository_id, task_id, sha, review_id)
         })?
         else {
-            return Ok(());
+            return Ok(NotifyOutcome::Skipped);
         };
         let Some(command) = task
             .delivery
@@ -919,7 +943,7 @@ impl DeliveryRuntime {
                 self.engine.with(|connection| {
                     store::finish_notify_job(connection, job.id, CodeJobStatus::Succeeded, None)
                 })?;
-                Ok(())
+                Ok(NotifyOutcome::Delivered)
             }
             WakeRun::Failed(failure) => {
                 self.engine.with(|connection| {
@@ -1611,7 +1635,8 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::{
-        DeliveryRuntime, WakeRun, pull_request_body, pull_request_title, run_wake_command,
+        DeliveryRuntime, NotifyOutcome, WakeRun, pull_request_body, pull_request_title,
+        run_wake_command,
     };
     use crate::codejob::{Engine, RunControl};
     use crate::github::GitHubClient;
@@ -4655,7 +4680,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unconfigured_or_failing_wakeup_fails_the_task_closed() {
+    async fn unconfigured_or_failing_wakeup_preserves_the_task_and_retries() {
         for command in [None, Some("exit 9".to_owned())] {
             let fixture = commented_delivery(false).await;
             fixture.configure_wake(command);
@@ -4664,7 +4689,7 @@ mod tests {
                 .runtime
                 .notify(fixture.task_id, &fixture.candidate, 1, &control)
                 .await
-                .expect_err("wakeup must fail closed");
+                .expect_err("wakeup must report the failed attempt");
             assert!(
                 error.to_string().contains("wakeup"),
                 "unexpected wakeup error: {error}"
@@ -4674,8 +4699,8 @@ mod tests {
                 .engine
                 .with(|connection| store::get_task(connection, fixture.task_id))
                 .expect("task");
-            assert_eq!(task.status, TaskStatus::Failed);
-            assert!(!task.delivery_pending);
+            assert_eq!(task.status, TaskStatus::AwaitingDecision);
+            assert!(task.delivery_pending);
             assert!(
                 task.failure
                     .as_deref()
@@ -4689,7 +4714,128 @@ mod tests {
                 .expect("notify jobs");
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].status, CodeJobStatus::Failed);
+            assert!(
+                fixture
+                    .runtime
+                    .notify_with_outcome(fixture.task_id, &fixture.candidate, 1, &control)
+                    .await
+                    .expect("backoff is not an error")
+                    == NotifyOutcome::Skipped,
+                "a failed wakeup waits for its bounded backoff"
+            );
+            assert_eq!(
+                fixture
+                    .runtime
+                    .engine
+                    .with(|connection| store::list_notify_jobs(connection, fixture.task_id))
+                    .expect("notify jobs")
+                    .len(),
+                1
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn failed_wakeups_retry_with_backoff_and_success_is_deduplicated() {
+        let fixture = commented_delivery(false).await;
+        fixture.configure_wake(Some("exit 9".to_owned()));
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("first wakeup fails");
+        assert_eq!(
+            fixture
+                .runtime
+                .notify_with_outcome(fixture.task_id, &fixture.candidate, 1, &control)
+                .await
+                .expect("immediate retry is deferred"),
+            NotifyOutcome::Skipped
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .engine
+                .with(|connection| store::list_notify_jobs(connection, fixture.task_id))
+                .expect("notify jobs")
+                .len(),
+            1
+        );
+
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                connection.execute(
+                    "UPDATE notify_jobs SET finished_at_ms = finished_at_ms - 60000 \
+                     WHERE task_id = ?1",
+                    [fixture.task_id],
+                )?;
+                Ok::<_, crate::error::Error>(())
+            })
+            .expect("expire backoff");
+        fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("second wakeup fails");
+        let jobs = fixture
+            .runtime
+            .engine
+            .with(|connection| store::list_notify_jobs(connection, fixture.task_id))
+            .expect("notify jobs");
+        assert_eq!(
+            jobs.len(),
+            2,
+            "the failed attempt keeps its own diagnostics"
+        );
+        assert!(jobs.iter().all(|job| job.status == CodeJobStatus::Failed));
+
+        fixture.configure_wake(Some("cat >/dev/null".to_owned()));
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                connection.execute(
+                    "UPDATE notify_jobs SET finished_at_ms = finished_at_ms - 60000 \
+                     WHERE task_id = ?1",
+                    [fixture.task_id],
+                )?;
+                Ok::<_, crate::error::Error>(())
+            })
+            .expect("expire backoff");
+        assert_eq!(
+            fixture
+                .runtime
+                .notify_with_outcome(fixture.task_id, &fixture.candidate, 1, &control)
+                .await
+                .expect("retry succeeds"),
+            NotifyOutcome::Delivered
+        );
+        assert_eq!(
+            fixture
+                .runtime
+                .notify_with_outcome(fixture.task_id, &fixture.candidate, 1, &control)
+                .await
+                .expect("successful wakeup is terminal"),
+            NotifyOutcome::Skipped
+        );
+        let jobs = fixture
+            .runtime
+            .engine
+            .with(|connection| store::list_notify_jobs(connection, fixture.task_id))
+            .expect("notify jobs");
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(jobs[2].status, CodeJobStatus::Succeeded);
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert!(task.delivery_pending);
+        assert!(task.failure.is_none());
     }
 
     #[test]
@@ -4779,7 +4925,8 @@ mod tests {
             .engine
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
-        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert!(task.delivery_pending);
         let jobs = fixture
             .runtime
             .engine

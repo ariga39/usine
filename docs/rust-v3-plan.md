@@ -162,11 +162,11 @@ When the current PR head receives an unresolved trusted `CHANGES_REQUESTED` revi
 
 #### Outcome
 
-When trusted external review on the current PR head finishes as `COMMENTED`-only with no recorded decision, the reconciler transitions the task to `awaiting_decision` and dispatches a deduplicated `NotifyJob` once per `(sha, review_id)` to wake the responsible AI orchestrator in its existing context with bounded review feedback, local check results, and current head facts. The responsible AI orchestrator records a `(sha, review_id)`-bound `repair` or `merge` decision via `usine task decide` (or the local API); the reconciler routes `repair` to T5's repair `CodeJob` path and `merge` to T4's `MergeJob` / `reviewed_pr` path without requiring a separate GitHub `APPROVED` review.
+When trusted external review on the current PR head finishes as `COMMENTED`-only with no recorded decision, the reconciler transitions the task to `awaiting_decision` and dispatches a deduplicated `NotifyJob` to wake the responsible AI orchestrator in its existing context with bounded review feedback, local check results, and current head facts. The responsible AI orchestrator records a `(sha, review_id)`-bound `repair` or `merge` decision via `usine task decide` (or the local API); the reconciler routes `repair` to T5's repair `CodeJob` path and `merge` to T4's `MergeJob` / `reviewed_pr` path without requiring a separate GitHub `APPROVED` review.
 
 #### Invariants
 
-- **Mandatory orchestrator wakeup (fail closed):** Waking the responsible AI orchestrator is required for `COMMENTED`-only outcomes; missing wakeup configuration or wakeup failure fails closed rather than silently waiting for human intervention. `NotifyJob` is deduplicated by `(sha, review_id)` and never grants authority.
+- **Mandatory orchestrator wakeup (retryable):** Waking the responsible AI orchestrator is required for `COMMENTED`-only outcomes. A missing wakeup configuration or failed attempt records its diagnostic and keeps the Task in `awaiting_decision`; an interrupted attempt retries on restart, and a failed attempt retries with bounded exponential backoff. At most one notification runs or succeeds per `(sha, review_id)`; failed attempts remain durable, and no wakeup grants authority.
 - **Decision binding & precedence:** A recorded decision applies only to its exact `(sha, review_id)` and preserves the original `COMMENTED` fact. A `merge` decision still enforces merge authorization, selected CI checks, expected head SHA, registered base branch, and repository rulesets; a newer unresolved trusted `CHANGES_REQUESTED` on the same head overrides an earlier `merge` decision and blocks merge. Decisions cannot grant merge authority or waive required checks.
 
 #### Non-goals
@@ -176,7 +176,7 @@ When trusted external review on the current PR head finishes as `COMMENTED`-only
 #### Acceptance evidence
 
 1. Remote CI passes.
-2. Automated tests cover: `COMMENTED`-only transition to `awaiting_decision`, deduplicated `NotifyJob` wakeup and fail-closed behavior when wakeup is unconfigured or fails, `repair` and `merge` decision paths preserving `COMMENTED`, a newer `CHANGES_REQUESTED` overriding an earlier `merge` decision, and rejection of stale or unauthorized decisions.
+2. Automated tests cover: `COMMENTED`-only transition to `awaiting_decision`, deduplicated running and successful `NotifyJob` wakeups, interrupted retry on restart, bounded backoff after a failed attempt that preserves its diagnostic and the Task state, `repair` and `merge` decision paths preserving `COMMENTED`, a newer `CHANGES_REQUESTED` overriding an earlier `merge` decision, and rejection of stale or unauthorized decisions.
 3. **R1 end-to-end live acceptance:** Using the compiled `usine` binary, real `microsandbox` (`msb`) + OpenCode v2, and real `compte-rendu` on a real GitHub repository, complete one full single-task delivery from admission → dual-VM implementation & verification → PR publication → real `compte-rendu` review (handling whichever native outcome arrives) → expected-SHA merge, confirming that only the VMs created for this task were created and removed.
 
 ---
