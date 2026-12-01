@@ -103,7 +103,7 @@ flowchart LR
 
 Key guarantees:
 
-1. **Zero GitHub credentials in guests:** The GitHub delivery token stays in host daemon memory exclusively for GitHub REST calls, host `git push`, and a base-branch fetch whose origin is the authorized GitHub delivery destination. Local or unrelated origins receive no delivery credential.
+1. **Zero GitHub credentials in guests:** The GitHub delivery token stays in host daemon memory exclusively for GitHub REST calls, host `git push`, and a fetch of the registered base branch or an adopted task branch from the authorized GitHub delivery destination. Local or unrelated origins receive no delivery credential.
 2. **Ephemeral VMs isolated by phase:** Implementation and repair use an implementer VM followed by a verifier VM, and the implementer VM and its exchange directory are destroyed **before** the verification VM starts. A clean synchronization creates its merge commit on the host and runs only the verifier. The verifier boots fresh from the host-verified bundle so implementer or host merge state cannot tamper with verification inputs.
 3. **Objective candidate verification:** Worker exit status alone never proves completion, and a non-zero worker failure never silently passes. Dirty guest working trees are rejected before exporting a candidate bundle; on the host, Usine verifies a valid bundle, a commit distinct from `source_sha`, and valid ancestry from `source_sha`, then freezes that exact SHA.
 4. **Safe host Git isolation:** Importing a bundle and resolving an omitted remote target both fetch directly into unique state-directory-namespaced refs without writing or reading the operator's `FETCH_HEAD`, preventing collisions across concurrent repositories or multiple state directories.
