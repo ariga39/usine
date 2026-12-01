@@ -930,7 +930,9 @@ impl Engine {
         if worker_failed {
             let named_check = !run.timed_out && check_failure.is_some();
             let mut summary = if run.timed_out {
-                worker_failure("verification", &run)
+                let mut summary = worker_failure("verification", &run);
+                append_incomplete_check_output(&mut summary, &checks);
+                summary
             } else {
                 check_failure
                     .clone()
@@ -1669,7 +1671,7 @@ fn verification_script(
            index=\"$1\"\n\
            limit=\"$2\"\n\
            output=\"$USINE_EXCHANGE/results/$index.output\"\n\
-           timeout --signal=TERM --kill-after=5s \"${limit}s\" /bin/bash \"$USINE_BRIEF/check-$index.sh\" 2>&1 | { head -c @EVIDENCE_LIMIT@ > \"$output\"; cat >/dev/null; }\n\
+           timeout --signal=TERM --kill-after=5s \"${limit}s\" /bin/bash \"$USINE_BRIEF/check-$index.sh\" 2>&1 | { dd bs=1 count=@EVIDENCE_LIMIT@ 2>/dev/null > \"$output\"; cat >/dev/null; }\n\
            code=\"${PIPESTATUS[0]}\"\n\
            printf '%s\\n' \"$code\" > \"$USINE_EXCHANGE/results/$index.exit\"\n\
            return \"$code\"\n\
@@ -1764,9 +1766,23 @@ async fn read_check(
 ) -> Result<Option<CheckEvidence>> {
     let results = exchange_dir.join("results");
     let exit_path = results.join(format!("{index}.exit"));
-    let Some((exit_text, truncated)) = read_regular_file(&exit_path, MAX_EXIT_CODE_READ).await?
-    else {
+    let exit = read_regular_file(&exit_path, MAX_EXIT_CODE_READ).await?;
+    let output_path = results.join(format!("{index}.output"));
+    let output = read_regular_file(&output_path, MAX_STORED_OUTPUT).await?;
+    let Some((output, _)) = output else {
         return Ok(None);
+    };
+    let Some((exit_text, truncated)) = exit else {
+        // A VM timeout can stop a check before it writes its exit file. Keep
+        // the bounded partial output without inventing a completed exit code.
+        return Ok(Some(CheckEvidence {
+            id,
+            kind,
+            command: command.to_owned(),
+            status: CheckStatus::Failed,
+            exit_code: None,
+            output,
+        }));
     };
     if truncated {
         return Err(Error::invalid(format!(
@@ -1780,10 +1796,6 @@ async fn read_check(
             exit_path.display()
         ))
     })?;
-    let output_path = results.join(format!("{index}.output"));
-    let Some((output, _)) = read_regular_file(&output_path, MAX_STORED_OUTPUT).await? else {
-        return Ok(None);
-    };
     Ok(Some(CheckEvidence {
         id,
         kind,
@@ -1915,6 +1927,22 @@ fn append_vm_diagnostics(failure: &mut String, phase: &str, run: &sandbox::Sandb
     }
     if !run.stderr.is_empty() {
         failure.push_str(&format!("; {phase} VM stderr: {}", run.stderr));
+    }
+}
+
+/// Keep partial exchange output from checks that never recorded an exit code,
+/// such as when the whole verifier VM reached its maximum duration.
+fn append_incomplete_check_output(failure: &mut String, checks: &[CheckEvidence]) {
+    for check in checks
+        .iter()
+        .filter(|check| check.exit_code.is_none() && !check.output.is_empty())
+    {
+        failure.push_str(&format!(
+            "; {} \"{}\" partial output: {}",
+            check.kind_text(),
+            check.id,
+            check.output
+        ));
     }
 }
 

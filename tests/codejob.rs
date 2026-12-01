@@ -2396,6 +2396,71 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
 }
 
 #[test]
+fn keeps_partial_check_output_when_the_verifier_vm_times_out() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("commit");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(
+        &state,
+        repository_id,
+        "printf 'partial check marker\\n'; sleep 30",
+        5,
+    );
+    let task = admit(
+        &state,
+        repository_id,
+        &head_sha(&repository_path),
+        &["implement"],
+    );
+
+    let result = run_task(&state, &task);
+    let job = result["job"].clone();
+    assert_eq!(result["task"]["status"], "failed", "{job}");
+    assert_eq!(job["status"], "failed", "{job}");
+    let checks = job["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1, "{job}");
+    assert_eq!(checks[0]["id"], "project");
+    assert_eq!(checks[0]["status"], "failed");
+    assert!(checks[0]["exit_code"].is_null(), "{job}");
+    let output = checks[0]["output"].as_str().expect("check output");
+    assert!(output.contains("partial check marker"), "{job}");
+    let failure = job["failure"].as_str().expect("failure");
+    assert!(failure.contains("maximum duration"), "{failure}");
+    assert!(failure.contains("partial check marker"), "{failure}");
+    assert!(!failure.contains("exited with code"), "{failure}");
+
+    daemon.stop();
+    let daemon = Daemon::start(&state, &fake);
+    let restored = job_get(&state, &job);
+    assert_eq!(restored["status"], "failed");
+    assert!(restored["checks"][0]["exit_code"].is_null(), "{restored}");
+    assert!(
+        restored["checks"][0]["output"]
+            .as_str()
+            .expect("check output")
+            .contains("partial check marker"),
+        "{restored}"
+    );
+    assert_eq!(
+        restored["failure"]
+            .as_str()
+            .expect("failure")
+            .matches("partial check marker")
+            .count(),
+        1,
+        "{restored}"
+    );
+    assert_eq!(task_get(&state, &task)["status"], "failed");
+    daemon.stop();
+}
+
+#[test]
 fn records_check_failure_evidence_durably() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
