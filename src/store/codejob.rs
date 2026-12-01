@@ -891,7 +891,7 @@ mod tests {
         let task = get_task(connection, task_id).expect("task");
         connection
             .execute(
-                "UPDATE tasks SET status = ?1 WHERE id = ?2",
+                "UPDATE tasks SET status = ?1, merge_authorized = 1 WHERE id = ?2",
                 rusqlite::params![status.as_str(), task_id],
             )
             .expect("task status");
