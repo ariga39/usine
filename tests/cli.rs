@@ -1491,6 +1491,8 @@ fn check_failure_decisions_bind_to_the_delivered_failed_run_ids() {
                 head_sha: base_sha.clone(),
                 head_ref: branch,
                 base_branch: "main".to_owned(),
+                base_sha: base_sha.clone(),
+                mergeable_state: Some("clean".to_owned()),
                 merged: false,
                 merge_commit_sha: None,
             },

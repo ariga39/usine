@@ -407,9 +407,6 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
     if version < 8 {
         // Version 8 gives a terminal selected-check failure its own wakeup and
         // decision identity without disturbing synchronization evidence.
-        transaction.execute_batch(SCHEMA).map_err(|error| {
-            Error::internal(format!("cannot initialize {}: {error}", path.display()))
-        })?;
         migrate_to_v8(&transaction, path)?;
         version = 8;
     }
@@ -1315,6 +1312,124 @@ mod tests {
                 [],
             )
             .expect("distinct failed run identities are independent decisions");
+    }
+
+    #[test]
+    fn migrates_version_seven_sync_evidence_and_review_decisions_to_check_failure_identity() {
+        let temporary = TempDir::new().expect("temp");
+        let old = Connection::open(temporary.path().join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(
+            "PRAGMA user_version = 7;
+             CREATE TABLE tasks (
+                 id            INTEGER PRIMARY KEY,
+                 repository_id INTEGER NOT NULL,
+                 base_sha      TEXT NOT NULL,
+                 acceptance    TEXT NOT NULL,
+                 status        TEXT NOT NULL
+             );
+             CREATE TABLE notify_jobs (
+                 id             INTEGER PRIMARY KEY,
+                 repository_id  INTEGER NOT NULL,
+                 task_id        INTEGER NOT NULL,
+                 sha            TEXT NOT NULL,
+                 review_id      INTEGER NOT NULL,
+                 status         TEXT NOT NULL,
+                 payload        TEXT NOT NULL,
+                 failure        TEXT,
+                 created_at_ms  INTEGER NOT NULL,
+                 finished_at_ms INTEGER
+             );
+             CREATE TABLE task_decisions (
+                 task_id       INTEGER NOT NULL REFERENCES tasks(id),
+                 sha           TEXT NOT NULL,
+                 review_id     INTEGER NOT NULL,
+                 decision      TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (task_id, sha, review_id)
+             );
+             CREATE TABLE pull_requests (
+                 task_id         INTEGER PRIMARY KEY,
+                 base_sha        TEXT NOT NULL DEFAULT '',
+                 mergeable_state TEXT
+             );
+             CREATE TABLE code_jobs (
+                 id            INTEGER PRIMARY KEY,
+                 repository_id INTEGER NOT NULL,
+                 task_id       INTEGER NOT NULL,
+                 status        TEXT NOT NULL,
+                 source_sha    TEXT NOT NULL,
+                 sync_base_sha TEXT
+             );
+             CREATE TABLE delivery_jobs (
+                 id            INTEGER PRIMARY KEY,
+                 repository_id INTEGER NOT NULL,
+                 task_id       INTEGER NOT NULL,
+                 status        TEXT NOT NULL,
+                 sync_base_sha TEXT
+             );
+             INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
+             VALUES (1, 1, '2222222222222222222222222222222222222222', '[]', 'awaiting_decision');
+             INSERT INTO notify_jobs
+                 (id, repository_id, task_id, sha, review_id, status, payload,
+                  created_at_ms)
+             VALUES (1, 1, 1, '2222222222222222222222222222222222222222', 5,
+                 'succeeded', '{}', 1);
+             INSERT INTO task_decisions
+                 (task_id, sha, review_id, decision, created_at_ms)
+             VALUES (1, '2222222222222222222222222222222222222222', 5, 'merge', 1);
+             INSERT INTO pull_requests (task_id, base_sha, mergeable_state)
+             VALUES (1, '3333333333333333333333333333333333333333', 'dirty');
+             INSERT INTO code_jobs
+                 (id, repository_id, task_id, status, source_sha, sync_base_sha)
+             VALUES (1, 1, 1, 'running',
+                 '2222222222222222222222222222222222222222',
+                 '3333333333333333333333333333333333333333');
+             INSERT INTO delivery_jobs
+                 (id, repository_id, task_id, status, sync_base_sha)
+             VALUES (1, 1, 1, 'running',
+                 '3333333333333333333333333333333333333333');",
+        )
+        .expect("version seven schema");
+        drop(old);
+
+        let connection = open(temporary.path()).expect("migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, SCHEMA_VERSION);
+        let sync: (String, String, String, String) = connection
+            .query_row(
+                "SELECT p.base_sha, p.mergeable_state, c.sync_base_sha, d.sync_base_sha \
+                 FROM pull_requests p \
+                 JOIN code_jobs c ON c.task_id = p.task_id \
+                 JOIN delivery_jobs d ON d.task_id = p.task_id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("synchronization evidence");
+        assert_eq!(
+            sync,
+            (
+                "3333333333333333333333333333333333333333".to_owned(),
+                "dirty".to_owned(),
+                "3333333333333333333333333333333333333333".to_owned(),
+                "3333333333333333333333333333333333333333".to_owned()
+            )
+        );
+        let review: (i64, String, String) = connection
+            .query_row(
+                "SELECT review_id, failed_run_ids, decision FROM task_decisions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("review decision");
+        assert_eq!(review, (5, "[]".to_owned(), "merge".to_owned()));
+        let wake: String = connection
+            .query_row("SELECT failed_run_ids FROM notify_jobs", [], |row| {
+                row.get(0)
+            })
+            .expect("review wakeup");
+        assert_eq!(wake, "[]");
     }
 
     #[test]
