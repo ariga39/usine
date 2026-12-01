@@ -336,7 +336,14 @@ pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
                 failure: "delivery task has no bound GitHub delivery settings".to_owned(),
             };
         };
-        return decide_delivery(settings, task);
+        let decision = decide_delivery(settings, task);
+        if !snapshot.author_configured && matches!(decision, Decision::StartRepairCodeJob { .. }) {
+            return Decision::Idle;
+        }
+        return decision;
+    }
+    if !snapshot.author_configured {
+        return Decision::Idle;
     }
     match snapshot.queued.first() {
         Some(task) => Decision::StartCodeJob { task_id: task.id },
@@ -781,6 +788,7 @@ mod tests {
         RepositorySnapshot {
             repository_id: 1,
             configured: true,
+            author_configured: true,
             active_job: false,
             cleanup_pending: false,
             queued: vec![QueuedTask {
@@ -1147,13 +1155,26 @@ mod tests {
     }
 
     #[test]
-    fn missing_readiness_keeps_repair_queued_until_configuration_arrives() {
+    fn missing_author_keeps_repair_idle_but_allows_verified_delivery() {
         let mut snapshot = approved_snapshot();
+        snapshot.author_configured = false;
+        assert_eq!(
+            decide(&snapshot),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+            },
+            "an already verified Task does not need an author to publish or merge"
+        );
+
         let delivery = snapshot.delivery_task.as_mut().expect("task");
         delivery.reviews = vec![review(1, CANDIDATE, "CHANGES_REQUESTED", "compte-rendu")];
-        snapshot.configured = false;
-        assert_eq!(decide(&snapshot), Decision::Idle);
-        snapshot.configured = true;
+        assert_eq!(
+            decide(&snapshot),
+            Decision::Idle,
+            "a missing author must keep repair queued"
+        );
+        snapshot.author_configured = true;
         assert_eq!(
             decide(&snapshot),
             Decision::StartRepairCodeJob {
@@ -1162,6 +1183,10 @@ mod tests {
                 review_id: 1,
             }
         );
+
+        let mut queued = super::tests::snapshot();
+        queued.author_configured = false;
+        assert_eq!(decide(&queued), Decision::Idle);
     }
 
     #[test]

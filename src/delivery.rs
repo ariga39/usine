@@ -170,6 +170,13 @@ impl DeliveryRuntime {
         }
 
         let client = self.client()?;
+        let title = pull_request_title(task, common_dir).await?;
+        let checks = self
+            .engine
+            .with(|connection| store::latest_code_job_for_task(connection, task.id))?
+            .map(|job| job.checks)
+            .unwrap_or_default();
+        let body = pull_request_body(task, &checks);
         let pull = match client
             .find_open_pull_request(
                 &settings.owner,
@@ -179,7 +186,22 @@ impl DeliveryRuntime {
             )
             .await?
         {
-            Some(pull) => pull,
+            Some(pull) => {
+                if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
+                    return Err(interrupted_error(control));
+                }
+                // A repair republishes the same branch and PR. Refresh the
+                // human-readable contract and evidence for the new head.
+                client
+                    .update_pull_request(
+                        &settings.owner,
+                        &settings.name,
+                        pull.number,
+                        &title,
+                        &body,
+                    )
+                    .await?
+            }
             None => {
                 if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
                     return Err(interrupted_error(control));
@@ -193,13 +215,6 @@ impl DeliveryRuntime {
                         task.id
                     )));
                 }
-                let title = pull_request_title(task, common_dir).await?;
-                let checks = self
-                    .engine
-                    .with(|connection| store::latest_code_job_for_task(connection, task.id))?
-                    .map(|job| job.checks)
-                    .unwrap_or_default();
-                let body = pull_request_body(task, &checks);
                 match client
                     .create_pull_request(
                         &settings.owner,
@@ -214,7 +229,8 @@ impl DeliveryRuntime {
                     Ok(pull) => pull,
                     Err(error) => {
                         // A concurrent retry may have created the pull request
-                        // between our listing and creation; converge on it.
+                        // between our listing and creation; converge on it with
+                        // the same current title and evidence body.
                         match client
                             .find_open_pull_request(
                                 &settings.owner,
@@ -224,7 +240,17 @@ impl DeliveryRuntime {
                             )
                             .await?
                         {
-                            Some(pull) => pull,
+                            Some(pull) => {
+                                client
+                                    .update_pull_request(
+                                        &settings.owner,
+                                        &settings.name,
+                                        pull.number,
+                                        &title,
+                                        &body,
+                                    )
+                                    .await?
+                            }
                             None => return Err(error),
                         }
                     }
@@ -1531,6 +1557,7 @@ mod tests {
         merge_5xx: Arc<AtomicBool>,
         merge_5xx_after_success: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
+        updates: Arc<Mutex<Vec<Value>>>,
         merges: Arc<Mutex<Vec<Value>>>,
         hold_pull_search: Arc<AtomicBool>,
         pull_search_started: Arc<Notify>,
@@ -1594,6 +1621,20 @@ mod tests {
         });
         *state.pulls.lock().expect("pulls") = vec![pull.clone()];
         (StatusCode::CREATED, Json(pull))
+    }
+
+    async fn update_pull(
+        State(state): State<FakeGitHub>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        state.updates.lock().expect("updates").push(body);
+        match state.pulls.lock().expect("pulls").first().cloned() {
+            Some(pull) => (StatusCode::OK, Json(pull)),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "message": "not found" })),
+            ),
+        }
     }
 
     async fn get_pull(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
@@ -1699,6 +1740,7 @@ mod tests {
         merge_5xx: Arc<AtomicBool>,
         merge_5xx_after_success: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
+        updates: Arc<Mutex<Vec<Value>>>,
         merges: Arc<Mutex<Vec<Value>>>,
         hold_pull_search: Arc<AtomicBool>,
         pull_search_started: Arc<Notify>,
@@ -1810,6 +1852,7 @@ mod tests {
                 merge_5xx: Arc::new(AtomicBool::new(false)),
                 merge_5xx_after_success: Arc::new(AtomicBool::new(false)),
                 creates: Arc::new(AtomicUsize::new(0)),
+                updates: Arc::new(Mutex::new(Vec::new())),
                 merges: Arc::new(Mutex::new(Vec::new())),
                 hold_pull_search: Arc::new(AtomicBool::new(false)),
                 pull_search_started: Arc::new(Notify::new()),
@@ -1820,7 +1863,7 @@ mod tests {
             };
             let router = Router::new()
                 .route("/repos/o/r/pulls", get(list_pulls).post(create_pull))
-                .route("/repos/o/r/pulls/1", get(get_pull))
+                .route("/repos/o/r/pulls/1", get(get_pull).patch(update_pull))
                 .route("/repos/o/r/pulls/1/reviews", get(list_reviews))
                 .route("/repos/o/r/pulls/1/comments", get(list_comments))
                 .route("/repos/o/r/commits/{sha}/check-runs", get(list_checks))
@@ -1854,6 +1897,7 @@ mod tests {
                 merge_5xx: fake.merge_5xx,
                 merge_5xx_after_success: fake.merge_5xx_after_success,
                 creates: fake.creates,
+                updates: fake.updates,
                 merges: fake.merges,
                 hold_pull_search: fake.hold_pull_search,
                 pull_search_started: fake.pull_search_started,
@@ -1911,6 +1955,33 @@ mod tests {
         };
         assert!(matches!(error, crate::error::Error::Conflict(_)));
         assert!(error.to_string().contains("active delivery Task"));
+    }
+
+    #[tokio::test]
+    async fn verified_delivery_does_not_require_commit_author_settings() {
+        let fixture = Fixture::new(false).await;
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                let task = store::get_task(connection, fixture.task_id)?;
+                store::update_repository(
+                    connection,
+                    task.repository_id,
+                    &store::RepositoryUpdate {
+                        author_name: Some(None),
+                        author_email: Some(None),
+                        ..store::RepositoryUpdate::default()
+                    },
+                )
+            })
+            .expect("clear author");
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &RunControl::detached())
+            .await
+            .expect("verified publish");
+        assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
     }
 
     #[tokio::test]
@@ -3465,7 +3536,14 @@ mod tests {
                     job.id,
                     CodeJobStatus::Succeeded,
                     Some(&repaired),
-                    &[],
+                    &[store::CheckEvidence {
+                        id: "repair-check".to_owned(),
+                        kind: store::CheckKind::Acceptance,
+                        command: "true".to_owned(),
+                        status: store::CheckStatus::Passed,
+                        exit_code: Some(0),
+                        output: "repaired".to_owned(),
+                    }],
                     None,
                     false,
                 )
@@ -3490,6 +3568,16 @@ mod tests {
             "repair must reuse the existing pull request"
         );
         assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
+        let updates = fixture.updates.lock().expect("updates");
+        assert_eq!(
+            updates.len(),
+            1,
+            "repair republish must refresh the existing pull request body"
+        );
+        let body = updates[0]["body"].as_str().expect("body");
+        assert!(body.contains(&repaired), "{body}");
+        assert!(body.contains("repair-check"), "{body}");
+        drop(updates);
         let branch = fixture
             .runtime
             .engine

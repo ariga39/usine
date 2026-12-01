@@ -109,6 +109,7 @@ pub struct QueuedTask {
 pub struct RepositorySnapshot {
     pub repository_id: i64,
     pub configured: bool,
+    pub author_configured: bool,
     pub active_job: bool,
     pub cleanup_pending: bool,
     pub queued: Vec<QueuedTask>,
@@ -136,7 +137,13 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
         let configured: i64 = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM repositories \
              WHERE id = ?1 AND image IS NOT NULL \
-               AND max_duration_seconds IS NOT NULL AND project_check IS NOT NULL \
+               AND max_duration_seconds IS NOT NULL AND project_check IS NOT NULL)",
+            [repository_id],
+            |row| row.get(0),
+        )?;
+        let author_configured: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repositories \
+             WHERE id = ?1 \
                AND author_name IS NOT NULL AND trim(author_name) <> '' \
                AND author_email IS NOT NULL AND trim(author_email) <> '')",
             [repository_id],
@@ -177,6 +184,7 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
         snapshots.push(RepositorySnapshot {
             repository_id,
             configured: configured != 0,
+            author_configured: author_configured != 0,
             active_job: active_job != 0,
             cleanup_pending: cleanup_pending != 0,
             queued,

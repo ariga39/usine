@@ -15,7 +15,12 @@ use crate::store;
 ///
 /// The fetch writes only a private Usine ref, never the repository's
 /// `FETCH_HEAD` or branch state. The caller persists the returned exact SHA.
-pub async fn resolve_target(engine: &Engine, repository_id: i64, label: &str) -> Result<String> {
+pub async fn resolve_target(
+    engine: &Engine,
+    repository_id: i64,
+    label: &str,
+    shutdown: &CancellationToken,
+) -> Result<String> {
     let repository = engine.with(|connection| store::get_repository(connection, repository_id))?;
     let branch = repository.base_branch.clone().ok_or_else(|| {
         Error::invalid(format!(
@@ -37,7 +42,6 @@ pub async fn resolve_target(engine: &Engine, repository_id: i64, label: &str) ->
         engine.namespace()
     );
     let cancel = CancellationToken::new();
-    let shutdown = CancellationToken::new();
     let fetched = git::fetch_branch(
         &repository.common_dir,
         &remote_url,
@@ -45,7 +49,7 @@ pub async fn resolve_target(engine: &Engine, repository_id: i64, label: &str) ->
         &destination,
         token.as_deref(),
         &cancel,
-        &shutdown,
+        shutdown,
     )
     .await?;
     if fetched.is_none() {

@@ -334,8 +334,13 @@ async fn admit_task(
     let base_sha = match input.base_sha {
         Some(base_sha) => base_sha,
         None => {
-            crate::remote::resolve_target(&state.engine, input.repository_id, "task base_sha")
-                .await?
+            crate::remote::resolve_target(
+                &state.engine,
+                input.repository_id,
+                "task base_sha",
+                &state.coordinator.shutdown_token(),
+            )
+            .await?
         }
     };
     let task = state.with(|connection| {
@@ -415,7 +420,8 @@ async fn publish_campaign(
     State(state): State<AppState>,
     Json(input): Json<campaign::PublicationRequest>,
 ) -> std::result::Result<Json<Campaign>, Error> {
-    let campaign = campaign::publish(&state.engine, input).await?;
+    let shutdown = state.coordinator.shutdown_token();
+    let campaign = campaign::publish(&state.engine, input, &shutdown).await?;
     state.coordinator.wake();
     Ok(Json(campaign))
 }
@@ -485,7 +491,8 @@ async fn propose_campaign(
             ));
         }
     };
-    let campaign = campaign::propose(&state.engine, id, proposals).await?;
+    let shutdown = state.coordinator.shutdown_token();
+    let campaign = campaign::propose(&state.engine, id, proposals, &shutdown).await?;
     state.coordinator.wake();
     Ok(Json(campaign))
 }
