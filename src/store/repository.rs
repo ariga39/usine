@@ -10,8 +10,8 @@ const DEFAULT_MAX_DURATION_SECONDS: u64 = 3600;
 
 /// Configured integration method for a verified pull request.
 ///
-/// Wave 1 stores and returns this setting only; applying it to GitHub belongs
-/// to the later merge/ancestry work so release semantics stay unchanged here.
+/// The selected method is sent to GitHub when Usine merges; the pull request's
+/// merge commit records the actual integrated result for dependency release.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeMethod {

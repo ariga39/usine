@@ -22,7 +22,7 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -131,7 +131,8 @@ CREATE TABLE IF NOT EXISTS pull_requests (
     head_sha    TEXT NOT NULL,
     head_ref    TEXT NOT NULL,
     base_branch TEXT NOT NULL,
-    merged      INTEGER NOT NULL DEFAULT 0
+    merged      INTEGER NOT NULL DEFAULT 0,
+    merge_commit_sha TEXT
 );
 
 CREATE TABLE IF NOT EXISTS github_reviews (
@@ -353,6 +354,15 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         migrate_to_v2(&transaction, path)?;
         version = 2;
     }
+    if version < 3 {
+        // Version 3 records the commit GitHub actually integrated for a merge,
+        // including a generated squash or rebase commit.
+        transaction.execute_batch(SCHEMA).map_err(|error| {
+            Error::internal(format!("cannot initialize {}: {error}", path.display()))
+        })?;
+        migrate_to_v3(&transaction, path)?;
+        version = 3;
+    }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
             "no migration step from schema version {version} to {SCHEMA_VERSION}"
@@ -368,6 +378,16 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         })?;
     transaction.commit()?;
     Ok(())
+}
+
+/// Record the exact commit GitHub integrated for each merged pull request.
+fn migrate_to_v3(connection: &Connection, path: &Path) -> Result<()> {
+    ensure_column(connection, "pull_requests", "merge_commit_sha", "TEXT").map_err(|error| {
+        Error::internal(format!(
+            "cannot record integrated merge commits in {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Fill in the columns that earlier version-0 Usine v3 files may lack.

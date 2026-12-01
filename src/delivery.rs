@@ -320,7 +320,7 @@ impl DeliveryRuntime {
             return Err(interrupted_error(control));
         }
         self.engine
-            .with(|connection| store::mark_task_merged(connection, task_id))?;
+            .with(|connection| store::mark_task_merged(connection, task_id, None))?;
         self.engine
             .with(|connection| store::clear_task_dispatches(connection, task_id))?;
         Ok(())
@@ -372,12 +372,13 @@ impl DeliveryRuntime {
             .merge_inner(job.id, &settings, expected_sha, pr_number, control)
             .await;
         match result {
-            Ok(()) => {
+            Ok(merge_commit_sha) => {
                 self.engine.with(|connection| {
                     store::finish_delivery_job(connection, job.id, CodeJobStatus::Succeeded, None)
                 })?;
-                self.engine
-                    .with(|connection| store::mark_task_merged(connection, task_id))?;
+                self.engine.with(|connection| {
+                    store::mark_task_merged(connection, task_id, merge_commit_sha.as_deref())
+                })?;
                 self.engine
                     .with(|connection| store::clear_task_dispatches(connection, task_id))?;
                 Ok(())
@@ -426,7 +427,7 @@ impl DeliveryRuntime {
         expected_sha: &str,
         pr_number: i64,
         control: &RunControl,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
             return Err(interrupted_error(control));
         }
@@ -434,7 +435,13 @@ impl DeliveryRuntime {
         self.engine
             .with(|connection| store::dispatch_delivery_job(connection, job_id))?;
         client
-            .merge_pull_request(&settings.owner, &settings.name, pr_number, expected_sha)
+            .merge_pull_request(
+                &settings.owner,
+                &settings.name,
+                pr_number,
+                expected_sha,
+                settings.merge_method,
+            )
             .await
     }
 
@@ -485,7 +492,7 @@ impl DeliveryRuntime {
                         )
                     })?;
                     self.engine
-                        .with(|connection| store::mark_task_merged(connection, task.id))?;
+                        .with(|connection| store::mark_task_merged(connection, task.id, None))?;
                     self.engine
                         .with(|connection| store::clear_task_dispatches(connection, task.id))?;
                     Ok(())
@@ -743,8 +750,9 @@ impl DeliveryRuntime {
                                 None,
                             )
                         })?;
-                        self.engine
-                            .with(|connection| store::mark_task_merged(connection, task.id))?;
+                        self.engine.with(|connection| {
+                            store::mark_task_merged(connection, task.id, None)
+                        })?;
                         self.engine
                             .with(|connection| store::clear_task_dispatches(connection, task.id))?;
                     }
@@ -1017,6 +1025,9 @@ impl DeliveryRuntime {
                 observation.pr_number,
             )
             .await?;
+        if observation.status == TaskStatus::ReviewedPr {
+            return self.observe_reviewed_pr(observation, pull).await;
+        }
         let head_sha = pull.head_sha.clone();
         let reviews = client
             .list_reviews(
@@ -1068,6 +1079,46 @@ impl DeliveryRuntime {
             // the Task left delivery. The newer durable facts stand.
             return Ok(());
         }
+        Ok(())
+    }
+
+    /// Record a matching human merge after a Task already reached `reviewed_pr`.
+    ///
+    /// The pull request stayed open at the reviewed head with no merge authority,
+    /// so a later merge is external. Only an exact matching merge moves the Task
+    /// to `merged`; all other observations keep the terminal reviewed state.
+    async fn observe_reviewed_pr(
+        &self,
+        observation: &DeliveryObservation,
+        pull: PullRequestObservation,
+    ) -> Result<()> {
+        if !pull.merged {
+            return Ok(());
+        }
+        let task = self
+            .engine
+            .with(|connection| store::get_task(connection, observation.task_id))?;
+        if task.status != TaskStatus::ReviewedPr {
+            return Ok(());
+        }
+        let Some(candidate_sha) = task.candidate_sha.as_deref() else {
+            return Ok(());
+        };
+        let branch = task
+            .branch
+            .as_deref()
+            .ok_or_else(|| Error::internal(format!("task {} has no stable branch", task.id)))?;
+        verify_merged_pull(
+            &pull,
+            candidate_sha,
+            &observation.settings.base_branch,
+            branch,
+        )?;
+        let merge_commit_sha = pull.merge_commit_sha.clone();
+        self.record_pull_request(task.id, pull)?;
+        self.engine.with(|connection| {
+            store::mark_task_merged(connection, task.id, merge_commit_sha.as_deref())
+        })?;
         Ok(())
     }
 
@@ -1364,6 +1415,7 @@ fn pull_fact(pull: &PullRequestObservation) -> PullRequestFact {
         head_ref: pull.head_ref.clone(),
         base_branch: pull.base_branch.clone(),
         merged: pull.merged,
+        merge_commit_sha: pull.merge_commit_sha.clone(),
     }
 }
 
@@ -1632,6 +1684,7 @@ mod tests {
         State(state): State<FakeGitHub>,
         Json(body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
+        let requested_sha = body["sha"].clone();
         state.merges.lock().expect("merges").push(body);
         if state.hold_merge_response.load(Ordering::SeqCst) {
             state.merge_response_started.notify_one();
@@ -1645,6 +1698,7 @@ mod tests {
             if let Some(pull) = state.pulls.lock().expect("pulls").first_mut() {
                 pull["state"] = json!("closed");
                 pull["merged"] = json!(true);
+                pull["merge_commit_sha"] = requested_sha.clone();
             }
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1657,7 +1711,13 @@ mod tests {
                 Json(json!({ "message": "merge unavailable" })),
             );
         }
-        (StatusCode::OK, Json(json!({ "merged": true })))
+        (
+            StatusCode::OK,
+            Json(json!({
+                "merged": true,
+                "sha": state.head_sha.lock().expect("head").clone(),
+            })),
+        )
     }
 
     fn git(path: &Path, arguments: &[&str]) -> String {
@@ -1739,6 +1799,10 @@ mod tests {
 
     impl Fixture {
         async fn new(merge: bool) -> Self {
+            Self::with_merge_method(merge, crate::store::MergeMethod::Merge).await
+        }
+
+        async fn with_merge_method(merge: bool, merge_method: crate::store::MergeMethod) -> Self {
             let temporary = TempDir::new().expect("temp");
             let repository_path = temporary.path().join("repository");
             let (base, candidate) = init_repository(&repository_path);
@@ -1786,7 +1850,7 @@ mod tests {
                     trusted_reviewers: vec!["compte-rendu".to_owned()],
                     checks: vec!["compte-rendu".to_owned()],
                     wake_command: None,
-                    merge_method: Default::default(),
+                    merge_method,
                 },
             )
             .expect("settings");
@@ -2219,7 +2283,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_sends_the_expected_sha_and_finishes_merged() {
+    async fn merge_sends_the_configured_method_and_records_the_integrated_commit() {
+        for (method, wire) in [
+            (crate::store::MergeMethod::Merge, "merge"),
+            (crate::store::MergeMethod::Squash, "squash"),
+            (crate::store::MergeMethod::Rebase, "rebase"),
+        ] {
+            let fixture = Fixture::with_merge_method(true, method).await;
+            let control = RunControl::detached();
+            fixture
+                .runtime
+                .publish(fixture.task_id, &fixture.candidate, &control)
+                .await
+                .expect("publish");
+            fixture.approve();
+            fixture
+                .runtime
+                .merge(fixture.task_id, &fixture.candidate, 1, &control)
+                .await
+                .expect("merge");
+            let merges = fixture.merges.lock().expect("merges");
+            assert_eq!(merges.len(), 1);
+            assert_eq!(merges[0]["sha"], fixture.candidate);
+            assert_eq!(merges[0]["merge_method"], wire);
+            drop(merges);
+            let task = fixture
+                .runtime
+                .engine
+                .with(|connection| store::get_task(connection, fixture.task_id))
+                .expect("task");
+            assert_eq!(task.status, TaskStatus::Merged);
+            let (state, merged, merge_commit_sha) = fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    Ok(connection.query_row(
+                        "SELECT state, merged, merge_commit_sha FROM pull_requests \
+                         WHERE task_id = ?1",
+                        [fixture.task_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, bool>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        },
+                    )?)
+                })
+                .expect("merged pull request fact");
+            assert_eq!(state, "closed");
+            assert!(merged, "the owning merge transition closes the PR fact");
+            assert_eq!(
+                merge_commit_sha.as_deref(),
+                Some(fixture.candidate.as_str()),
+                "the response SHA is the integrated commit for dependency release"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merged_delivery_satisfies_the_campaign_assessment() {
         let fixture = Fixture::new(true).await;
         let control = RunControl::detached();
         fixture
@@ -2233,32 +2356,11 @@ mod tests {
             .merge(fixture.task_id, &fixture.candidate, 1, &control)
             .await
             .expect("merge");
-        let merges = fixture.merges.lock().expect("merges");
-        assert_eq!(merges.len(), 1);
-        assert_eq!(merges[0]["sha"], fixture.candidate);
-        assert_eq!(
-            merges[0]["merge_method"], "merge",
-            "Wave 1 stores the method but keeps GitHub's merge method on the wire"
-        );
         let task = fixture
             .runtime
             .engine
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
-        assert_eq!(task.status, TaskStatus::Merged);
-        let (state, merged) = fixture
-            .runtime
-            .engine
-            .with(|connection| {
-                Ok(connection.query_row(
-                    "SELECT state, merged FROM pull_requests WHERE task_id = ?1",
-                    [fixture.task_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
-                )?)
-            })
-            .expect("merged pull request fact");
-        assert_eq!(state, "closed");
-        assert!(merged, "the owning merge transition closes the PR fact");
 
         let campaign = fixture
             .runtime
@@ -2352,6 +2454,66 @@ mod tests {
             .expect("task");
         assert_eq!(task.status, TaskStatus::ReviewedPr);
         assert!(fixture.merges.lock().expect("merges").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_matching_human_merge_after_reviewed_pr_is_observed_and_recorded() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture
+            .runtime
+            .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("reviewed");
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            let pull = pulls.first_mut().expect("published pull request");
+            pull["state"] = json!("closed");
+            pull["merged"] = json!(true);
+            pull["merge_commit_sha"] = json!(fixture.candidate);
+        }
+
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe human merge");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(
+            task.status,
+            TaskStatus::Merged,
+            "the human merge must be recorded after reviewed_pr"
+        );
+        let merge_commit_sha = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                Ok(connection.query_row(
+                    "SELECT merge_commit_sha FROM pull_requests WHERE task_id = ?1",
+                    [fixture.task_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )?)
+            })
+            .expect("merged pull request fact");
+        assert_eq!(
+            merge_commit_sha.as_deref(),
+            Some(fixture.candidate.as_str())
+        );
+        assert!(
+            fixture.merges.lock().expect("merges").is_empty(),
+            "observing a human merge must not dispatch another merge"
+        );
     }
 
     #[tokio::test]
@@ -2888,7 +3050,7 @@ mod tests {
         let merged = fixture
             .runtime
             .engine
-            .with(|connection| store::mark_task_merged(connection, fixture.task_id))
+            .with(|connection| store::mark_task_merged(connection, fixture.task_id, None))
             .expect("actual merge outcome");
         assert_eq!(merged.status, TaskStatus::Merged);
     }
@@ -3028,7 +3190,7 @@ mod tests {
         fixture
             .runtime
             .engine
-            .with(|connection| store::mark_task_merged(connection, fixture.task_id))
+            .with(|connection| store::mark_task_merged(connection, fixture.task_id, None))
             .expect("merged");
         let coordinator = crate::coordinator::Coordinator::new(Arc::clone(&fixture.runtime.engine));
         let observed = coordinator

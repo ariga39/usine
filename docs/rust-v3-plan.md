@@ -124,7 +124,7 @@ An operator can configure or update a repository's GitHub delivery settings (`ow
 #### Non-goals
 
 - No automatic `CHANGES_REQUESTED` repair routing (T5) and no `COMMENTED`-only decision or `NotifyJob` wakeup (T6).
-- No squash/rebase merge release or ancestry change. Wave 1 stores and returns the configured merge method, but this task keeps GitHub's `merge` method on the wire; Wave 2 #569 applies the configured method together with its ancestry rules.
+- No external merge-method override: delivery applies the repository's configured `merge_method` and records the resulting pull request merge commit for dependency release.
 - No TCP server, webhooks, Campaigns, stacked PRs, or review-thread ledger.
 
 #### Acceptance evidence

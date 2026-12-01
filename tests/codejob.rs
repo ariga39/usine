@@ -3527,7 +3527,7 @@ fn stalled_campaign_base_fetch_does_not_block_independent_release_or_code_job() 
             false,
         )
         .expect("finish code job");
-        store::mark_task_merged(&mut connection, root_task).expect("merged");
+        store::mark_task_merged(&mut connection, root_task, None).expect("merged");
     }
 
     fake.scenario("stalled_campaign_fetch");

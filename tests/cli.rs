@@ -1312,6 +1312,7 @@ fn releases_campaign_dependents_from_exact_predecessor_states() {
     );
     let candidate = revision(&first_path);
     git(&first_path, &["checkout", "-q", "-"]);
+    git(&first_path, &["merge", "--squash", "predecessor"]);
     git(
         &first_path,
         &[
@@ -1319,14 +1320,19 @@ fn releases_campaign_dependents_from_exact_predecessor_states() {
             "user.name=Usine Test",
             "-c",
             "user.email=usine@example.invalid",
-            "merge",
-            "--no-ff",
-            "-m",
-            "merge predecessor",
-            "predecessor",
+            "commit",
+            "-qm",
+            "squash predecessor",
         ],
     );
     let integrated = revision(&first_path);
+    assert!(
+        !git_succeeds(
+            &first_path,
+            &["merge-base", "--is-ancestor", &candidate, &integrated]
+        ),
+        "a squash merge must not contain the predecessor candidate"
+    );
     git(
         &first_path,
         &["push", "-q", "origin", "HEAD:refs/heads/main"],
@@ -1473,11 +1479,26 @@ fn releases_campaign_dependents_from_exact_predecessor_states() {
         )
         .expect("finish code job");
         if merged {
-            store::mark_task_merged(&mut connection, task_id).expect("merged");
+            store::mark_task_merged(&mut connection, task_id, None).expect("merged");
         } else {
             store::mark_task_reviewed_pr(&mut connection, task_id).expect("reviewed PR");
         }
     }
+    store::record_pull_request(
+        &mut connection,
+        same_root,
+        &PullRequestFact {
+            number: 1,
+            url: "https://github.com/acme/widgets/pull/1".to_owned(),
+            state: "closed".to_owned(),
+            head_sha: candidate.clone(),
+            head_ref: format!("usine/test/task-{same_root}"),
+            base_branch: "main".to_owned(),
+            merged: true,
+            merge_commit_sha: Some(integrated.clone()),
+        },
+    )
+    .expect("squash merge commit");
     assert_eq!(
         store::get_task(&connection, same_root)
             .expect("same root")
@@ -1685,11 +1706,11 @@ fn refuses_campaign_release_without_a_verified_authorized_base() {
             false,
         )
         .expect("finish code job");
-        store::mark_task_merged(&mut connection, root_task).expect("merged");
+        store::mark_task_merged(&mut connection, root_task, None).expect("merged");
     }
 
     let daemon = Daemon::start(&state);
-    wait_for_log(&daemon, "does not contain merged predecessor");
+    wait_for_log(&daemon, "does not contain integrated predecessor");
     let campaign = run_json(&state, &["campaign", "get", &campaign_id]);
     assert!(
         campaign["proposals"][1]["task_id"].is_null(),
@@ -1867,10 +1888,11 @@ fn wakes_campaign_assessment_once_and_accepts_matching_exact_sha_evidence() {
                 head_ref: branch,
                 base_branch: "main".to_owned(),
                 merged: true,
+                merge_commit_sha: None,
             },
         )
         .expect("published pull request");
-        store::mark_task_merged(&mut connection, task_id).expect("merged");
+        store::mark_task_merged(&mut connection, task_id, None).expect("merged");
     }
 
     let daemon = Daemon::start(&state);
@@ -2143,10 +2165,12 @@ fn verified_corrective_work_resolves_the_assessed_failed_proposal() {
                 head_ref: branch,
                 base_branch: "main".to_owned(),
                 merged: true,
+                merge_commit_sha: None,
             },
         )
         .expect("corrective publication");
-        store::mark_task_merged(&mut connection, corrective_task_id).expect("corrective merged");
+        store::mark_task_merged(&mut connection, corrective_task_id, None)
+            .expect("corrective merged");
     }
 
     let daemon = Daemon::start(&state);

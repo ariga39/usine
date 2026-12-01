@@ -57,6 +57,8 @@ pub struct PullRequestFact {
     pub head_ref: String,
     pub base_branch: String,
     pub merged: bool,
+    /// Commit GitHub placed on the base branch when the pull request merged.
+    pub merge_commit_sha: Option<String>,
 }
 
 /// Create the durable `PublishJob` or `MergeJob` before network work starts.
@@ -395,8 +397,9 @@ pub(crate) fn record_pull_request_in(
 ) -> Result<()> {
     connection.execute(
         "INSERT INTO pull_requests \
-             (task_id, number, url, state, head_sha, head_ref, base_branch, merged) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             (task_id, number, url, state, head_sha, head_ref, base_branch, merged, \
+              merge_commit_sha) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
          ON CONFLICT(task_id) DO UPDATE SET \
              number = excluded.number, \
              url = excluded.url, \
@@ -404,7 +407,8 @@ pub(crate) fn record_pull_request_in(
              head_sha = excluded.head_sha, \
              head_ref = excluded.head_ref, \
              base_branch = excluded.base_branch, \
-             merged = excluded.merged",
+             merged = excluded.merged, \
+             merge_commit_sha = excluded.merge_commit_sha",
         params![
             task_id,
             pr.number,
@@ -413,7 +417,8 @@ pub(crate) fn record_pull_request_in(
             pr.head_sha,
             pr.head_ref,
             pr.base_branch,
-            i64::from(pr.merged)
+            i64::from(pr.merged),
+            pr.merge_commit_sha
         ],
     )?;
     connection.execute(
@@ -469,6 +474,7 @@ pub fn repository_delivery_owner(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryObservation {
     pub task_id: i64,
+    pub status: TaskStatus,
     pub settings: DeliverySettings,
     pub pr_number: i64,
     pub published_sha: Option<String>,
@@ -476,26 +482,29 @@ pub struct DeliveryObservation {
 
 pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObservation>> {
     let mut statement = connection.prepare(
-        "SELECT t.id, t.repository_id, p.number, t.delivery, t.published_sha \
+        "SELECT t.id, t.repository_id, p.number, t.delivery, t.published_sha, t.status \
          FROM tasks t \
          JOIN repositories d ON d.id = t.repository_id \
          JOIN pull_requests p ON p.task_id = t.id \
-         WHERE t.status IN (?1, ?2) AND t.delivery_pending = 1 ORDER BY t.id",
+         WHERE (t.status IN (?1, ?2) AND t.delivery_pending = 1) \
+            OR (t.status = ?3 AND (p.state = 'open' OR p.merged = 1)) \
+         ORDER BY t.id",
     )?;
     let rows = statement
-        .query_map(params![CHECKED, AWAITING_DECISION], |row| {
+        .query_map(params![CHECKED, AWAITING_DECISION, REVIEWED_PR], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
     let mut observations = Vec::with_capacity(rows.len());
-    for (task_id, repository_id, pr_number, delivery, published_sha) in rows {
+    for (task_id, repository_id, pr_number, delivery, published_sha, status) in rows {
         let Some(delivery) = delivery else {
             continue;
         };
@@ -503,6 +512,7 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
         get_repository(connection, repository_id)?;
         observations.push(DeliveryObservation {
             task_id,
+            status: TaskStatus::parse(&status)?,
             settings,
             pr_number,
             published_sha,
@@ -545,6 +555,7 @@ pub fn campaign_delivery_observations(
         get_repository(connection, repository_id)?;
         observations.push(DeliveryObservation {
             task_id,
+            status: TaskStatus::ReviewedPr,
             settings,
             pr_number,
             published_sha,
