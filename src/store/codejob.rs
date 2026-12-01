@@ -209,7 +209,7 @@ pub fn start_repair_code_job(
     // A newer `CHANGES_REQUESTED` supersedes an outstanding COMMENTED
     // decision, so the freshly inserted repair must be executable immediately.
     transaction.execute(
-        "UPDATE tasks SET status = ?1 WHERE id = ?2 AND status = ?3",
+        "UPDATE tasks SET status = ?1, failure = NULL WHERE id = ?2 AND status = ?3",
         params![CHECKED, task_id, AWAITING_DECISION],
     )?;
     transaction.commit()?;

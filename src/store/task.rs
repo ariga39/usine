@@ -485,7 +485,7 @@ fn finish_task_status(connection: &mut Connection, id: i64, status: TaskStatus) 
         )));
     }
     transaction.execute(
-        "UPDATE tasks SET status = ?1, delivery_pending = 0 WHERE id = ?2",
+        "UPDATE tasks SET status = ?1, delivery_pending = 0, failure = NULL WHERE id = ?2",
         params![status.as_str(), id],
     )?;
     let task = get_task(&transaction, id)?;

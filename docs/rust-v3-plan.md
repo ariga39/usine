@@ -166,7 +166,7 @@ When trusted external review on the current PR head finishes as `COMMENTED`-only
 
 #### Invariants
 
-- **Mandatory orchestrator wakeup (retryable):** Waking the responsible AI orchestrator is required for `COMMENTED`-only outcomes. A missing wakeup configuration or failed attempt records its diagnostic and keeps the Task in `awaiting_decision`; an interrupted attempt retries on restart, and a failed attempt retries with bounded exponential backoff. At most one notification runs or succeeds per `(sha, review_id)`; failed attempts remain durable, and no wakeup grants authority.
+- **Mandatory orchestrator wakeup (retryable):** Waking the responsible AI orchestrator is required for `COMMENTED`-only outcomes. Each new attempt uses the repository's current wake command while preserving the Task's bound review trust and exact `(sha, review_id)`. A missing wakeup configuration or failed attempt records its diagnostic on the attempt and keeps the Task in `awaiting_decision`; an interrupted attempt retries on restart, and a failed attempt retries with bounded exponential backoff. At most one notification runs or succeeds per `(sha, review_id)`; failed attempts remain durable, wake failures stay off the Task, and no wakeup grants authority.
 - **Decision binding & precedence:** A recorded decision applies only to its exact `(sha, review_id)` and preserves the original `COMMENTED` fact. A `merge` decision still enforces merge authorization, selected CI checks, expected head SHA, registered base branch, and repository rulesets; a newer unresolved trusted `CHANGES_REQUESTED` on the same head overrides an earlier `merge` decision and blocks merge. Decisions cannot grant merge authority or waive required checks.
 
 #### Non-goals

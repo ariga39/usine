@@ -131,7 +131,7 @@ pub struct NotifyPayload {
     pub head_checks: Vec<NotifyHeadCheck>,
 }
 
-/// One single-shot, deduplicated `NotifyJob`.
+/// One durable orchestrator wakeup attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NotifyJob {
     pub id: i64,
@@ -904,10 +904,9 @@ pub fn list_notify_jobs(connection: &Connection, task_id: i64) -> Result<Vec<Not
 
 /// Finish one `NotifyJob`.
 ///
-/// A failure records its diagnostic on the Task but leaves the Task in
-/// `awaiting_decision` so the verified PR survives a bounded retry. A later
-/// successful attempt clears that current diagnostic; every attempt row stays
-/// durable.
+/// Wake diagnostics stay on the attempt rows. The Task remains in
+/// `awaiting_decision` after a failure so the verified PR survives a bounded
+/// retry, and the Task never inherits a wake failure.
 pub fn finish_notify_job(
     connection: &mut Connection,
     job_id: i64,
@@ -929,25 +928,6 @@ pub fn finish_notify_job(
         "UPDATE notify_jobs SET status = ?1, failure = ?2, finished_at_ms = ?3 WHERE id = ?4",
         params![status.as_str(), failure, finished_at_ms, job_id],
     )?;
-    match status {
-        CodeJobStatus::Failed => {
-            transaction.execute(
-                "UPDATE tasks SET failure = ?1 WHERE id = ?2 AND status = ?3",
-                params![
-                    failure.unwrap_or("responsible orchestrator wakeup failed"),
-                    job.task_id,
-                    AWAITING_DECISION
-                ],
-            )?;
-        }
-        CodeJobStatus::Succeeded => {
-            transaction.execute(
-                "UPDATE tasks SET failure = NULL WHERE id = ?1 AND status = ?2",
-                params![job.task_id, AWAITING_DECISION],
-            )?;
-        }
-        _ => {}
-    }
     let job = get_notify_job(&transaction, job_id)?;
     transaction.commit()?;
     Ok(job)
@@ -1097,7 +1077,7 @@ pub fn record_decision(
         });
     }
     transaction.execute(
-        "UPDATE tasks SET status = ?1 WHERE id = ?2 AND status = ?3",
+        "UPDATE tasks SET status = ?1, failure = NULL WHERE id = ?2 AND status = ?3",
         params![CHECKED, task_id, AWAITING_DECISION],
     )?;
     let task = get_task(&transaction, task_id)?;
@@ -1529,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn a_successful_retry_clears_the_current_diagnostic_and_stays_terminal() {
+    fn a_successful_retry_stays_terminal_and_keeps_attempt_diagnostics() {
         let temporary = TempDir::new().expect("temp");
         let mut connection = open(temporary.path()).expect("database");
         let (task_id, repository_id) = commented_ready(&mut connection);
@@ -1762,7 +1742,10 @@ mod tests {
         let task = get_task(&connection, task_id).expect("task");
         assert_eq!(task.status, TaskStatus::AwaitingDecision);
         assert!(task.delivery_pending);
-        assert_eq!(task.failure.as_deref(), Some("wake failed"));
+        assert!(
+            task.failure.is_none(),
+            "wake diagnostics stay on the attempt, not the Task"
+        );
         assert!(
             start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
                 .expect("retry check")

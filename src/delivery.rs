@@ -924,10 +924,14 @@ impl DeliveryRuntime {
         else {
             return Ok(NotifyOutcome::Skipped);
         };
-        let Some(command) = task
-            .delivery
-            .as_ref()
-            .and_then(|settings| settings.wake_command.clone())
+        // Each new attempt uses the repository's current wake command so an
+        // operator can configure or repair it after the Task was admitted.
+        // The payload keeps the Task's bound review trust, exact head, and
+        // triggering review identity.
+        let Some(command) = self.engine.with(|connection| {
+            store::get_repository(connection, task.repository_id)
+                .map(|repository| repository.wake_command)
+        })?
         else {
             let failure = "responsible orchestrator wakeup is not configured; \
                  set a wake command in the repository delivery settings"
@@ -2325,12 +2329,13 @@ mod tests {
                 .engine
                 .with(|connection| {
                     let task = store::get_task(connection, self.task_id)?;
-                    let mut settings = task.delivery.clone().expect("delivery settings");
-                    settings.wake_command = command;
-                    let settings = serde_json::to_string(&settings)?;
-                    connection.execute(
-                        "UPDATE tasks SET delivery = ?1 WHERE id = ?2",
-                        rusqlite::params![settings, self.task_id],
+                    store::update_repository(
+                        connection,
+                        task.repository_id,
+                        &store::RepositoryUpdate {
+                            wake_command: Some(command),
+                            ..store::RepositoryUpdate::default()
+                        },
                     )?;
                     Ok::<(), crate::error::Error>(())
                 })
@@ -4623,7 +4628,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commented_wakeup_runs_the_configured_command_once_with_bounded_facts() {
+    async fn commented_wakeup_runs_the_current_configured_command_with_bounded_facts() {
         let fixture = commented_delivery(false).await;
         let payload_path = fixture
             .repository_path
@@ -4702,10 +4707,8 @@ mod tests {
             assert_eq!(task.status, TaskStatus::AwaitingDecision);
             assert!(task.delivery_pending);
             assert!(
-                task.failure
-                    .as_deref()
-                    .is_some_and(|failure| failure.contains("wakeup")),
-                "the failure must remain durable"
+                task.failure.is_none(),
+                "wake diagnostics stay on the notification attempts"
             );
             let jobs = fixture
                 .runtime
@@ -4714,6 +4717,13 @@ mod tests {
                 .expect("notify jobs");
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].status, CodeJobStatus::Failed);
+            assert!(
+                jobs[0]
+                    .failure
+                    .as_deref()
+                    .is_some_and(|failure| failure.contains("wakeup")),
+                "the attempt keeps its wake diagnostic"
+            );
             assert!(
                 fixture
                     .runtime
@@ -4733,6 +4743,82 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_retry_uses_the_current_repository_wake_command_and_keeps_bound_review_facts() {
+        let fixture = commented_delivery(false).await;
+        let control = RunControl::detached();
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let bound = task.delivery.clone().expect("bound delivery");
+        assert!(bound.wake_command.is_none());
+        assert_eq!(bound.trusted_reviewers, vec!["compte-rendu".to_owned()]);
+        fixture
+            .runtime
+            .notify(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("the task has no wake command yet");
+
+        let payload_path = fixture
+            .repository_path
+            .with_file_name("retry-orchestrator-payload.json");
+        let command = format!("cat > {}", payload_path.to_str().expect("utf8"));
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                let task = store::get_task(connection, fixture.task_id)?;
+                store::update_repository(
+                    connection,
+                    task.repository_id,
+                    &store::RepositoryUpdate {
+                        trusted_reviewers: Some(Some(vec!["different-reviewer".to_owned()])),
+                        wake_command: Some(Some(command)),
+                        ..store::RepositoryUpdate::default()
+                    },
+                )?;
+                connection.execute(
+                    "UPDATE notify_jobs SET finished_at_ms = finished_at_ms - 60000 \
+                     WHERE task_id = ?1",
+                    [fixture.task_id],
+                )?;
+                Ok::<(), crate::error::Error>(())
+            })
+            .expect("current repository settings");
+        let retried = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let bound_after = retried.delivery.clone().expect("bound delivery");
+        assert!(bound_after.wake_command.is_none());
+        assert_eq!(
+            bound_after.trusted_reviewers,
+            vec!["compte-rendu".to_owned()],
+            "current repository trust changes do not rewrite the Task's bound review trust"
+        );
+
+        assert_eq!(
+            fixture
+                .runtime
+                .notify_with_outcome(fixture.task_id, &fixture.candidate, 1, &control)
+                .await
+                .expect("the newly configured command runs the retry"),
+            NotifyOutcome::Delivered
+        );
+        let payload: Value =
+            serde_json::from_str(&std::fs::read_to_string(&payload_path).expect("retry payload"))
+                .expect("payload json");
+        assert_eq!(payload["task_id"], fixture.task_id);
+        assert_eq!(payload["sha"], fixture.candidate);
+        assert_eq!(payload["head_sha"], fixture.candidate);
+        assert_eq!(payload["review"]["review_id"], 1);
+        assert_eq!(payload["review"]["author"], "compte-rendu");
+        assert_eq!(payload["review_state"], "COMMENTED");
     }
 
     #[tokio::test]

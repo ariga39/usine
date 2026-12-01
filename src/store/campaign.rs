@@ -1698,6 +1698,138 @@ mod tests {
     }
 
     #[test]
+    fn a_later_reviewed_pr_after_a_failed_wakeup_satisfies_the_campaign() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository = register_repository(&mut connection, "/tmp/usine-campaign-failed-wakeup")
+            .expect("repo");
+        set_delivery_settings(
+            &mut connection,
+            repository.id,
+            &DeliverySettings {
+                owner: "owner".to_owned(),
+                name: "repository".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: Vec::new(),
+                wake_command: None,
+                merge_method: Default::default(),
+            },
+        )
+        .expect("delivery settings");
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![proposal("root", repository.id, Vec::new())],
+            ),
+        )
+        .expect("campaign");
+        let task = release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release")
+            .expect("released");
+        let job = start_code_job(&mut connection, repository.id, task.id, SHA, "namespace")
+            .expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("verified candidate");
+        let branch = get_task(&connection, task.id)
+            .expect("task")
+            .branch
+            .expect("branch");
+        record_published_pull_request(
+            &mut connection,
+            task.id,
+            CANDIDATE,
+            &PullRequestFact {
+                number: 12,
+                url: "https://example.invalid/pull/12".to_owned(),
+                state: "open".to_owned(),
+                head_sha: CANDIDATE.to_owned(),
+                head_ref: branch,
+                base_branch: "main".to_owned(),
+                merged: false,
+                merge_commit_sha: None,
+            },
+        )
+        .expect("published pull request");
+        upsert_review(
+            &mut connection,
+            task.id,
+            &ReviewFact {
+                review_id: 5,
+                sha: CANDIDATE.to_owned(),
+                state: "COMMENTED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "consider the boundary".to_owned(),
+                submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+            },
+        )
+        .expect("commented review");
+        let wakeup = start_notify_job(&mut connection, repository.id, task.id, CANDIDATE, 5)
+            .expect("notify")
+            .expect("wakeup");
+        finish_notify_job(
+            &mut connection,
+            wakeup.id,
+            CodeJobStatus::Failed,
+            Some("wake failed"),
+        )
+        .expect("failed wakeup");
+        let task = get_task(&connection, task.id).expect("task");
+        assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert!(task.failure.is_none(), "wake diagnostics stay on attempts");
+        assert_eq!(
+            list_notify_jobs(&connection, task.id).expect("attempts")[0]
+                .failure
+                .as_deref(),
+            Some("wake failed")
+        );
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert!(!crate::reconcile::campaign_evidence_satisfied(&campaign));
+        // A Task written by an earlier attempt must not carry its wake
+        // diagnostic into the settled reviewed PR.
+        connection
+            .execute(
+                "UPDATE tasks SET failure = 'stale wake diagnostic' WHERE id = ?1",
+                [task.id],
+            )
+            .expect("legacy diagnostic");
+
+        upsert_review(
+            &mut connection,
+            task.id,
+            &ReviewFact {
+                review_id: 6,
+                sha: CANDIDATE.to_owned(),
+                state: "APPROVED".to_owned(),
+                author: "compte-rendu".to_owned(),
+                body: "approved".to_owned(),
+                submitted_at: Some("2026-01-02T00:00:00Z".to_owned()),
+            },
+        )
+        .expect("later approval");
+        mark_task_reviewed_pr(&mut connection, task.id).expect("reviewed PR");
+
+        let task = get_task(&connection, task.id).expect("task");
+        assert_eq!(task.status, TaskStatus::ReviewedPr);
+        assert!(task.failure.is_none());
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert!(campaign.proposals[0].task_failure.is_none());
+        assert!(
+            crate::reconcile::campaign_evidence_satisfied(&campaign),
+            "the later approval supplies the Campaign's exact reviewed PR evidence"
+        );
+    }
+
+    #[test]
     fn campaign_publication_rejects_invalid_dependency_graphs() {
         let temporary = TempDir::new().expect("temp");
         let mut connection = open(temporary.path()).expect("database");
