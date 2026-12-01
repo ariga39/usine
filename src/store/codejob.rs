@@ -479,6 +479,22 @@ pub fn clear_cleanup_pending(connection: &mut Connection, job_id: i64) -> Result
     Ok(())
 }
 
+/// Return this repository's jobs whose exact VMs still block new work.
+pub fn pending_cleanup_jobs(connection: &Connection, repository_id: i64) -> Result<Vec<CodeJob>> {
+    let mut statement = connection.prepare(
+        "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
+                implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
+                repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+         FROM code_jobs WHERE repository_id = ?1 AND cleanup_pending = 1 ORDER BY id",
+    )?;
+    let rows = statement.query_map([repository_id], stored_code_job_row)?;
+    let mut jobs = Vec::new();
+    for row in rows {
+        jobs.push(row?.into_job()?);
+    }
+    Ok(jobs)
+}
+
 pub fn latest_code_job_for_task(connection: &Connection, task_id: i64) -> Result<Option<CodeJob>> {
     connection
         .query_row(

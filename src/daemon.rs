@@ -216,6 +216,7 @@ fn router(state: AppState) -> Router {
             "/repositories/{id}/configuration",
             post(set_repository_configuration),
         )
+        .route("/repositories/{id}/cleanup", post(cleanup_repository))
         .route(
             "/repositories/{id}/delivery",
             get(get_delivery_settings).post(update_delivery_settings),
@@ -286,6 +287,15 @@ async fn set_repository_configuration(
         .with(|connection| store::set_repository_configuration(connection, id, &configuration))?;
     state.coordinator.wake();
     Ok(Json(configuration))
+}
+
+async fn cleanup_repository(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+) -> std::result::Result<Json<Vec<CodeJob>>, Error> {
+    let jobs = state.engine.retry_pending_cleanup(id).await?;
+    state.coordinator.wake();
+    Ok(Json(jobs))
 }
 
 async fn get_delivery_settings(
