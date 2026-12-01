@@ -1400,6 +1400,179 @@ fn rejects_a_decision_before_the_task_awaits_one() {
 }
 
 #[test]
+fn check_failure_decisions_bind_to_the_delivered_failed_run_ids() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let mut daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    let repository_id_text = repository_id.to_string();
+    run_json(
+        &state,
+        &[
+            "repository",
+            "configure-delivery",
+            &repository_id_text,
+            "--owner",
+            "acme",
+            "--name",
+            "widgets",
+            "--base-branch",
+            "main",
+            "--trusted-reviewer",
+            "compte-rendu",
+            "--check",
+            "compte-rendu",
+        ],
+    );
+    let base_sha = {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&repository_path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("run git");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id_text,
+            "--base-sha",
+            &base_sha,
+            "--acceptance",
+            "preserve the delivered behavior",
+        ],
+    );
+    let task_id = task["id"].as_i64().expect("task id");
+    let task_id_text = task_id.to_string();
+    assert!(daemon.shutdown().success());
+
+    {
+        let mut connection = store::open(&state).expect("database");
+        let job = store::start_code_job(&mut connection, repository_id, task_id, &base_sha, "test")
+            .expect("code job");
+        store::record_code_job_candidate(&mut connection, job.id, &base_sha).expect("candidate");
+        store::finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(&base_sha),
+            &[],
+            None,
+            false,
+        )
+        .expect("finish code job");
+        let branch = store::get_task(&connection, task_id)
+            .expect("task")
+            .branch
+            .expect("task branch");
+        store::record_published_pull_request(
+            &mut connection,
+            task_id,
+            &base_sha,
+            &PullRequestFact {
+                number: 7,
+                url: "https://github.com/acme/widgets/pull/7".to_owned(),
+                state: "open".to_owned(),
+                head_sha: base_sha.clone(),
+                head_ref: branch,
+                base_branch: "main".to_owned(),
+                merged: false,
+                merge_commit_sha: None,
+            },
+        )
+        .expect("published pull request");
+        for run_id in [10, 11] {
+            store::replace_observations(
+                &mut connection,
+                task_id,
+                &base_sha,
+                &[],
+                &[],
+                &[CheckFact {
+                    sha: base_sha.clone(),
+                    name: "compte-rendu".to_owned(),
+                    run_id,
+                    check_suite_id: 100,
+                    status: "completed".to_owned(),
+                    conclusion: Some("failure".to_owned()),
+                }],
+            )
+            .expect("failed selected check");
+            let wake = store::start_check_failure_notify_job(
+                &mut connection,
+                repository_id,
+                task_id,
+                &base_sha,
+                &[run_id],
+            )
+            .expect("notify")
+            .expect("check failure wakeup");
+            store::finish_notify_job(&mut connection, wake.id, CodeJobStatus::Succeeded, None)
+                .expect("delivered wakeup");
+        }
+    }
+
+    daemon = Daemon::start(&state);
+    let stale = failure(
+        usine(
+            &state,
+            &[
+                "task",
+                "decide",
+                &task_id_text,
+                "--sha",
+                &base_sha,
+                "--failed-run-id",
+                "10",
+                "--decision",
+                "repair",
+            ],
+        )
+        .output()
+        .expect("run stale decision"),
+    );
+    assert!(stale.contains("stale"), "{stale}");
+
+    let decided = run_json(
+        &state,
+        &[
+            "task",
+            "decide",
+            &task_id_text,
+            "--sha",
+            &base_sha,
+            "--failed-run-id",
+            "11",
+            "--decision",
+            "repair",
+        ],
+    );
+    assert_eq!(decided["id"], json!(task_id));
+    assert!(daemon.shutdown().success());
+
+    let connection = store::open(&state).expect("database");
+    let (decisions, _) = store::delivery_control_facts(&connection, task_id).expect("decisions");
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].review_id, 0);
+    assert_eq!(decisions[0].failed_run_ids, vec![11]);
+}
+
+#[test]
 fn publishes_campaign_goals_and_verifies_the_host_anchor() {
     let temporary = TempDir::new().expect("temp directory");
     let state = state_directory(&temporary);
