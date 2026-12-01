@@ -22,7 +22,7 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -383,6 +383,13 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         migrate_to_v5(&transaction, path)?;
         version = 5;
     }
+    if version < 6 {
+        // Version 6 initializes the sandbox duration default on repositories
+        // registered before it became a creation-time value. Explicit
+        // durations and later clears are preserved.
+        migrate_to_v6(&transaction, path)?;
+        version = 6;
+    }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
             "no migration step from schema version {version} to {SCHEMA_VERSION}"
@@ -427,6 +434,23 @@ fn migrate_to_v5(connection: &Connection, path: &Path) -> Result<()> {
                 path.display()
             ))
         })
+}
+
+/// Initialize the sandbox duration default on pre-feature repository rows.
+fn migrate_to_v6(connection: &Connection, path: &Path) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE repositories SET max_duration_seconds = ?1 \
+             WHERE max_duration_seconds IS NULL",
+            [super::repository::DEFAULT_MAX_DURATION_SECONDS as i64],
+        )
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot initialize repository duration defaults in {}: {error}",
+                path.display()
+            ))
+        })?;
+    Ok(())
 }
 
 /// Fill in the columns that earlier version-0 Usine v3 files may lack.
@@ -956,8 +980,9 @@ mod tests {
         old.execute_batch(
             "PRAGMA user_version = 3;
              CREATE TABLE repositories (
-                 id         INTEGER PRIMARY KEY,
-                 common_dir TEXT NOT NULL UNIQUE
+                 id                   INTEGER PRIMARY KEY,
+                 common_dir           TEXT NOT NULL UNIQUE,
+                 max_duration_seconds INTEGER
              );
              CREATE TABLE tasks (
                  id            INTEGER PRIMARY KEY,
@@ -1031,14 +1056,94 @@ mod tests {
     }
 
     #[test]
+    fn migrates_version_five_repository_durations_and_keeps_later_clears() {
+        let temporary = TempDir::new().expect("temp");
+        let state = temporary.path();
+        let old = Connection::open(state.join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(super::SCHEMA)
+            .expect("version five schema");
+        old.execute_batch("PRAGMA user_version = 5;")
+            .expect("version five stamp");
+        old.execute(
+            "INSERT INTO repositories (id, common_dir) VALUES (1, '/tmp/legacy-unconfigured')",
+            [],
+        )
+        .expect("unconfigured repository");
+        old.execute(
+            "INSERT INTO repositories \
+                 (id, common_dir, image, max_duration_seconds, project_check) \
+             VALUES (2, '/tmp/legacy-configured', 'image', 60, \
+                 '{\"command\":\"true\",\"timeout_ms\":1000}')",
+            [],
+        )
+        .expect("configured repository");
+        drop(old);
+
+        let mut connection = open(state).expect("migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(
+            get_repository(&connection, 1)
+                .expect("unconfigured repository")
+                .max_duration_seconds,
+            Some(3600)
+        );
+        assert_eq!(
+            get_repository(&connection, 2)
+                .expect("configured repository")
+                .max_duration_seconds,
+            Some(60)
+        );
+
+        let first_configuration = update_repository(
+            &mut connection,
+            1,
+            &RepositoryUpdate {
+                image: Some(Some("image".to_owned())),
+                project_check: Some(Some(ProjectCheckUpdate {
+                    command: Some("true".to_owned()),
+                    timeout_ms: None,
+                })),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("first configuration");
+        assert_eq!(first_configuration.max_duration_seconds, Some(3600));
+
+        let cleared = update_repository(
+            &mut connection,
+            1,
+            &RepositoryUpdate {
+                max_duration_seconds: Some(None),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("cleared duration");
+        assert_eq!(cleared.max_duration_seconds, None);
+        drop(connection);
+
+        let connection = open(state).expect("reopened database");
+        assert_eq!(
+            get_repository(&connection, 1)
+                .expect("reopened repository")
+                .max_duration_seconds,
+            None,
+            "an explicit clear must survive restart"
+        );
+    }
+
+    #[test]
     fn migrates_version_four_wakeups_to_retryable_attempts_without_losing_suite_identity() {
         let temporary = TempDir::new().expect("temp");
         let old = Connection::open(temporary.path().join(DATABASE_FILE)).expect("old database");
         old.execute_batch(
             "PRAGMA user_version = 4;
              CREATE TABLE repositories (
-                 id         INTEGER PRIMARY KEY,
-                 common_dir TEXT NOT NULL UNIQUE
+                 id                   INTEGER PRIMARY KEY,
+                 common_dir           TEXT NOT NULL UNIQUE,
+                 max_duration_seconds INTEGER
              );
              CREATE TABLE tasks (
                  id            INTEGER PRIMARY KEY,
@@ -1091,7 +1196,7 @@ mod tests {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("schema version");
-        assert_eq!(version, 5);
+        assert_eq!(version, SCHEMA_VERSION);
         assert!(
             !has_index(&connection, "notify_jobs_one_per_review"),
             "single-shot deduplication must not block retries"
