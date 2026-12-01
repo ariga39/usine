@@ -1764,6 +1764,7 @@ fn truncate(value: String) -> String {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1782,12 +1783,92 @@ mod tests {
         DeliveryRuntime, NotifyOutcome, WakeRun, pull_request_body, pull_request_title,
         run_wake_command,
     };
-    use crate::codejob::{Engine, RunControl};
+    use crate::codejob::{CodeJobRequest, Engine, RunControl};
     use crate::github::GitHubClient;
     use crate::store::{
         self, CodeJobStatus, DeliverySettings, TaskAuthorization, TaskStatus, admit_task,
         finish_code_job, record_code_job_candidate, register_repository, start_code_job,
     };
+
+    const FAKE_MSB_SCRIPT: &str = r#"#!/bin/sh
+set -u
+command="${1:-}"
+[ "$#" -gt 0 ] && shift
+case "$command" in
+  --version)
+    printf 'msb fake\n'
+    exit 0
+    ;;
+  list)
+    exit 0
+    ;;
+  rm|remove)
+    exit 0
+    ;;
+  run)
+    brief=""
+    exchange=""
+    envs=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --name|--max-duration)
+          shift 2
+          ;;
+        --no-tty|--quiet)
+          shift
+          ;;
+        --mount-dir)
+          case "$2" in
+            *:/usine/brief:ro) brief="${2%:/usine/brief:ro}" ;;
+            *:/usine/exchange) exchange="${2%:/usine/exchange}" ;;
+          esac
+          shift 2
+          ;;
+        --env)
+          envs="$envs$2
+"
+          shift 2
+          ;;
+        --)
+          shift
+          break
+          ;;
+        *)
+          shift
+          ;;
+      esac
+    done
+    work="$(mktemp -d)"
+    envfile="$(mktemp)"
+    printf '%s' "$envs" > "$envfile"
+    set -a
+    . "$envfile"
+    set +a
+    export USINE_BRIEF="$brief" USINE_EXCHANGE="$exchange" USINE_WORK="$work"
+    if [ "$1" = "/bin/bash" ]; then
+      case "$2" in
+        /usine/brief/*) set -- "$1" "$brief${2#/usine/brief}" ;;
+      esac
+    fi
+    ( "$@" )
+    status=$?
+    rm -rf "$work" "$envfile"
+    exit "$status"
+    ;;
+esac
+exit 0
+"#;
+
+    const FAKE_OPENCODE_SCRIPT: &str = r#"#!/bin/sh
+set -u
+if [ -f README.md ]; then
+  printf 'resolved\n' > README.md
+fi
+git add -A
+git -c user.name='Usine Test' -c user.email='usine@example.invalid' \
+  commit -qm 'resolve synchronization conflict'
+exit 0
+"#;
 
     #[derive(Clone)]
     struct FakeGitHub {
@@ -2003,6 +2084,12 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
+    fn write_executable(path: &Path, contents: &str) {
+        std::fs::write(path, contents).expect("fake executable");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("fake executable mode");
+    }
+
     fn init_repository(path: &Path) -> (String, String) {
         std::fs::create_dir_all(path).expect("repository directory");
         git(path, &["init", "-q", "-b", "main"]);
@@ -2197,11 +2284,13 @@ mod tests {
                 axum::serve(listener, router).await.expect("stub server");
             });
 
+            let fake_msb = temporary.path().join("msb");
+            write_executable(&fake_msb, FAKE_MSB_SCRIPT);
             let engine = Arc::new(
                 Engine::new(
                     state_dir,
                     Arc::new(Mutex::new(connection)),
-                    "msb".to_owned(),
+                    fake_msb.to_str().expect("fake msb path").to_owned(),
                 )
                 .expect("engine"),
             );
@@ -2877,6 +2966,268 @@ mod tests {
             jobs.iter().all(|job| job.sync_base_sha.is_none()),
             "the merge rejection only requests synchronization; it starts no CodeJob"
         );
+    }
+
+    fn advance_main(fixture: &Fixture, conflict: bool) -> String {
+        let base = git(
+            &fixture.repository_path,
+            &["rev-parse", &format!("{}^", fixture.candidate)],
+        );
+        git(
+            &fixture.repository_path,
+            &["checkout", "-q", "-B", "main", &base],
+        );
+        if conflict {
+            std::fs::write(fixture.repository_path.join("README.md"), "upstream\n")
+                .expect("conflicting file");
+        } else {
+            std::fs::write(fixture.repository_path.join("upstream.txt"), "upstream\n")
+                .expect("upstream file");
+        }
+        git(&fixture.repository_path, &["add", "."]);
+        git(
+            &fixture.repository_path,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "advance main",
+            ],
+        );
+        let upstream = git(&fixture.repository_path, &["rev-parse", "HEAD"]);
+        let bare = fixture.remote_path.to_str().expect("bare path");
+        git(
+            &fixture.repository_path,
+            &["push", "-q", bare, "HEAD:refs/heads/main"],
+        );
+        git(
+            &fixture.repository_path,
+            &[
+                "config",
+                &format!("url.{bare}.insteadOf"),
+                "https://github.com/o/r.git",
+            ],
+        );
+        upstream
+    }
+
+    fn prepare_sync_task(fixture: &Fixture, base_sha: &str, acceptance: &str) {
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                let checks = serde_json::to_string(&vec![store::AcceptanceCheck {
+                    id: "merged".to_owned(),
+                    command: acceptance.to_owned(),
+                    timeout_ms: 5000,
+                }])?;
+                connection.execute(
+                    "UPDATE tasks SET acceptance_checks = ?1 WHERE id = ?2",
+                    rusqlite::params![checks, fixture.task_id],
+                )?;
+                connection.execute(
+                    "UPDATE pull_requests SET base_sha = ?1, mergeable_state = 'dirty' \
+                     WHERE task_id = ?2",
+                    rusqlite::params![base_sha, fixture.task_id],
+                )?;
+                Ok(())
+            })
+            .expect("sync task facts");
+    }
+
+    fn use_fake_implementer(fixture: &Fixture) {
+        let fake = fixture._temporary.path().join("opencode");
+        write_executable(&fake, FAKE_OPENCODE_SCRIPT);
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                let repository = store::get_task(connection, fixture.task_id)?.repository_id;
+                store::update_repository(
+                    connection,
+                    repository,
+                    &store::RepositoryUpdate {
+                        implementer_command: Some(Some(
+                            fake.to_str().expect("fake opencode").to_owned(),
+                        )),
+                        implementer_args: Some(Some(Vec::new())),
+                        ..store::RepositoryUpdate::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .expect("fake implementer");
+    }
+
+    async fn run_sync_code_job(fixture: &Fixture, base_sha: &str) -> crate::store::CodeJob {
+        let prepared = fixture
+            .runtime
+            .engine
+            .prepare_request(
+                fixture.task_id,
+                &CodeJobRequest::Sync {
+                    candidate_sha: fixture.candidate.clone(),
+                    base_sha: base_sha.to_owned(),
+                },
+            )
+            .await
+            .expect("prepare sync");
+        fixture
+            .runtime
+            .engine
+            .execute(prepared, &RunControl::detached())
+            .await
+            .expect("execute sync")
+            .job
+    }
+
+    async fn publish_sync_result(fixture: &Fixture, merged: &str) {
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartPublishJob {
+                task_id: fixture.task_id,
+                expected_sha: merged.to_owned(),
+            },
+            "the verified sync candidate must be published before another merge"
+        );
+        fixture
+            .runtime
+            .publish(fixture.task_id, merged, &RunControl::detached())
+            .await
+            .expect("publish synchronized candidate");
+        let branch = task.branch.expect("task branch");
+        assert_eq!(
+            git(
+                &fixture.remote_path,
+                &["rev-parse", &format!("refs/heads/{branch}")]
+            ),
+            merged,
+            "the merge commit must be the branch head"
+        );
+        let (published, head) = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                let published = store::get_task(connection, fixture.task_id)?.published_sha;
+                let head: String = connection.query_row(
+                    "SELECT head_sha FROM pull_requests WHERE task_id = ?1",
+                    [fixture.task_id],
+                    |row| row.get(0),
+                )?;
+                Ok((published, head))
+            })
+            .expect("published facts");
+        assert_eq!(published.as_deref(), Some(merged));
+        assert_eq!(
+            head, merged,
+            "the existing pull request heads the merge commit"
+        );
+        assert_eq!(
+            fixture.creates.load(Ordering::SeqCst),
+            1,
+            "synchronization must reuse the existing pull request"
+        );
+    }
+
+    fn assert_sync_result(
+        fixture: &Fixture,
+        job: &crate::store::CodeJob,
+        base_sha: &str,
+        acceptance: &str,
+    ) -> String {
+        assert_eq!(
+            job.status,
+            CodeJobStatus::Succeeded,
+            "sync failed: {:?}",
+            job.failure
+        );
+        let merged = job.candidate_sha.clone().expect("sync candidate");
+        assert_ne!(merged, fixture.candidate);
+        let parents = git(
+            &fixture.repository_path,
+            &["rev-list", "--parents", "-n", "1", &merged],
+        )
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        assert_eq!(parents.len(), 3, "the sync must be a merge commit");
+        assert!(parents.contains(&fixture.candidate));
+        assert!(parents.contains(&base_sha.to_owned()));
+        assert_eq!(job.checks.len(), 2, "project and acceptance evidence");
+        assert!(
+            job.checks
+                .iter()
+                .all(|check| check.status == store::CheckStatus::Passed),
+            "{:?}",
+            job.checks
+        );
+        assert_eq!(job.checks[1].id, "merged");
+        assert_eq!(job.checks[1].command, acceptance);
+        merged
+    }
+
+    #[tokio::test]
+    async fn sync_code_job_merges_a_clean_base_verifies_and_publishes_to_the_same_pr() {
+        let fixture = Fixture::new(true).await;
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &RunControl::detached())
+            .await
+            .expect("publish candidate");
+        let base_sha = advance_main(&fixture, false);
+        prepare_sync_task(&fixture, &base_sha, "test -f upstream.txt");
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartSyncCodeJob {
+                task_id: fixture.task_id,
+                expected_sha: fixture.candidate.clone(),
+                base_sha: base_sha.clone(),
+            }
+        );
+
+        let job = run_sync_code_job(&fixture, &base_sha).await;
+        let merged = assert_sync_result(&fixture, &job, &base_sha, "test -f upstream.txt");
+        assert_eq!(
+            git(
+                &fixture.repository_path,
+                &["show", &format!("{merged}:upstream.txt")]
+            ),
+            "upstream"
+        );
+        publish_sync_result(&fixture, &merged).await;
+    }
+
+    #[tokio::test]
+    async fn sync_code_job_resolves_conflicts_verifies_and_publishes_to_the_same_pr() {
+        let fixture = Fixture::new(true).await;
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &RunControl::detached())
+            .await
+            .expect("publish candidate");
+        let base_sha = advance_main(&fixture, true);
+        prepare_sync_task(&fixture, &base_sha, "grep -q resolved README.md");
+        use_fake_implementer(&fixture);
+
+        let job = run_sync_code_job(&fixture, &base_sha).await;
+        let merged = assert_sync_result(&fixture, &job, &base_sha, "grep -q resolved README.md");
+        assert_eq!(
+            git(
+                &fixture.repository_path,
+                &["show", &format!("{merged}:README.md")]
+            ),
+            "resolved",
+            "the implementer's conflict resolution must be the verified candidate"
+        );
+        publish_sync_result(&fixture, &merged).await;
     }
 
     #[tokio::test]

@@ -401,10 +401,8 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
     if version < 7 {
         // Version 7 records GitHub's mergeability and base commit so a blocked
         // merge becomes a deduplicated synchronization event, and tracks the
-        // CodeJobs that repair one exact candidate/base pair.
-        transaction.execute_batch(SCHEMA).map_err(|error| {
-            Error::internal(format!("cannot initialize {}: {error}", path.display()))
-        })?;
+        // CodeJobs that repair one exact candidate/base pair. The columns must
+        // exist before the new deduplication index is created.
         migrate_to_v7(&transaction, path)?;
         version = 7;
     }
@@ -462,13 +460,20 @@ fn migrate_to_v7(connection: &Connection, path: &Path) -> Result<()> {
         ("code_jobs", "sync_base_sha", "TEXT"),
         ("delivery_jobs", "sync_base_sha", "TEXT"),
     ] {
-        ensure_column(connection, table, column, declaration).map_err(|error| {
-            Error::internal(format!(
-                "cannot record synchronization facts in {}: {error}",
-                path.display()
-            ))
-        })?;
+        if table_exists(connection, table)? {
+            ensure_column(connection, table, column, declaration).map_err(|error| {
+                Error::internal(format!(
+                    "cannot record synchronization facts in {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
     }
+    // Older partial files may still lack whole tables. Create them after the
+    // additive columns so the deduplication index always sees its column.
+    connection.execute_batch(SCHEMA).map_err(|error| {
+        Error::internal(format!("cannot initialize {}: {error}", path.display()))
+    })?;
     connection
         .execute_batch(
             "DROP TABLE IF EXISTS delivery_sync_requests; \
@@ -868,7 +873,11 @@ mod tests {
             ("tasks", "merge_authorized"),
             ("code_jobs", "repair_review_id"),
             ("code_jobs", "repair_feedback"),
+            ("code_jobs", "sync_base_sha"),
+            ("delivery_jobs", "sync_base_sha"),
             ("pull_requests", "merge_commit_sha"),
+            ("pull_requests", "base_sha"),
+            ("pull_requests", "mergeable_state"),
             ("github_check_runs", "check_suite_id"),
         ] {
             assert!(
@@ -1282,6 +1291,48 @@ mod tests {
             )
             .expect("check suite identity");
         assert_eq!(check_suite_id, 44);
+    }
+
+    #[test]
+    fn migrates_version_six_synchronization_facts_before_creating_the_index() {
+        let temporary = TempDir::new().expect("temp");
+        let state = temporary.path();
+        let old = Connection::open(state.join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(
+            "CREATE TABLE code_jobs (
+                 id INTEGER PRIMARY KEY,
+                 repository_id INTEGER,
+                 task_id INTEGER,
+                 status TEXT,
+                 source_sha TEXT
+             );
+             CREATE TABLE pull_requests (task_id INTEGER PRIMARY KEY);
+             CREATE TABLE delivery_jobs (
+                 id INTEGER PRIMARY KEY,
+                 repository_id INTEGER,
+                 status TEXT
+             );
+             PRAGMA user_version = 6;",
+        )
+        .expect("version six schema");
+        drop(old);
+
+        let connection = open(state).expect("migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, SCHEMA_VERSION);
+        for (table, column) in [
+            ("pull_requests", "base_sha"),
+            ("pull_requests", "mergeable_state"),
+            ("code_jobs", "sync_base_sha"),
+            ("delivery_jobs", "sync_base_sha"),
+        ] {
+            assert!(
+                has_column(&connection, table, column),
+                "{table}.{column} was not added by the version seven migration"
+            );
+        }
     }
 
     #[test]

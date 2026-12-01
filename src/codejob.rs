@@ -314,14 +314,16 @@ impl Engine {
                     ))
                 })?;
                 let latest_sha = self.fetch_latest_base(&task, &settings, base_sha).await?;
-                let mut prepared = self
-                    .prepare_for(task, candidate_sha.clone(), None, None)
-                    .await?;
-                prepared.sync = Some(SyncSeed {
-                    base_sha: base_sha.clone(),
-                    latest_sha,
-                });
-                Ok(prepared)
+                self.prepare_for(
+                    task,
+                    candidate_sha.clone(),
+                    None,
+                    Some(SyncSeed {
+                        base_sha: base_sha.clone(),
+                        latest_sha,
+                    }),
+                )
+                .await
             }
         }
     }
@@ -413,18 +415,17 @@ impl Engine {
         if let Some(existing) =
             self.with(|connection| store::repository_delivery_owner(connection, repository.id))?
         {
-            if repair.is_some() && existing == task_id {
-                // A repair proceeds only for the Task that already owns delivery.
-            } else if repair.is_some() {
-                return Err(Error::conflict(format!(
-                    "repository {} is owned by another delivery Task",
-                    repository.id
-                )));
-            } else {
-                return Err(Error::conflict(format!(
-                    "repository {} has an active delivery Task",
-                    repository.id
-                )));
+            let continues_own_delivery =
+                (repair.is_some() || sync.is_some()) && existing == task_id;
+            if !continues_own_delivery {
+                return Err(Error::conflict(if repair.is_some() || sync.is_some() {
+                    format!(
+                        "repository {} is owned by another delivery Task",
+                        repository.id
+                    )
+                } else {
+                    format!("repository {} has an active delivery Task", repository.id)
+                }));
             }
         }
         if self.with(|connection| store::repository_cleanup_pending(connection, repository.id))? {
