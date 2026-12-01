@@ -72,6 +72,9 @@ pub(crate) fn repair_ready(connection: &mut rusqlite::Connection) -> (i64, i64) 
             base_branch: "main".to_owned(),
             merged: false,
             merge_commit_sha: None,
+
+            base_sha: String::new(),
+            mergeable_state: None,
         },
     )
     .expect("pull request");
@@ -168,6 +171,9 @@ pub(crate) fn commented_ready(connection: &mut rusqlite::Connection) -> (i64, i6
             base_branch: "main".to_owned(),
             merged: false,
             merge_commit_sha: None,
+
+            base_sha: String::new(),
+            mergeable_state: None,
         },
     )
     .expect("pull request");

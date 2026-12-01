@@ -1588,6 +1588,9 @@ mod tests {
                 base_branch: "main".to_owned(),
                 merged: true,
                 merge_commit_sha: Some(REPAIRED.to_owned()),
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("merged pull request");
@@ -1759,6 +1762,9 @@ mod tests {
                 base_branch: "main".to_owned(),
                 merged: false,
                 merge_commit_sha: None,
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("published pull request");
@@ -2261,6 +2267,8 @@ mod tests {
                 head_sha: CANDIDATE.to_owned(),
                 head_ref: branch.clone(),
                 base_branch: "main".to_owned(),
+                base_sha: String::new(),
+                mergeable_state: None,
                 merged: false,
                 merge_commit_sha: None,
             },
@@ -2370,6 +2378,9 @@ mod tests {
                 base_branch: "main".to_owned(),
                 merged: false,
                 merge_commit_sha: None,
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("refresh reviewed PR");
@@ -2399,6 +2410,9 @@ mod tests {
             base_branch: "main".to_owned(),
             merged: true,
             merge_commit_sha: None,
+
+            base_sha: String::new(),
+            mergeable_state: None,
         };
         assert!(
             super::refresh_campaign_observation(
@@ -3159,6 +3173,9 @@ mod tests {
                 base_branch: "main".to_owned(),
                 merged: false,
                 merge_commit_sha: None,
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("dispatched publication");
@@ -3319,6 +3336,9 @@ mod tests {
                 base_branch: "main".to_owned(),
                 merged: false,
                 merge_commit_sha: None,
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("publication");
@@ -3677,6 +3697,9 @@ mod tests {
                 base_branch: "main".to_owned(),
                 merged: true,
                 merge_commit_sha: Some(REPAIRED.to_owned()),
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("human merge observation");

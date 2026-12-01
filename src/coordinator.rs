@@ -345,6 +345,20 @@ impl Coordinator {
                         },
                     );
                 }
+                Decision::StartSyncCodeJob {
+                    task_id,
+                    expected_sha,
+                    base_sha,
+                } => {
+                    self.start_automatic(
+                        snapshot.repository_id,
+                        task_id,
+                        CodeJobRequest::Sync {
+                            candidate_sha: expected_sha,
+                            base_sha,
+                        },
+                    );
+                }
                 Decision::StartNotifyJob {
                     task_id,
                     sha,

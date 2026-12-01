@@ -12,8 +12,8 @@ use crate::github::{GitHubClient, PullRequestObservation};
 use crate::reconcile::{self, Decision};
 use crate::store::{
     self, CheckEvidence, CheckFact, CheckStatus, CodeJobStatus, DeliveryJobKind,
-    DeliveryObservation, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact,
-    ReviewCommentFact, ReviewFact, Task, TaskStatus,
+    DeliveryObservation, DeliverySettings, PullRequestFact, ReviewCommentFact, ReviewFact, Task,
+    TaskStatus,
 };
 
 const MAX_FAILURE_LENGTH: usize = 8192;
@@ -283,6 +283,10 @@ impl DeliveryRuntime {
         // leaves either the complete old state or the complete new state.
         let mut pull = pull;
         pull.head_sha = expected_sha.to_owned();
+        // Mergeability described the previous head. The next observation must
+        // recompute it for the pushed candidate instead of leaving a stale
+        // conflict that would start another synchronization.
+        pull.mergeable_state = None;
         self.engine.with(|connection| {
             store::record_published_pull_request(
                 connection,
@@ -405,6 +409,31 @@ impl DeliveryRuntime {
             Err(Error::Ambiguous(_)) => {
                 self.resolve_merge_outcome(&task, &settings, expected_sha, pr_number, job.id)
                     .await
+            }
+            Err(Error::Conflict(failure)) if merge_needs_sync(&pull, &failure) => {
+                // GitHub rejected the merge because the base moved or the head
+                // conflicts. That is a recoverable synchronization event, not
+                // a Task failure: record the exact pair, release the merge job,
+                // and let reconciliation start the one sync CodeJob for it.
+                self.engine.with(|connection| {
+                    store::finish_delivery_job(
+                        connection,
+                        job.id,
+                        CodeJobStatus::Failed,
+                        Some(&truncate(failure.clone())),
+                    )
+                })?;
+                if is_exact_sha(&pull.base_sha) {
+                    self.engine.with(|connection| {
+                        store::record_sync_request(
+                            connection,
+                            task_id,
+                            expected_sha,
+                            &pull.base_sha,
+                        )
+                    })?;
+                }
+                Ok(())
             }
             Err(error) => {
                 let dispatched = self
@@ -670,18 +699,17 @@ impl DeliveryRuntime {
                 store::delivery_merge_dispatched(connection, task.id)?,
             ))
         })?;
-        let snapshot = DeliveryTaskSnapshot {
-            task: task.clone(),
-            campaign_abandoned,
-            merge_dispatched,
-            pr: Some(pull_fact(pull)),
-            reviews: reviews.to_vec(),
-            review_comments: Vec::new(),
-            checks: checks.to_vec(),
-            repairs: Vec::new(),
-            decisions,
-            notifications,
-        };
+        let mut snapshot = self
+            .engine
+            .with(|connection| store::load_delivery_task(connection, task.clone()))?;
+        snapshot.campaign_abandoned = campaign_abandoned;
+        snapshot.merge_dispatched = merge_dispatched;
+        snapshot.pr = Some(pull_fact(pull));
+        snapshot.reviews = reviews.to_vec();
+        snapshot.review_comments = Vec::new();
+        snapshot.checks = checks.to_vec();
+        snapshot.decisions = decisions;
+        snapshot.notifications = notifications;
         let decision = reconcile::decide_delivery(settings, &snapshot);
         if &decision == expected {
             return Ok(());
@@ -1555,6 +1583,39 @@ async fn run_wake_command_with_environment(
     }
 }
 
+/// Whether a rejected merge can be repaired by synchronizing with the base.
+///
+/// GitHub reports both an outdated base and a genuine conflict through the
+/// merge endpoint. Only those rejections are recoverable here; a rule or
+/// permission rejection must still fail closed.
+fn merge_needs_sync(pull: &PullRequestObservation, failure: &str) -> bool {
+    if !is_exact_sha(&pull.base_sha) {
+        return false;
+    }
+    if matches!(
+        pull.mergeable_state.as_deref(),
+        Some("dirty") | Some("behind")
+    ) {
+        return true;
+    }
+    let failure = failure.to_ascii_lowercase();
+    [
+        "base branch was modified",
+        "not mergeable",
+        "merge conflict",
+        "has conflicts",
+    ]
+    .iter()
+    .any(|diagnostic| failure.contains(diagnostic))
+}
+
+fn is_exact_sha(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
 fn pull_fact(pull: &PullRequestObservation) -> PullRequestFact {
     PullRequestFact {
         number: pull.number,
@@ -1563,6 +1624,8 @@ fn pull_fact(pull: &PullRequestObservation) -> PullRequestFact {
         head_sha: pull.head_sha.clone(),
         head_ref: pull.head_ref.clone(),
         base_branch: pull.base_branch.clone(),
+        base_sha: pull.base_sha.clone(),
+        mergeable_state: pull.mergeable_state.clone(),
         merged: pull.merged,
         merge_commit_sha: pull.merge_commit_sha.clone(),
     }

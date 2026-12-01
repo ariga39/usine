@@ -33,7 +33,29 @@ pub struct PreparedRun {
     configuration: RepositoryConfiguration,
     source_sha: String,
     repair: Option<RepairFeedback>,
+    sync: Option<SyncSeed>,
     _repository_lock: git::RepositoryLock,
+}
+
+/// One synchronization seeded with the candidate and its latest base commit.
+struct SyncSeed {
+    /// The observed base commit that deduplicates this attempt.
+    base_sha: String,
+    /// The fetched base head that will actually be merged.
+    latest_sha: String,
+}
+
+/// Host-side result of merging a fetched base into the candidate.
+enum SyncMerge {
+    Clean(String),
+    Conflicts,
+    Interrupted(CodeJobStatus),
+}
+
+/// Result of the conflict-resolving implementer phase.
+enum Implementation {
+    Candidate(String),
+    Done(Completion),
 }
 
 /// The kind of CodeJob the reconciler asked for.
@@ -43,6 +65,12 @@ pub enum CodeJobRequest {
     Repair {
         reviewed_sha: String,
         review_id: i64,
+    },
+    /// Merge the latest base into a verified candidate, resolving conflicts
+    /// without dropping any acceptance item.
+    Sync {
+        candidate_sha: String,
+        base_sha: String,
     },
 }
 
@@ -212,7 +240,7 @@ impl Engine {
                     )));
                 }
                 let source_sha = task.base_sha.clone();
-                self.prepare_for(task, source_sha, None).await
+                self.prepare_for(task, source_sha, None, None).await
             }
             CodeJobRequest::Repair {
                 reviewed_sha,
@@ -261,10 +289,96 @@ impl Engine {
                              on {reviewed_sha}"
                         ))
                     })?;
-                self.prepare_for(task, reviewed_sha.clone(), Some(feedback))
+                self.prepare_for(task, reviewed_sha.clone(), Some(feedback), None)
                     .await
             }
+            CodeJobRequest::Sync {
+                candidate_sha,
+                base_sha,
+            } => {
+                if task.status != crate::store::TaskStatus::Checked || !task.delivery_pending {
+                    return Err(Error::conflict(format!(
+                        "task {task_id} is {} without pending delivery and cannot synchronize",
+                        task.status.as_str()
+                    )));
+                }
+                if task.candidate_sha.as_deref() != Some(candidate_sha.as_str()) {
+                    return Err(Error::conflict(format!(
+                        "task {task_id} candidate no longer matches synchronized commit \
+                         {candidate_sha}"
+                    )));
+                }
+                let settings = task.delivery.clone().ok_or_else(|| {
+                    Error::invalid(format!(
+                        "task {task_id} has no bound GitHub delivery settings"
+                    ))
+                })?;
+                let latest_sha = self.fetch_latest_base(&task, &settings, base_sha).await?;
+                let mut prepared = self
+                    .prepare_for(task, candidate_sha.clone(), None, None)
+                    .await?;
+                prepared.sync = Some(SyncSeed {
+                    base_sha: base_sha.clone(),
+                    latest_sha,
+                });
+                Ok(prepared)
+            }
         }
+    }
+
+    /// Fetch the registered base branch and require the observed base to be
+    /// part of the fetched history.
+    async fn fetch_latest_base(
+        &self,
+        task: &Task,
+        settings: &crate::store::DeliverySettings,
+        observed_base_sha: &str,
+    ) -> Result<String> {
+        let repository =
+            self.with(|connection| store::get_repository(connection, task.repository_id))?;
+        let remote_url = crate::delivery::github_remote_url(settings);
+        let destination = format!("refs/usine/{}/sync/{}/base", self.namespace, task.id);
+        let cancel = CancellationToken::new();
+        let fetched = git::fetch_branch(
+            &repository.common_dir,
+            &remote_url,
+            &settings.base_branch,
+            &destination,
+            crate::delivery::github_token().as_deref(),
+            &cancel,
+            &cancel,
+        )
+        .await?
+        .is_some();
+        if !fetched {
+            return Err(Error::transient(format!(
+                "fetching {} for task {} was interrupted",
+                settings.base_branch, task.id
+            )));
+        }
+        let latest = git::rev_parse(&repository.common_dir, &destination).await?;
+        if !git::is_commit(&repository.common_dir, &latest).await? {
+            return Err(Error::invalid(format!(
+                "base {} resolved to {latest}, which is not a commit",
+                settings.base_branch
+            )));
+        }
+        if !git::is_ancestor(
+            &repository.common_dir,
+            observed_base_sha,
+            &latest,
+            &cancel,
+            &cancel,
+        )
+        .await?
+        .unwrap_or(false)
+        {
+            return Err(Error::conflict(format!(
+                "observed base {observed_base_sha} is not part of fetched {} ({latest})",
+                settings.base_branch
+            )));
+        }
+        Ok(latest)
     }
 
     async fn prepare_for(
@@ -272,6 +386,7 @@ impl Engine {
         task: Task,
         source_sha: String,
         repair: Option<RepairFeedback>,
+        sync: Option<SyncSeed>,
     ) -> Result<PreparedRun> {
         let task_id = task.id;
         let repository =
@@ -325,6 +440,7 @@ impl Engine {
             configuration,
             source_sha,
             repair,
+            sync,
             _repository_lock: repository_lock,
         })
     }
@@ -339,14 +455,15 @@ impl Engine {
             )));
         }
         let task_id = prepared.task.id;
-        let job = match &prepared.repair {
-            Some(feedback) => {
+        let job = match &prepared.sync {
+            Some(sync) => {
                 let started = self.with(|connection| {
-                    store::start_repair_code_job(
+                    store::start_sync_code_job(
                         connection,
                         prepared.repository.id,
                         prepared.task.id,
-                        feedback,
+                        &prepared.source_sha,
+                        &sync.base_sha,
                         &self.namespace,
                     )
                 })?;
@@ -354,21 +471,43 @@ impl Engine {
                     Some(job) => job,
                     None => {
                         return Err(Error::conflict(format!(
-                            "repair request for task {task_id} is no longer effective; \
+                            "sync request for task {task_id} is no longer effective; \
                              discarded before creating a CodeJob"
                         )));
                     }
                 }
             }
-            None => self.with(|connection| {
-                store::start_code_job(
-                    connection,
-                    prepared.repository.id,
-                    prepared.task.id,
-                    &prepared.source_sha,
-                    &self.namespace,
-                )
-            })?,
+            None => match &prepared.repair {
+                Some(feedback) => {
+                    let started = self.with(|connection| {
+                        store::start_repair_code_job(
+                            connection,
+                            prepared.repository.id,
+                            prepared.task.id,
+                            feedback,
+                            &self.namespace,
+                        )
+                    })?;
+                    match started {
+                        Some(job) => job,
+                        None => {
+                            return Err(Error::conflict(format!(
+                                "repair request for task {task_id} is no longer effective; \
+                                 discarded before creating a CodeJob"
+                            )));
+                        }
+                    }
+                }
+                None => self.with(|connection| {
+                    store::start_code_job(
+                        connection,
+                        prepared.repository.id,
+                        prepared.task.id,
+                        &prepared.source_sha,
+                        &self.namespace,
+                    )
+                })?,
+            },
         };
         let completion = match self.execute_job(&prepared, &job, control).await {
             Ok(completion) => completion,
@@ -408,154 +547,45 @@ impl Engine {
             return Ok(Completion::interrupted(status, None));
         }
         let run_dir = git::run_directory(&self.state_dir, job.id);
-        let implementer_dir = run_dir.join("implementer");
-        let implementer_brief = implementer_dir.join("brief");
-        let implementer_exchange = implementer_dir.join("exchange");
-        create_directory(&implementer_brief).await?;
-        create_directory(&implementer_exchange).await?;
-
-        match self
-            .prepare_implementer(
-                task,
-                job,
-                repository,
-                configuration,
-                &PhasePaths {
-                    brief: &implementer_brief,
-                    exchange: &implementer_exchange,
+        let candidate_sha = match &prepared.sync {
+            Some(_) => match self.clean_sync(prepared, job, control).await {
+                Ok(SyncMerge::Clean(sha)) => sha,
+                Ok(SyncMerge::Conflicts) => match self
+                    .run_implementer_phase(prepared, job, &run_dir, control)
+                    .await?
+                {
+                    Implementation::Candidate(sha) => sha,
+                    Implementation::Done(completion) => return Ok(completion),
                 },
-                control,
-            )
-            .await
-        {
-            Ok(None) => {}
-            Ok(Some(status)) => {
-                let cleanup = remove_directory(&run_dir).await;
-                return Ok(Completion::interrupted(
-                    status,
-                    cleanup.err().map(|error| format!("{error}")),
-                ));
-            }
-            Err(error) => {
-                let cleanup = remove_directory(&run_dir).await;
-                return Ok(Completion::failed(cleanup_failure(
-                    format!("cannot prepare implementer VM: {error}"),
-                    cleanup,
-                )));
-            }
-        }
-        if let Some(status) = interrupted_status(control) {
-            let cleanup = remove_directory(&run_dir).await;
-            return Ok(Completion::interrupted(
-                status,
-                cleanup.err().map(|error| format!("{error}")),
-            ));
-        }
-
-        let run = match sandbox::run(
-            sandbox::SandboxRequest {
-                msb: &self.msb,
-                name: &job.implementer_vm,
-                image: &configuration.image,
-                max_duration_seconds: configuration.max_duration_seconds,
-                brief_dir: &implementer_brief,
-                exchange_dir: &implementer_exchange,
-                environment: &[("USINE_SOURCE_SHA", job.source_sha.clone())],
-                script: "implement.sh",
-            },
-            &control.cancel,
-            &control.shutdown,
-        )
-        .await
-        {
-            Ok(run) => run,
-            Err(error) => {
-                let mut failure = format!("implementer VM could not start: {error}");
-                let mut cleanup_pending = false;
-                if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
-                    failure = join_failure(Some(failure), format!("{error}"));
-                    cleanup_pending = true;
-                }
-                if let Err(error) = remove_directory(&run_dir).await {
-                    failure = join_failure(Some(failure), format!("{error}"));
-                }
-                return Ok(Completion::failed(failure).with_cleanup_pending(cleanup_pending));
-            }
-        };
-
-        if let Some(interruption) = run.interruption {
-            let status = interruption_status(interruption);
-            let mut failure = Some(interruption_message(interruption, "implementation"));
-            let mut cleanup_pending = false;
-            if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
-                failure = Some(join_failure(failure, format!("{error}")));
-                cleanup_pending = true;
-            }
-            if let Err(error) = remove_directory(&run_dir).await {
-                failure = Some(join_failure(failure, format!("{error}")));
-            }
-            return Ok(
-                Completion::interrupted(status, failure).with_cleanup_pending(cleanup_pending)
-            );
-        }
-
-        let mut failure = None;
-        let mut cleanup_pending = false;
-        let mut candidate_sha = None;
-        if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
-            failure = Some(format!("{error}"));
-            cleanup_pending = true;
-        } else if run.timed_out {
-            failure = Some(format!(
-                "implementer VM exceeded {} seconds",
-                configuration.max_duration_seconds
-            ));
-        } else if !run.success {
-            failure = Some(worker_failure("implementer", &run));
-        } else {
-            match self
-                .freeze_candidate(job, repository, &implementer_exchange, control)
-                .await
-            {
-                Ok(FreezeOutcome::Candidate(sha)) => candidate_sha = Some(sha),
-                Ok(FreezeOutcome::Interrupted(status, candidate)) => {
+                Ok(SyncMerge::Interrupted(status)) => {
                     let cleanup = remove_directory(&run_dir).await;
                     return Ok(Completion::interrupted(
                         status,
                         cleanup.err().map(|error| format!("{error}")),
-                    )
-                    .with_candidate(candidate));
+                    ));
                 }
-                Err(error) => failure = Some(format!("{error}")),
-            }
-        }
-
-        if let Err(error) = remove_directory(&implementer_dir).await {
-            failure = Some(join_failure(failure, format!("{error}")));
-        }
-
-        if let Some(failure) = failure {
-            return Ok(Completion::failed(failure)
-                .with_candidate(candidate_sha)
-                .with_cleanup_pending(cleanup_pending));
-        }
-        if let Some(status) = interrupted_status(control) {
-            let cleanup = remove_directory(&run_dir).await;
-            return Ok(Completion::interrupted(
-                status,
-                cleanup.err().map(|error| format!("{error}")),
-            )
-            .with_candidate(candidate_sha));
-        }
+                Err(error) => {
+                    let cleanup = remove_directory(&run_dir).await;
+                    return Ok(Completion::failed(cleanup_failure(
+                        format!("cannot synchronize the candidate: {error}"),
+                        cleanup,
+                    )));
+                }
+            },
+            None => match self
+                .run_implementer_phase(prepared, job, &run_dir, control)
+                .await?
+            {
+                Implementation::Candidate(sha) => sha,
+                Implementation::Done(completion) => return Ok(completion),
+            },
+        };
 
         let verifier_dir = run_dir.join("verifier");
         let verifier_brief = verifier_dir.join("brief");
         let verifier_exchange = verifier_dir.join("exchange");
         create_directory(&verifier_brief).await?;
         create_directory(&verifier_exchange).await?;
-        let candidate_sha = candidate_sha.ok_or_else(|| {
-            Error::internal(format!("code job {} has no frozen candidate", job.id))
-        })?;
         match self
             .prepare_verifier(
                 job,
@@ -707,40 +737,315 @@ impl Engine {
         })
     }
 
+    /// Merge the fetched base into the candidate on the host when Git finds no
+    /// conflict, creating a merge commit without touching any worktree.
+    async fn clean_sync(
+        &self,
+        prepared: &PreparedRun,
+        job: &CodeJob,
+        control: &RunControl,
+    ) -> Result<SyncMerge> {
+        let sync = prepared.sync.as_ref().ok_or_else(|| {
+            Error::internal(format!("code job {} has no synchronization seed", job.id))
+        })?;
+        let repository = &prepared.repository;
+        let already_contained = git::is_ancestor(
+            &repository.common_dir,
+            &sync.latest_sha,
+            &prepared.source_sha,
+            &control.cancel,
+            &control.shutdown,
+        )
+        .await?
+        .ok_or_else(|| Error::internal("interrupted while checking the base ancestry"))?;
+        if already_contained {
+            return Err(Error::conflict(format!(
+                "candidate {} already contains base {}{}",
+                prepared.source_sha,
+                &sync.latest_sha[..12],
+                "; the merge was rejected for a reason synchronization cannot repair"
+            )));
+        }
+        let tree = match git::merge_tree(
+            &repository.common_dir,
+            &prepared.source_sha,
+            &sync.latest_sha,
+            &control.cancel,
+            &control.shutdown,
+        )
+        .await?
+        {
+            Some(git::MergeTree::Clean(tree)) => tree,
+            Some(git::MergeTree::Conflicts) => return Ok(SyncMerge::Conflicts),
+            None => return Ok(SyncMerge::Interrupted(stopped_status(control)?)),
+        };
+        let author_name = repository.author_name.as_deref().ok_or_else(|| {
+            Error::invalid(format!(
+                "repository {} has no commit author; configure --author-name",
+                repository.id
+            ))
+        })?;
+        let author_email = repository.author_email.as_deref().ok_or_else(|| {
+            Error::invalid(format!(
+                "repository {} has no commit author email; configure --author-email",
+                repository.id
+            ))
+        })?;
+        let message = format!(
+            "Merge {} into {}",
+            &sync.latest_sha[..12],
+            &prepared.source_sha[..12]
+        );
+        let candidate = git::create_merge_commit(
+            &repository.common_dir,
+            &tree,
+            &prepared.source_sha,
+            &sync.latest_sha,
+            &message,
+            author_name,
+            author_email,
+        )
+        .await?;
+        let destination = git::candidate_ref(&self.namespace, job.id);
+        git::set_ref(&repository.common_dir, &destination, &candidate).await?;
+        if let Err(error) =
+            self.with(|connection| store::record_code_job_candidate(connection, job.id, &candidate))
+        {
+            let _ = git::delete_ref(&repository.common_dir, &destination).await;
+            return Err(error);
+        }
+        Ok(SyncMerge::Clean(candidate))
+    }
+
+    /// Run the implementer VM, then freeze and validate its candidate.
+    async fn run_implementer_phase(
+        &self,
+        prepared: &PreparedRun,
+        job: &CodeJob,
+        run_dir: &Path,
+        control: &RunControl,
+    ) -> Result<Implementation> {
+        let repository = &prepared.repository;
+        let configuration = &prepared.configuration;
+        let implementer_dir = run_dir.join("implementer");
+        let implementer_brief = implementer_dir.join("brief");
+        let implementer_exchange = implementer_dir.join("exchange");
+        create_directory(&implementer_brief).await?;
+        create_directory(&implementer_exchange).await?;
+
+        match self
+            .prepare_implementer(
+                prepared,
+                job,
+                &PhasePaths {
+                    brief: &implementer_brief,
+                    exchange: &implementer_exchange,
+                },
+                control,
+            )
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(status)) => {
+                let cleanup = remove_directory(run_dir).await;
+                return Ok(Implementation::Done(Completion::interrupted(
+                    status,
+                    cleanup.err().map(|error| format!("{error}")),
+                )));
+            }
+            Err(error) => {
+                let cleanup = remove_directory(run_dir).await;
+                return Ok(Implementation::Done(Completion::failed(cleanup_failure(
+                    format!("cannot prepare implementer VM: {error}"),
+                    cleanup,
+                ))));
+            }
+        }
+        if let Some(status) = interrupted_status(control) {
+            let cleanup = remove_directory(run_dir).await;
+            return Ok(Implementation::Done(Completion::interrupted(
+                status,
+                cleanup.err().map(|error| format!("{error}")),
+            )));
+        }
+
+        let run = match sandbox::run(
+            sandbox::SandboxRequest {
+                msb: &self.msb,
+                name: &job.implementer_vm,
+                image: &configuration.image,
+                max_duration_seconds: configuration.max_duration_seconds,
+                brief_dir: &implementer_brief,
+                exchange_dir: &implementer_exchange,
+                environment: &[
+                    ("USINE_SOURCE_SHA", job.source_sha.clone()),
+                    (
+                        "USINE_SYNC_BASE_SHA",
+                        prepared
+                            .sync
+                            .as_ref()
+                            .map(|sync| sync.latest_sha.clone())
+                            .unwrap_or_default(),
+                    ),
+                ],
+                script: "implement.sh",
+            },
+            &control.cancel,
+            &control.shutdown,
+        )
+        .await
+        {
+            Ok(run) => run,
+            Err(error) => {
+                let mut failure = format!("implementer VM could not start: {error}");
+                let mut cleanup_pending = false;
+                if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
+                    failure = join_failure(Some(failure), format!("{error}"));
+                    cleanup_pending = true;
+                }
+                if let Err(error) = remove_directory(run_dir).await {
+                    failure = join_failure(Some(failure), format!("{error}"));
+                }
+                return Ok(Implementation::Done(
+                    Completion::failed(failure).with_cleanup_pending(cleanup_pending),
+                ));
+            }
+        };
+
+        if let Some(interruption) = run.interruption {
+            let status = interruption_status(interruption);
+            let mut failure = Some(interruption_message(interruption, "implementation"));
+            let mut cleanup_pending = false;
+            if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
+                failure = Some(join_failure(failure, format!("{error}")));
+                cleanup_pending = true;
+            }
+            if let Err(error) = remove_directory(run_dir).await {
+                failure = Some(join_failure(failure, format!("{error}")));
+            }
+            return Ok(Implementation::Done(
+                Completion::interrupted(status, failure).with_cleanup_pending(cleanup_pending),
+            ));
+        }
+
+        let mut failure = None;
+        let mut cleanup_pending = false;
+        let mut candidate_sha = None;
+        if let Err(error) = sandbox::remove(&self.msb, &job.implementer_vm).await {
+            failure = Some(format!("{error}"));
+            cleanup_pending = true;
+        } else if run.timed_out {
+            failure = Some(format!(
+                "implementer VM exceeded {} seconds",
+                configuration.max_duration_seconds
+            ));
+        } else if !run.success {
+            failure = Some(worker_failure("implementer", &run));
+        } else {
+            match self
+                .freeze_candidate(
+                    job,
+                    repository,
+                    &implementer_exchange,
+                    prepared.sync.as_ref().map(|sync| sync.latest_sha.as_str()),
+                    control,
+                )
+                .await
+            {
+                Ok(FreezeOutcome::Candidate(sha)) => candidate_sha = Some(sha),
+                Ok(FreezeOutcome::Interrupted(status, candidate)) => {
+                    let cleanup = remove_directory(run_dir).await;
+                    return Ok(Implementation::Done(
+                        Completion::interrupted(
+                            status,
+                            cleanup.err().map(|error| format!("{error}")),
+                        )
+                        .with_candidate(candidate),
+                    ));
+                }
+                Err(error) => failure = Some(format!("{error}")),
+            }
+        }
+
+        if let Err(error) = remove_directory(&implementer_dir).await {
+            failure = Some(join_failure(failure, format!("{error}")));
+        }
+
+        if let Some(failure) = failure {
+            return Ok(Implementation::Done(
+                Completion::failed(failure)
+                    .with_candidate(candidate_sha)
+                    .with_cleanup_pending(cleanup_pending),
+            ));
+        }
+        if let Some(status) = interrupted_status(control) {
+            let cleanup = remove_directory(run_dir).await;
+            return Ok(Implementation::Done(
+                Completion::interrupted(status, cleanup.err().map(|error| format!("{error}")))
+                    .with_candidate(candidate_sha),
+            ));
+        }
+        let Some(candidate_sha) = candidate_sha else {
+            return Ok(Implementation::Done(Completion::failed(format!(
+                "code job {} produced no frozen candidate",
+                job.id
+            ))));
+        };
+        Ok(Implementation::Candidate(candidate_sha))
+    }
+
     async fn prepare_implementer(
         &self,
-        task: &Task,
+        prepared: &PreparedRun,
         job: &CodeJob,
-        repository: &Repository,
-        configuration: &RepositoryConfiguration,
         paths: &PhasePaths<'_>,
         control: &RunControl,
     ) -> Result<Option<CodeJobStatus>> {
+        let task = &prepared.task;
+        let repository = &prepared.repository;
+        let configuration = &prepared.configuration;
+        let sync_latest_sha = prepared.sync.as_ref().map(|sync| sync.latest_sha.as_str());
         if let Some(status) = interrupted_status(control) {
             return Ok(Some(status));
         }
         write_read_only(
             &paths.brief.join("brief.md"),
-            implementer_brief(task, job, configuration).as_bytes(),
+            implementer_brief(task, job, configuration, sync_latest_sha).as_bytes(),
         )
         .await?;
         write_read_only(
             &paths.brief.join("implement.sh"),
-            implementer_script(repository)?.as_bytes(),
+            implementer_script(repository, sync_latest_sha.is_some())?.as_bytes(),
         )
         .await?;
         if let Some(status) = interrupted_status(control) {
             return Ok(Some(status));
         }
-        let interruption = git::export_bundle(
-            &repository.common_dir,
-            &job.source_sha,
-            &git::source_export_ref(&self.namespace, job.id),
-            &paths.exchange.join("base.bundle"),
-            &control.cancel,
-            &control.shutdown,
-        )
-        .await?;
+        let interruption = match sync_latest_sha {
+            Some(latest) => {
+                git::export_bundle_with_base(
+                    &repository.common_dir,
+                    &job.source_sha,
+                    &git::source_export_ref(&self.namespace, job.id),
+                    latest,
+                    &paths.exchange.join("base.bundle"),
+                    &control.cancel,
+                    &control.shutdown,
+                )
+                .await?
+            }
+            None => {
+                git::export_bundle(
+                    &repository.common_dir,
+                    &job.source_sha,
+                    &git::source_export_ref(&self.namespace, job.id),
+                    &paths.exchange.join("base.bundle"),
+                    &control.cancel,
+                    &control.shutdown,
+                )
+                .await?
+            }
+        };
         Ok(interruption.map(interruption_status))
     }
 
@@ -749,6 +1054,7 @@ impl Engine {
         job: &CodeJob,
         repository: &Repository,
         exchange_dir: &Path,
+        sync_latest_sha: Option<&str>,
         control: &RunControl,
     ) -> Result<FreezeOutcome> {
         let bundle = exchange_dir.join("candidate.bundle");
@@ -878,6 +1184,29 @@ impl Engine {
                 job.source_sha
             )));
         }
+        if let Some(base_sha) = sync_latest_sha {
+            let contains_base = git::is_ancestor(
+                &repository.common_dir,
+                base_sha,
+                &candidate_sha,
+                &control.cancel,
+                &control.shutdown,
+            )
+            .await?;
+            match contains_base {
+                Some(true) => {}
+                Some(false) => {
+                    git::delete_ref(&repository.common_dir, &destination).await?;
+                    return Err(Error::invalid(format!(
+                        "synchronized candidate {candidate_sha} does not contain base {base_sha}"
+                    )));
+                }
+                None => {
+                    let _ = git::delete_ref(&repository.common_dir, &destination).await;
+                    return Ok(FreezeOutcome::Interrupted(stopped_status(control)?, None));
+                }
+            }
+        }
         if let Some(status) = interrupted_status(control) {
             return Ok(FreezeOutcome::Interrupted(status, Some(candidate_sha)));
         }
@@ -973,6 +1302,7 @@ fn implementer_brief(
     task: &Task,
     job: &CodeJob,
     configuration: &RepositoryConfiguration,
+    sync_latest_sha: Option<&str>,
 ) -> String {
     let mut brief = String::new();
     brief.push_str("# Usine CodeJob brief\n\n");
@@ -1009,6 +1339,24 @@ fn implementer_brief(
     brief.push_str("\n## Project check\n\n```sh\n");
     brief.push_str(&configuration.project_check.command);
     brief.push_str("\n```\n\n");
+    if let Some(base_sha) = sync_latest_sha {
+        brief.push_str("## Upstream synchronization\n\n");
+        brief.push_str(&format!(
+            "The base branch advanced to `{base_sha}`. Merge it into the candidate \
+             commit `{}` without rewriting the candidate history.\n\n",
+            job.source_sha
+        ));
+        brief.push_str(
+            "The upstream history is already imported in this repository. \
+             Run `git merge --no-ff ",
+        );
+        brief.push_str(base_sha);
+        brief.push_str(
+            "` and resolve every conflict. Preserve every acceptance item and every \
+             change already present in the candidate. Commit the resolved merge with a \
+             clean working tree. Do not rebase, amend, or drop candidate changes.\n\n",
+        );
+    }
     if let Some(repair) = &job.repair_feedback {
         brief.push_str("## Review feedback\n\n");
         brief.push_str(&format!(
@@ -1412,7 +1760,7 @@ fn require_commit_author(repository: &Repository) -> Result<()> {
     Ok(())
 }
 
-fn implementer_script(repository: &Repository) -> Result<String> {
+fn implementer_script(repository: &Repository, synchronize: bool) -> Result<String> {
     let author_name = repository.author_name.as_deref().ok_or_else(|| {
         Error::invalid(format!(
             "repository {} has no commit author; configure --author-name",
@@ -1451,6 +1799,7 @@ git fetch -q "$USINE_EXCHANGE/base.bundle" "$USINE_SOURCE_SHA" || exit 13
 git checkout -q "$USINE_SOURCE_SHA" || exit 14
 git config user.name {author_name}
 git config user.email {author_email}
+{sync}
 {invocation}
 status=$?
 if [ "$status" -ne 0 ]; then
@@ -1469,6 +1818,14 @@ git bundle create "$USINE_EXCHANGE/candidate.bundle" HEAD || exit 24
 "#,
         author_name = shell_quote(author_name),
         author_email = shell_quote(author_email),
+        sync = if synchronize {
+            "if [ -n \"${USINE_SYNC_BASE_SHA:-}\" ]; then\n  \
+             git fetch -q \"$USINE_EXCHANGE/base.bundle\" \"$USINE_SYNC_BASE_SHA\" || exit 15\n  \
+             git merge --no-ff --no-edit \"$USINE_SYNC_BASE_SHA\" || true\n\
+             fi\n"
+        } else {
+            ""
+        },
         invocation = invocation,
     ))
 }
@@ -1614,6 +1971,7 @@ mod tests {
                     body: "This branch is untested.".to_owned(),
                 }],
             }),
+            sync_base_sha: None,
             created_at_ms: 0,
             finished_at_ms: None,
         }
@@ -1623,7 +1981,7 @@ mod tests {
     fn repair_briefs_keep_acceptance_items_and_add_only_review_feedback() {
         let task = task();
         let job = repair_job();
-        let brief = implementer_brief(&task, &job, &configuration());
+        let brief = implementer_brief(&task, &job, &configuration(), None);
         assert!(brief.contains("- Preserve the original acceptance item"));
         assert!(brief.contains("- Keep existing behavior"));
         assert!(brief.contains("Please cover the boundary case."));
@@ -1698,6 +2056,9 @@ mod tests {
                 base_branch: "main".to_owned(),
                 merged: false,
                 merge_commit_sha: None,
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("pull request");
@@ -1751,7 +2112,7 @@ mod tests {
 
         bundle(&repository_path, &base, &exchange.join("candidate.bundle"));
         let error = match engine
-            .freeze_candidate(&job, &repository, &exchange, &RunControl::detached())
+            .freeze_candidate(&job, &repository, &exchange, None, &RunControl::detached())
             .await
         {
             Ok(_) => panic!("a candidate outside the reviewed history must be rejected"),
@@ -1769,7 +2130,7 @@ mod tests {
             &exchange.join("candidate.bundle"),
         );
         let outcome = engine
-            .freeze_candidate(&job, &repository, &exchange, &RunControl::detached())
+            .freeze_candidate(&job, &repository, &exchange, None, &RunControl::detached())
             .await
             .expect("descendant candidate");
         match outcome {

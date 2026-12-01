@@ -1,7 +1,7 @@
 use sha2::Digest;
 
 use crate::store::{
-    Campaign, CampaignStatus, CheckStatus, DeliverySettings, DeliveryTaskSnapshot,
+    Campaign, CampaignStatus, CheckStatus, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact,
     RepositorySnapshot, ReviewFact, TaskDecision, TaskStatus,
 };
 
@@ -17,6 +17,13 @@ pub enum Decision {
         task_id: i64,
         reviewed_sha: String,
         review_id: i64,
+    },
+    /// Synchronize one exact candidate with the observed base commit before
+    /// the merge can proceed.
+    StartSyncCodeJob {
+        task_id: i64,
+        expected_sha: String,
+        base_sha: String,
     },
     /// Wake the responsible orchestrator once for one `COMMENTED` review.
     StartNotifyJob {
@@ -330,7 +337,12 @@ pub fn decide(snapshot: &RepositorySnapshot) -> Decision {
             };
         };
         let decision = decide_delivery(settings, task);
-        if !snapshot.author_configured && matches!(decision, Decision::StartRepairCodeJob { .. }) {
+        if !snapshot.author_configured
+            && matches!(
+                decision,
+                Decision::StartRepairCodeJob { .. } | Decision::StartSyncCodeJob { .. }
+            )
+        {
             return Decision::Idle;
         }
         return decision;
@@ -551,22 +563,23 @@ pub(crate) fn decide_delivery(
             review_id: trigger.review_id,
         };
     }
+    // A conflicting pull request cannot become mergeable through another
+    // merge attempt. Synchronize it as soon as GitHub reports the conflict,
+    // before review waits can strand the candidate on an outdated base.
+    if pr.mergeable_state.as_deref() == Some("dirty") && is_exact_sha(&pr.base_sha) {
+        return sync_decision(snapshot, task_id, &candidate_sha, &pr.base_sha);
+    }
     if verdict.approved {
         if !selected_checks_pass(settings, snapshot, &candidate_sha) {
             return Decision::Idle;
         }
-        return if task.authorization.merge {
-            Decision::StartMergeJob {
+        if !task.authorization.merge {
+            return Decision::FinishReviewedPr {
                 task_id,
                 expected_sha: candidate_sha,
-                pr_number: pr.number,
-            }
-        } else {
-            Decision::FinishReviewedPr {
-                task_id,
-                expected_sha: candidate_sha,
-            }
-        };
+            };
+        }
+        return merge_or_sync(snapshot, task_id, &candidate_sha, pr.number, pr);
     }
 
     // A decision is bound to its exact `(sha, review_id)` and only applies to
@@ -602,11 +615,7 @@ pub(crate) fn decide_delivery(
                     return Decision::Idle;
                 }
                 if task.authorization.merge {
-                    Decision::StartMergeJob {
-                        task_id,
-                        expected_sha: candidate_sha,
-                        pr_number: pr.number,
-                    }
+                    merge_or_sync(snapshot, task_id, &candidate_sha, pr.number, pr)
                 } else {
                     Decision::FinishReviewedPr {
                         task_id,
@@ -634,6 +643,70 @@ pub(crate) fn decide_delivery(
                 }
             }
             _ => Decision::Idle,
+        },
+    }
+}
+
+/// Merge the exact head, or synchronize it first when the base moved.
+///
+/// A `behind` pull request only needs synchronization once every other merge
+/// gate is satisfied. An explicit request recorded by a rejected merge is
+/// honoured the same way, so a 405/409 from GitHub never fails the Task.
+fn merge_or_sync(
+    snapshot: &DeliveryTaskSnapshot,
+    task_id: i64,
+    candidate_sha: &str,
+    pr_number: i64,
+    pr: &PullRequestFact,
+) -> Decision {
+    if !is_exact_sha(&pr.base_sha) {
+        return Decision::StartMergeJob {
+            task_id,
+            expected_sha: candidate_sha.to_owned(),
+            pr_number,
+        };
+    }
+    let behind = pr.mergeable_state.as_deref() == Some("behind");
+    if !behind && !snapshot.sync_requested(candidate_sha, &pr.base_sha) {
+        return Decision::StartMergeJob {
+            task_id,
+            expected_sha: candidate_sha.to_owned(),
+            pr_number,
+        };
+    }
+    sync_decision(snapshot, task_id, candidate_sha, &pr.base_sha)
+}
+
+/// Choose the one synchronization step for an exact candidate/base pair.
+///
+/// The durable `(candidate_sha, base_sha)` attempt is the deduplication key:
+/// a running attempt waits, a failed attempt fails closed instead of repeating
+/// forever, and an unrelated base update later produces a new key and may sync
+/// again only if the merge is still blocked.
+fn sync_decision(
+    snapshot: &DeliveryTaskSnapshot,
+    task_id: i64,
+    candidate_sha: &str,
+    base_sha: &str,
+) -> Decision {
+    match snapshot.sync_attempt(candidate_sha, base_sha) {
+        None => Decision::StartSyncCodeJob {
+            task_id,
+            expected_sha: candidate_sha.to_owned(),
+            base_sha: base_sha.to_owned(),
+        },
+        Some(attempt) => match attempt.status {
+            crate::store::CodeJobStatus::Running
+            | crate::store::CodeJobStatus::Interrupted
+            | crate::store::CodeJobStatus::Succeeded => Decision::Idle,
+            crate::store::CodeJobStatus::Failed | crate::store::CodeJobStatus::Cancelled => {
+                Decision::FailTask {
+                    task_id,
+                    failure: attempt.failure.clone().unwrap_or_else(|| {
+                        format!("synchronizing {candidate_sha} with {base_sha} failed")
+                    }),
+                }
+            }
         },
     }
 }
@@ -894,6 +967,8 @@ mod tests {
             head_sha: head.to_owned(),
             head_ref: "usine/test-namespace/task-7".to_owned(),
             base_branch: base.to_owned(),
+            base_sha: String::new(),
+            mergeable_state: None,
             merged: false,
             merge_commit_sha: None,
         }
@@ -963,6 +1038,8 @@ mod tests {
             review_comments: Vec::new(),
             checks: vec![check(CANDIDATE, "completed", Some("success"))],
             repairs: Vec::new(),
+            sync_requests: Vec::new(),
+            syncs: Vec::new(),
             decisions: Vec::new(),
             notifications: Vec::new(),
         });
@@ -1018,6 +1095,8 @@ mod tests {
             review_comments: Vec::new(),
             checks: Vec::new(),
             repairs: Vec::new(),
+            sync_requests: Vec::new(),
+            syncs: Vec::new(),
             decisions: Vec::new(),
             notifications: Vec::new(),
         });

@@ -90,6 +90,8 @@ pub struct CodeJob {
     pub cleanup_pending: bool,
     pub repair_review_id: Option<i64>,
     pub repair_feedback: Option<RepairFeedback>,
+    /// The exact base commit whose synchronization this CodeJob repairs.
+    pub sync_base_sha: Option<String>,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
 }
@@ -131,6 +133,7 @@ pub fn start_code_job(
         task_id,
         source_sha,
         vm_namespace,
+        None,
         None,
     )?;
     transaction.commit()?;
@@ -205,12 +208,86 @@ pub fn start_repair_code_job(
         &feedback.reviewed_sha,
         vm_namespace,
         Some(&feedback),
+        None,
     )?;
     // A newer `CHANGES_REQUESTED` supersedes an outstanding COMMENTED
     // decision, so the freshly inserted repair must be executable immediately.
     transaction.execute(
         "UPDATE tasks SET status = ?1, failure = NULL WHERE id = ?2 AND status = ?3",
         params![CHECKED, task_id, AWAITING_DECISION],
+    )?;
+    transaction.commit()?;
+    Ok(Some(job))
+}
+
+/// Create the one durable sync-repair `CodeJob` for an exact candidate/base
+/// pair.
+///
+/// The insertion transaction re-evaluates the reconciler decision over current
+/// durable facts, so a stale observation cannot start a competing
+/// synchronization after the candidate or base moved. The partial unique index
+/// on `(task_id, source_sha, sync_base_sha)` is the authority for at-most-once
+/// dispatch per pair.
+pub fn start_sync_code_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    candidate_sha: &str,
+    base_sha: &str,
+    vm_namespace: &str,
+) -> Result<Option<CodeJob>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.repository_id != repository_id {
+        return Err(Error::invalid(format!(
+            "task {task_id} does not belong to repository {repository_id}"
+        )));
+    }
+    if task_in_abandoned_campaign(&transaction, task_id)? {
+        return Ok(None);
+    }
+    let snapshot = load_delivery_task(&transaction, task)?;
+    let settings = snapshot.task.delivery.clone().ok_or_else(|| {
+        Error::invalid(format!(
+            "task {task_id} has no bound GitHub delivery settings"
+        ))
+    })?;
+    let decision = crate::reconcile::decide_delivery(&settings, &snapshot);
+    let requested = match &decision {
+        crate::reconcile::Decision::StartSyncCodeJob {
+            task_id: decision_task,
+            expected_sha: decision_sha,
+            base_sha: decision_base,
+        } => {
+            *decision_task == task_id && decision_sha == candidate_sha && decision_base == base_sha
+        }
+        _ => false,
+    };
+    if !requested {
+        return Ok(None);
+    }
+    let already_attempted: i64 = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM code_jobs \
+         WHERE task_id = ?1 AND source_sha = ?2 AND sync_base_sha = ?3)",
+        params![task_id, candidate_sha, base_sha],
+        |row| row.get(0),
+    )?;
+    if already_attempted != 0 {
+        return Ok(None);
+    }
+    let job = insert_code_job(
+        &transaction,
+        repository_id,
+        task_id,
+        candidate_sha,
+        vm_namespace,
+        None,
+        Some(base_sha),
+    )?;
+    transaction.execute(
+        "DELETE FROM delivery_sync_requests \
+         WHERE task_id = ?1 AND candidate_sha = ?2 AND base_sha = ?3",
+        params![task_id, candidate_sha, base_sha],
     )?;
     transaction.commit()?;
     Ok(Some(job))
@@ -223,6 +300,7 @@ fn insert_code_job(
     source_sha: &str,
     vm_namespace: &str,
     repair: Option<&RepairFeedback>,
+    sync_base_sha: Option<&str>,
 ) -> Result<CodeJob> {
     let created_at_ms = now_ms()?;
     let repair_review_id = repair.map(|feedback| feedback.review_id);
@@ -230,8 +308,8 @@ fn insert_code_job(
     if let Err(error) = connection.execute(
         "INSERT INTO code_jobs \
              (repository_id, task_id, status, source_sha, implementer_vm, verifier_vm, \
-              checks, repair_review_id, repair_feedback, created_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, '', '', '[]', ?5, ?6, ?7)",
+              checks, repair_review_id, repair_feedback, sync_base_sha, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, '', '', '[]', ?5, ?6, ?7, ?8)",
         params![
             repository_id,
             task_id,
@@ -239,10 +317,15 @@ fn insert_code_job(
             source_sha,
             repair_review_id,
             repair_feedback,
+            sync_base_sha,
             created_at_ms
         ],
     ) {
-        return Err(map_code_job_error(error, repository_id, repair.is_some()));
+        return Err(map_code_job_error(
+            error,
+            repository_id,
+            repair.is_some() || sync_base_sha.is_some(),
+        ));
     }
     let job_id = connection.last_insert_rowid();
     let implementer_vm = format!("{vm_namespace}-{job_id}-implementer");
@@ -393,13 +476,23 @@ pub fn finish_code_job(
             ],
         )?;
     }
-    if job.repair_review_id.is_some() && task.status == TaskStatus::Checked {
+    if (job.repair_review_id.is_some() || job.sync_base_sha.is_some())
+        && task.status == TaskStatus::Checked
+    {
+        let sync = job.sync_base_sha.is_some();
         let repair_failure = match status {
-            CodeJobStatus::Failed => Some(failure.unwrap_or("repair CodeJob failed")),
-            CodeJobStatus::Interrupted => Some(
+            CodeJobStatus::Failed => Some(failure.unwrap_or(if sync {
+                "sync CodeJob failed"
+            } else {
+                "repair CodeJob failed"
+            })),
+            CodeJobStatus::Interrupted => Some(if sync {
+                "sync CodeJob was interrupted before its candidate was verified; \
+                 the task is failed rather than publishing an unverified commit"
+            } else {
                 "repair CodeJob was interrupted before its candidate was verified; \
-                 the task is failed rather than publishing an unverified commit",
-            ),
+                 the task is failed rather than publishing an unverified commit"
+            }),
             _ => None,
         };
         if let Some(repair_failure) = repair_failure {
@@ -453,10 +546,26 @@ pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<
             INTERRUPTED
         ],
     )?;
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, candidate_sha = (\
+             SELECT source_sha FROM code_jobs c WHERE c.task_id = tasks.id \
+             AND c.sync_base_sha IS NOT NULL ORDER BY c.id DESC LIMIT 1\
+         ), failure = ?2, delivery_pending = 0 \
+         WHERE status = ?3 AND id IN (\
+             SELECT task_id FROM code_jobs \
+             WHERE status = ?4 AND sync_base_sha IS NOT NULL)",
+        params![
+            FAILED,
+            "sync CodeJob was interrupted before its candidate was verified; \
+             the task is failed rather than publishing an unverified commit",
+            CHECKED,
+            INTERRUPTED
+        ],
+    )?;
     let mut statement = transaction.prepare(
         "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                 implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+                repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
          FROM code_jobs WHERE cleanup_pending = 1 ORDER BY id",
     )?;
     let jobs = statement
@@ -500,7 +609,7 @@ pub fn latest_code_job_for_task(connection: &Connection, task_id: i64) -> Result
         .query_row(
             "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                     implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                    repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+                    repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
              FROM code_jobs WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
             [task_id],
             stored_code_job_row,
@@ -515,7 +624,7 @@ pub fn get_code_job(connection: &Connection, id: i64) -> Result<CodeJob> {
         .query_row(
             "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                     implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                    repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+                    repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
              FROM code_jobs WHERE id = ?1",
             [id],
             stored_code_job_row,
@@ -532,7 +641,7 @@ pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<V
             let mut statement = connection.prepare(
                 "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                         implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                        repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+                        repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
                  FROM code_jobs WHERE task_id = ?1 ORDER BY id",
             )?;
             let rows = statement.query_map([task_id], stored_code_job_row)?;
@@ -544,7 +653,7 @@ pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<V
             let mut statement = connection.prepare(
                 "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                         implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                        repair_review_id, repair_feedback, created_at_ms, finished_at_ms \
+                        repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
                  FROM code_jobs ORDER BY id",
             )?;
             let rows = statement.query_map([], stored_code_job_row)?;
@@ -570,6 +679,7 @@ struct StoredCodeJob {
     cleanup_pending: bool,
     repair_review_id: Option<i64>,
     repair_feedback: Option<String>,
+    sync_base_sha: Option<String>,
     created_at_ms: i64,
     finished_at_ms: Option<i64>,
 }
@@ -593,6 +703,7 @@ impl StoredCodeJob {
                 .repair_feedback
                 .map(|feedback| serde_json::from_str(&feedback))
                 .transpose()?,
+            sync_base_sha: self.sync_base_sha,
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at_ms,
         })
@@ -614,8 +725,9 @@ fn stored_code_job_row(row: &Row<'_>) -> rusqlite::Result<StoredCodeJob> {
         cleanup_pending: row.get(10)?,
         repair_review_id: row.get(11)?,
         repair_feedback: row.get(12)?,
-        created_at_ms: row.get(13)?,
-        finished_at_ms: row.get(14)?,
+        sync_base_sha: row.get(13)?,
+        created_at_ms: row.get(14)?,
+        finished_at_ms: row.get(15)?,
     })
 }
 

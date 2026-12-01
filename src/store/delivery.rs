@@ -56,6 +56,10 @@ pub struct PullRequestFact {
     pub head_sha: String,
     pub head_ref: String,
     pub base_branch: String,
+    /// Commit the base branch had advanced to when this fact was observed.
+    pub base_sha: String,
+    /// GitHub's mergeability verdict for this exact head and base.
+    pub mergeable_state: Option<String>,
     pub merged: bool,
     /// Commit GitHub placed on the base branch when the pull request merged.
     pub merge_commit_sha: Option<String>,
@@ -157,6 +161,43 @@ pub fn dispatch_delivery_job(connection: &mut Connection, job_id: i64) -> Result
     let job = get_delivery_job(&transaction, job_id)?;
     transaction.commit()?;
     Ok(job)
+}
+
+/// Record that a blocked merge needs synchronization of one exact pair.
+///
+/// A repeated rejection of the same `(candidate_sha, base_sha)` request stays
+/// one row, so a merge that GitHub keeps rejecting cannot start a new
+/// synchronization on every poll.
+pub fn record_sync_request(
+    connection: &mut Connection,
+    task_id: i64,
+    candidate_sha: &str,
+    base_sha: &str,
+) -> Result<()> {
+    let created_at_ms = now_ms()?;
+    connection.execute(
+        "INSERT OR IGNORE INTO delivery_sync_requests \
+             (task_id, candidate_sha, base_sha, created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![task_id, candidate_sha, base_sha, created_at_ms],
+    )?;
+    Ok(())
+}
+
+/// Whether this exact candidate/base pair already has a synchronization.
+pub fn sync_attempt_exists(
+    connection: &Connection,
+    task_id: i64,
+    candidate_sha: &str,
+    base_sha: &str,
+) -> Result<bool> {
+    let exists: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM code_jobs \
+         WHERE task_id = ?1 AND source_sha = ?2 AND sync_base_sha = ?3)",
+        params![task_id, candidate_sha, base_sha],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
 }
 
 /// Clear every dispatched flag for a Task once its merge outcome is verified.
@@ -493,9 +534,9 @@ pub(crate) fn record_pull_request_in(
 ) -> Result<()> {
     connection.execute(
         "INSERT INTO pull_requests \
-             (task_id, number, url, state, head_sha, head_ref, base_branch, merged, \
-              merge_commit_sha) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             (task_id, number, url, state, head_sha, head_ref, base_branch, base_sha, \
+              mergeable_state, merged, merge_commit_sha) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
          ON CONFLICT(task_id) DO UPDATE SET \
              number = excluded.number, \
              url = excluded.url, \
@@ -503,6 +544,8 @@ pub(crate) fn record_pull_request_in(
              head_sha = excluded.head_sha, \
              head_ref = excluded.head_ref, \
              base_branch = excluded.base_branch, \
+             base_sha = excluded.base_sha, \
+             mergeable_state = excluded.mergeable_state, \
              merged = excluded.merged, \
              merge_commit_sha = excluded.merge_commit_sha",
         params![
@@ -513,6 +556,8 @@ pub(crate) fn record_pull_request_in(
             pr.head_sha,
             pr.head_ref,
             pr.base_branch,
+            pr.base_sha,
+            pr.mergeable_state,
             i64::from(pr.merged),
             pr.merge_commit_sha
         ],
@@ -971,6 +1016,9 @@ mod tests {
                 base_branch: "main".to_owned(),
                 merged: false,
                 merge_commit_sha: None,
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("diverged pull request");
