@@ -241,10 +241,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS campaign_notify_jobs_one_running
 CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_running_per_repository
     ON code_jobs(repository_id) WHERE status = 'running';
 
-CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_sync_per_base
-    ON code_jobs(task_id, source_sha, sync_base_sha)
-    WHERE sync_base_sha IS NOT NULL;
-
 CREATE UNIQUE INDEX IF NOT EXISTS delivery_jobs_one_running_per_repository
     ON delivery_jobs(repository_id) WHERE status = 'running';
 
@@ -477,9 +473,10 @@ fn migrate_to_v7(connection: &Connection, path: &Path) -> Result<()> {
     connection
         .execute_batch(
             "DROP TABLE IF EXISTS delivery_sync_requests; \
-             CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_sync_per_base \
+             DROP INDEX IF EXISTS code_jobs_one_sync_per_base; \
+             CREATE UNIQUE INDEX code_jobs_one_sync_per_base \
                  ON code_jobs(task_id, source_sha, sync_base_sha) \
-                 WHERE sync_base_sha IS NOT NULL;",
+                 WHERE sync_base_sha IS NOT NULL AND status = 'running';",
         )
         .map_err(|error| {
             Error::internal(format!(
@@ -1291,6 +1288,47 @@ mod tests {
             )
             .expect("check suite identity");
         assert_eq!(check_suite_id, 44);
+    }
+
+    #[test]
+    fn migrates_a_populated_version_three_code_job_table_before_indexing_sync_columns() {
+        let temporary = TempDir::new().expect("temp");
+        let state = temporary.path();
+        let old = Connection::open(state.join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(super::SCHEMA)
+            .expect("current table shapes");
+        old.execute_batch(
+            "ALTER TABLE code_jobs DROP COLUMN sync_base_sha;
+             INSERT INTO repositories (id, common_dir) VALUES (1, '/tmp/legacy-repository');
+             INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
+             VALUES (1, 1, '0123456789abcdef0123456789abcdef01234567', '[]', 'checked');
+             INSERT INTO code_jobs
+                 (id, repository_id, task_id, status, source_sha, implementer_vm,
+                  verifier_vm, checks, created_at_ms)
+             VALUES (1, 1, 1, 'succeeded',
+                 '0123456789abcdef0123456789abcdef01234567', 'implementer', 'verifier',
+                 '[]', 1);
+             PRAGMA user_version = 3;",
+        )
+        .expect("version three shape with a retained CodeJob");
+        drop(old);
+
+        let connection = open(state).expect("migrated database");
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version");
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(has_column(&connection, "code_jobs", "sync_base_sha"));
+        let retained: i64 = connection
+            .query_row("SELECT COUNT(*) FROM code_jobs WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .expect("retained CodeJob");
+        assert_eq!(retained, 1);
+        assert!(
+            has_index(&connection, "code_jobs_one_sync_per_base"),
+            "the sync index belongs after the additive column migration"
+        );
     }
 
     #[test]
