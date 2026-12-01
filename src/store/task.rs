@@ -136,7 +136,9 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
         let configured: i64 = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM repositories \
              WHERE id = ?1 AND image IS NOT NULL \
-               AND max_duration_seconds IS NOT NULL AND project_check IS NOT NULL)",
+               AND max_duration_seconds IS NOT NULL AND project_check IS NOT NULL \
+               AND author_name IS NOT NULL AND trim(author_name) <> '' \
+               AND author_email IS NOT NULL AND trim(author_email) <> '')",
             [repository_id],
             |row| row.get(0),
         )?;

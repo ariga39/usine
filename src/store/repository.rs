@@ -8,7 +8,10 @@ use super::*;
 const DEFAULT_PROJECT_CHECK_TIMEOUT_MS: u64 = 900_000;
 const DEFAULT_MAX_DURATION_SECONDS: u64 = 3600;
 
-/// How GitHub should integrate one verified pull request.
+/// Configured integration method for a verified pull request.
+///
+/// Wave 1 stores and returns this setting only; applying it to GitHub belongs
+/// to the later merge/ancestry work so release semantics stay unchanged here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeMethod {

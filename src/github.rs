@@ -273,12 +273,11 @@ impl GitHubClient {
         name: &str,
         number: i64,
         expected_sha: &str,
-        merge_method: &str,
     ) -> Result<()> {
         let url = self.repository_url(owner, name, &format!("/pulls/{number}/merge"));
         let body = serde_json::json!({
             "sha": expected_sha,
-            "merge_method": merge_method,
+            "merge_method": "merge",
         });
         let response = self
             .http

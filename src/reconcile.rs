@@ -1147,6 +1147,24 @@ mod tests {
     }
 
     #[test]
+    fn missing_readiness_keeps_repair_queued_until_configuration_arrives() {
+        let mut snapshot = approved_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery.reviews = vec![review(1, CANDIDATE, "CHANGES_REQUESTED", "compte-rendu")];
+        snapshot.configured = false;
+        assert_eq!(decide(&snapshot), Decision::Idle);
+        snapshot.configured = true;
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartRepairCodeJob {
+                task_id: 7,
+                reviewed_sha: CANDIDATE.to_owned(),
+                review_id: 1,
+            }
+        );
+    }
+
+    #[test]
     fn dismissed_later_approval_still_requests_repair() {
         let mut snapshot = approved_snapshot();
         let delivery = snapshot.delivery_task.as_mut().expect("task");
