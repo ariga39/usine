@@ -919,23 +919,26 @@ impl Engine {
         let checks = match checks {
             Ok(checks) => checks,
             Err(error) => {
-                return Ok(
-                    Completion::failed(join_failure(failure, format!("{error}")))
-                        .with_candidate(Some(candidate_sha)),
-                );
+                let mut failure = join_failure(failure, format!("{error}"));
+                append_vm_diagnostics(&mut failure, "verification", &run);
+                return Ok(Completion::failed(failure).with_candidate(Some(candidate_sha)));
             }
         };
         let check_failure = check_failure(&checks);
         let evidence_failure = evidence_failure(acceptance_checks, &checks);
         let worker_failed = run.timed_out || !run.success;
         if worker_failed {
-            let summary = if run.timed_out {
+            let named_check = !run.timed_out && check_failure.is_some();
+            let mut summary = if run.timed_out {
                 worker_failure("verification", &run)
             } else {
                 check_failure
                     .clone()
                     .unwrap_or_else(|| worker_failure("verification", &run))
             };
+            if named_check {
+                append_vm_diagnostics(&mut summary, "verification", &run);
+            }
             failure = Some(join_failure(failure, summary));
         }
         let passed = failure.is_none()
@@ -951,7 +954,10 @@ impl Engine {
         };
         let failure = match failure {
             Some(failure) => Some(failure),
-            None => check_failure.or(evidence_failure),
+            None => check_failure.or(evidence_failure).map(|mut failure| {
+                append_vm_diagnostics(&mut failure, "verification", &run);
+                failure
+            }),
         };
         Ok(Completion {
             status,
@@ -1163,10 +1169,12 @@ impl Engine {
             failure = Some(format!("{error}"));
             cleanup_pending = true;
         } else if run.timed_out {
-            failure = Some(format!(
+            let mut timed_out = format!(
                 "implementer VM exceeded {} seconds",
                 configuration.max_duration_seconds
-            ));
+            );
+            append_vm_diagnostics(&mut timed_out, "implementer", &run);
+            failure = Some(timed_out);
         } else if !run.success {
             failure = Some(worker_failure("implementer", &run));
         } else {
@@ -1877,9 +1885,11 @@ fn check_failure(checks: &[CheckEvidence]) -> Option<String> {
 
 fn worker_failure(phase: &str, run: &sandbox::SandboxRun) -> String {
     if run.timed_out {
-        return format!("{phase} VM exceeded its maximum duration");
+        let mut failure = format!("{phase} VM exceeded its maximum duration");
+        append_vm_diagnostics(&mut failure, phase, run);
+        return failure;
     }
-    if run.stderr.is_empty() {
+    let mut failure = if run.stderr.is_empty() {
         format!(
             "{phase} VM failed with exit code {}",
             run.exit_code
@@ -1888,6 +1898,23 @@ fn worker_failure(phase: &str, run: &sandbox::SandboxRun) -> String {
         )
     } else {
         format!("{phase} VM failed: {}", run.stderr)
+    };
+    if !run.stdout.is_empty() {
+        failure.push_str(&format!("; {phase} VM stdout: {}", run.stdout));
+    }
+    failure
+}
+
+/// Append the bounded VM streams to a primary failure cause.
+///
+/// Call this only when the cause does not already contain them, so a named
+/// check remains first and no stream is reported twice.
+fn append_vm_diagnostics(failure: &mut String, phase: &str, run: &sandbox::SandboxRun) {
+    if !run.stdout.is_empty() {
+        failure.push_str(&format!("; {phase} VM stdout: {}", run.stdout));
+    }
+    if !run.stderr.is_empty() {
+        failure.push_str(&format!("; {phase} VM stderr: {}", run.stderr));
     }
 }
 
