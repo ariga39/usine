@@ -1091,7 +1091,7 @@ pub fn abandon_campaign(connection: &mut Connection, campaign_id: i64) -> Result
            AND (status IN (?3, ?4) OR (status = ?5 AND delivery_pending = 1)) \
            AND NOT EXISTS (SELECT 1 FROM delivery_jobs dj \
                            WHERE dj.task_id = tasks.id AND dj.kind = ?6 \
-                             AND dj.dispatched = 1 AND dj.status IN (?7, ?8))",
+                             AND dj.dispatched = 1 AND dj.status IN (?7, ?8, ?9))",
         params![
             CANCELLED,
             campaign_id,
@@ -1100,24 +1100,26 @@ pub fn abandon_campaign(connection: &mut Connection, campaign_id: i64) -> Result
             CHECKED,
             MERGE,
             RUNNING,
-            INTERRUPTED
+            INTERRUPTED,
+            SUCCEEDED
         ],
     )?;
     transaction.execute(
         "UPDATE tasks SET candidate_sha = (\
              SELECT expected_sha FROM delivery_jobs dj \
              WHERE dj.task_id = tasks.id AND dj.kind = ?2 AND dj.dispatched = 1 \
-               AND dj.status IN (?3, ?4) ORDER BY dj.id DESC LIMIT 1) \
+               AND dj.status IN (?3, ?4, ?5) ORDER BY dj.id DESC LIMIT 1) \
          WHERE id IN (SELECT task_id FROM campaign_tasks \
                       WHERE campaign_id = ?1 AND task_id IS NOT NULL) \
            AND EXISTS (SELECT 1 FROM delivery_jobs dj \
                        WHERE dj.task_id = tasks.id AND dj.kind = ?2 \
-                         AND dj.dispatched = 1 AND dj.status IN (?3, ?4))",
+                         AND dj.dispatched = 1 AND dj.status IN (?3, ?4, ?5))",
         params![
             campaign_id,
             DeliveryJobKind::Merge.as_str(),
             RUNNING,
-            INTERRUPTED
+            INTERRUPTED,
+            SUCCEEDED
         ],
     )?;
     let campaign = load_campaign(&transaction, campaign_id)?;
@@ -3283,6 +3285,117 @@ mod tests {
                 .expect("merge observation")
                 .status,
             TaskStatus::Merged
+        );
+    }
+
+    #[test]
+    fn abandonment_preserves_a_succeeded_merge_awaiting_task_settlement() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository = register_repository(
+            &mut connection,
+            "/tmp/usine-campaign-abandon-succeeded-merge",
+        )
+        .expect("repo");
+        set_delivery_settings(
+            &mut connection,
+            repository.id,
+            &DeliverySettings {
+                owner: "acme".to_owned(),
+                name: "widgets".to_owned(),
+                base_branch: "main".to_owned(),
+                trusted_reviewers: vec!["compte-rendu".to_owned()],
+                checks: Vec::new(),
+                wake_command: None,
+                merge_method: Default::default(),
+            },
+        )
+        .expect("delivery settings");
+
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![proposal("succeeded", repository.id, Vec::new())],
+            ),
+        )
+        .expect("campaign");
+        let task = release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release")
+            .expect("released task");
+        let job = start_code_job(&mut connection, repository.id, task.id, SHA, "namespace")
+            .expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("verification");
+        let branch = get_task(&connection, task.id)
+            .expect("task")
+            .branch
+            .expect("branch");
+        record_published_pull_request(
+            &mut connection,
+            task.id,
+            CANDIDATE,
+            &PullRequestFact {
+                number: 2,
+                url: "https://github.com/acme/widgets/pull/2".to_owned(),
+                state: "open".to_owned(),
+                head_sha: CANDIDATE.to_owned(),
+                head_ref: branch,
+                base_branch: "main".to_owned(),
+                merged: false,
+                merge_commit_sha: None,
+            },
+        )
+        .expect("publication");
+        let merge = start_delivery_job(
+            &mut connection,
+            repository.id,
+            task.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(2),
+        )
+        .expect("merge job");
+        dispatch_delivery_job(&mut connection, merge.id).expect("merge dispatched");
+        finish_delivery_job(&mut connection, merge.id, CodeJobStatus::Succeeded, None)
+            .expect("merge response recorded");
+        connection
+            .execute(
+                "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+                rusqlite::params![STALE, task.id],
+            )
+            .expect("newer candidate");
+
+        abandon_campaign(&mut connection, campaign.id).expect("abandonment");
+
+        let task = get_task(&connection, task.id).expect("task");
+        assert_eq!(
+            task.status,
+            TaskStatus::Checked,
+            "a persisted successful merge remains observable after abandonment"
+        );
+        assert!(task.delivery_pending);
+        assert_eq!(
+            task.candidate_sha.as_deref(),
+            Some(CANDIDATE),
+            "abandonment restores the dispatched merge candidate"
+        );
+        let merge = get_delivery_job(&connection, merge.id).expect("merge job");
+        assert_eq!(merge.status, CodeJobStatus::Succeeded);
+        assert!(
+            merge.dispatched,
+            "the successful response stays dispatched until its Task settles"
+        );
+        assert!(
+            super::delivery_merge_dispatched(&connection, task.id).expect("merge dispatch fact")
         );
     }
 

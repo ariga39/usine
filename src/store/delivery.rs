@@ -229,6 +229,30 @@ fn merge_job_is_current_for(
     Ok(newer == 0)
 }
 
+/// The expected head of the newest merge dispatch that has not settled its Task.
+pub fn dispatched_merge_expected_sha(
+    connection: &Connection,
+    task_id: i64,
+) -> Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT expected_sha FROM delivery_jobs \
+             WHERE task_id = ?1 AND kind = ?2 AND dispatched = 1 \
+               AND status IN (?3, ?4, ?5) \
+             ORDER BY id DESC LIMIT 1",
+            params![
+                task_id,
+                DeliveryJobKind::Merge.as_str(),
+                CodeJobStatus::Running.as_str(),
+                INTERRUPTED,
+                CodeJobStatus::Succeeded.as_str()
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Error::from)
+}
+
 /// Dispatched merge jobs that still need their GitHub outcome observed.
 ///
 /// Only the newest merge job for each Task can speak for its current delivery
