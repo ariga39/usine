@@ -296,8 +296,9 @@ impl GitHubClient {
 
     /// Merge one pull request with the configured integration method.
     ///
-    /// Returns the commit GitHub placed on the base branch when the response
-    /// carries it. A missing SHA never turns a successful merge into a failure.
+    /// Returns the commit GitHub placed on the base branch. A success response
+    /// without a readable SHA is ambiguous and must be resolved by observation,
+    /// never treated as integrated evidence.
     pub async fn merge_pull_request(
         &self,
         owner: &str,
@@ -305,7 +306,7 @@ impl GitHubClient {
         number: i64,
         expected_sha: &str,
         merge_method: crate::store::MergeMethod,
-    ) -> Result<Option<String>> {
+    ) -> Result<String> {
         let url = self.repository_url(owner, name, &format!("/pulls/{number}/merge"));
         let body = serde_json::json!({
             "sha": expected_sha,
@@ -326,8 +327,13 @@ impl GitHubClient {
             let bytes = response.bytes().await.unwrap_or_default();
             let sha = serde_json::from_slice::<MergeResponseJson>(&bytes)
                 .ok()
-                .and_then(|response| response.sha);
-            return Ok(sha);
+                .and_then(|response| response.sha)
+                .filter(|sha| !sha.is_empty());
+            return sha.ok_or_else(|| {
+                Error::ambiguous(format!(
+                    "GitHub merged pull request #{number} without a readable integrated commit"
+                ))
+            });
         }
         if status.is_server_error() {
             let error = self.status_error(response).await;
