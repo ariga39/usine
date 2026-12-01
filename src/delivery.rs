@@ -878,23 +878,13 @@ impl DeliveryRuntime {
     }
 
     /// Record a merge observation that cannot complete the current Task.
-    ///
-    /// A successful response is already terminal evidence for its own job, so
-    /// only the Task and its dispatch need to fail closed.
     fn settle_merge_observation_failure(
         &self,
         job: &crate::store::DeliveryJob,
         failure: &str,
     ) -> Result<()> {
-        if job.status == CodeJobStatus::Succeeded {
-            self.engine.with(|connection| {
-                store::fail_delivery_task(connection, job.task_id, failure)?;
-                store::clear_task_dispatches(connection, job.task_id)
-            })
-        } else {
-            self.engine
-                .with(|connection| store::settle_merge_failure(connection, job.id, failure))
-        }
+        self.engine
+            .with(|connection| store::settle_merge_failure(connection, job.id, failure))
     }
 
     /// Poll every Task with an observed open pull request.
@@ -4151,6 +4141,78 @@ mod tests {
             fixture.merges.lock().expect("merges").is_empty(),
             "recovering a successful response must not issue another merge"
         );
+    }
+
+    #[tokio::test]
+    async fn a_definitive_closure_still_settles_a_successful_merge_response() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        let job = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::start_delivery_job(
+                    connection,
+                    task.repository_id,
+                    task.id,
+                    crate::store::DeliveryJobKind::Merge,
+                    &fixture.candidate,
+                    Some(1),
+                )
+            })
+            .expect("merge job");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| store::dispatch_delivery_job(connection, job.id))
+            .expect("dispatch");
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::finish_delivery_job(connection, job.id, CodeJobStatus::Succeeded, None)
+            })
+            .expect("successful response");
+        {
+            let mut pulls = fixture.remote.lock().expect("pulls");
+            pulls[0]["state"] = json!("closed");
+            pulls[0]["merged"] = json!(false);
+        }
+
+        fixture
+            .runtime
+            .recover_interrupted_jobs()
+            .await
+            .expect("recover closure");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(!task.delivery_pending);
+        assert!(
+            !fixture
+                .runtime
+                .engine
+                .with(|connection| {
+                    store::delivery_merge_dispatched(connection, fixture.task_id)
+                })
+                .expect("dispatch")
+        );
+        assert!(fixture.merges.lock().expect("merges").is_empty());
     }
 
     #[tokio::test]
