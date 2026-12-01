@@ -15,6 +15,9 @@ pub enum Error {
     Ambiguous(String),
     #[error("{0}")]
     Unavailable(String),
+    /// A transport or remote-service failure that a later attempt can retry.
+    #[error("{0}")]
+    Transient(String),
     #[error("{0}")]
     Internal(String),
     #[error(transparent)]
@@ -52,8 +55,17 @@ impl Error {
         Self::Unavailable(message.into())
     }
 
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self::Transient(message.into())
+    }
+
     pub fn internal(message: impl fmt::Display) -> Self {
         Self::Internal(message.to_string())
+    }
+
+    /// Whether a later attempt can succeed without changing the request.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient(_) | Self::Http(_))
     }
 
     /// Stable machine-readable classification used in JSON error bodies.
@@ -65,6 +77,7 @@ impl Error {
             Self::Busy(_) => "busy",
             Self::Ambiguous(_) => "ambiguous",
             Self::Unavailable(_) => "unavailable",
+            Self::Transient(_) => "transient",
             Self::Internal(_) | Self::Io(_) | Self::Database(_) | Self::Json(_) | Self::Http(_) => {
                 "internal"
             }

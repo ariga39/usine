@@ -602,11 +602,42 @@ pub async fn push_candidate(
         Err(Error::conflict(format!(
             "non-fast-forward push to {remote_url} branch {branch} was rejected: {message}"
         )))
+    } else if transient_push_failure(&message) {
+        Err(Error::transient(format!(
+            "cannot push to {remote_url} branch {branch}: {message}"
+        )))
     } else {
         Err(Error::internal(format!(
             "cannot push to {remote_url} branch {branch}: {message}"
         )))
     }
+}
+
+/// Recognise Git transport diagnostics that can succeed on a later push.
+fn transient_push_failure(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "timed out",
+        "timeout",
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "failed to connect",
+        "connection reset",
+        "connection closed",
+        "connection aborted",
+        "network is unreachable",
+        "no route to host",
+        "remote end hung up",
+        "unexpected disconnect",
+        "rpc failed",
+        "early eof",
+        "broken pipe",
+        "service unavailable",
+        "returned error: 5",
+        "returned error: 429",
+    ]
+    .iter()
+    .any(|diagnostic| message.contains(diagnostic))
 }
 
 /// Read the subject line of one commit without changing repository state.
@@ -748,7 +779,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
-    use super::{fetch_branch, push_candidate, rev_parse};
+    use super::{fetch_branch, push_candidate, rev_parse, transient_push_failure};
 
     fn git(path: &Path, arguments: &[&str]) -> String {
         let output = Command::new("git")
@@ -783,6 +814,27 @@ mod tests {
             ],
         );
         git(path, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn push_transport_diagnostics_are_retryable_but_local_rejections_are_not() {
+        for message in [
+            "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com",
+            "fatal: unable to access 'https://github.com/o/r.git/': Failed to connect to github.com port 443: Connection timed out",
+            "error: RPC failed; curl 56 HTTP/2 stream 5 was reset",
+            "fatal: the remote end hung up unexpectedly",
+            "remote: Service unavailable",
+            "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 503",
+        ] {
+            assert!(transient_push_failure(message), "{message}");
+        }
+        for message in [
+            "fatal: Authentication failed for 'https://github.com/o/r.git/'",
+            "fatal: repository 'https://github.com/o/r.git/' not found",
+            "error: failed to push some refs",
+        ] {
+            assert!(!transient_push_failure(message), "{message}");
+        }
     }
 
     #[tokio::test]

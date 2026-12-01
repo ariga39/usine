@@ -132,7 +132,17 @@ impl DeliveryRuntime {
                 Ok(())
             }
             Err(error) => {
-                let (status, record_failure) = stop_status(control);
+                let retry = error.is_transient()
+                    && !control.cancel.is_cancelled()
+                    && !control.shutdown.is_cancelled();
+                let (status, record_failure) = if retry {
+                    // The attempt failed without a permanent refusal. Keep the
+                    // Task checked and delivery-pending so reconciliation can
+                    // push the same branch and reuse its pull request again.
+                    (CodeJobStatus::Failed, true)
+                } else {
+                    stop_status(control)
+                };
                 self.engine.with(|connection| {
                     store::finish_delivery_job(
                         connection,
@@ -143,7 +153,7 @@ impl DeliveryRuntime {
                             .as_deref(),
                     )
                 })?;
-                if status == CodeJobStatus::Failed {
+                if status == CodeJobStatus::Failed && !retry {
                     self.engine.with(|connection| {
                         store::fail_delivery_task(connection, task_id, &truncate(error.to_string()))
                     })?;
@@ -1735,6 +1745,7 @@ mod tests {
         comments: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
         fail_reviews: Arc<AtomicBool>,
+        pull_search_failures: Arc<AtomicUsize>,
         merge_5xx: Arc<AtomicBool>,
         merge_5xx_after_success: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
@@ -1751,12 +1762,27 @@ mod tests {
         merge_moves_head_to: Arc<Mutex<Option<String>>>,
     }
 
-    async fn list_pulls(State(state): State<FakeGitHub>) -> Json<Value> {
+    async fn list_pulls(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
+        if state
+            .pull_search_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "message": "pull requests unavailable" })),
+            );
+        }
         if state.hold_pull_search.load(Ordering::SeqCst) {
             state.pull_search_started.notify_one();
             state.pull_search_release.notified().await;
         }
-        Json(Value::Array(state.pulls.lock().expect("pulls").clone()))
+        (
+            StatusCode::OK,
+            Json(Value::Array(state.pulls.lock().expect("pulls").clone())),
+        )
     }
 
     async fn list_reviews(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
@@ -1959,6 +1985,7 @@ mod tests {
         comments: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
         fail_reviews: Arc<AtomicBool>,
+        pull_search_failures: Arc<AtomicUsize>,
         merge_5xx: Arc<AtomicBool>,
         merge_5xx_after_success: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
@@ -2078,6 +2105,7 @@ mod tests {
                 comments: Arc::new(Mutex::new(Vec::new())),
                 checks: Arc::new(Mutex::new(Vec::new())),
                 fail_reviews: Arc::new(AtomicBool::new(false)),
+                pull_search_failures: Arc::new(AtomicUsize::new(0)),
                 merge_5xx: Arc::new(AtomicBool::new(false)),
                 merge_5xx_after_success: Arc::new(AtomicBool::new(false)),
                 creates: Arc::new(AtomicUsize::new(0)),
@@ -2126,6 +2154,7 @@ mod tests {
                 comments: fake.comments,
                 checks: fake.checks,
                 fail_reviews: fake.fail_reviews,
+                pull_search_failures: fake.pull_search_failures,
                 merge_5xx: fake.merge_5xx,
                 merge_5xx_after_success: fake.merge_5xx_after_success,
                 creates: fake.creates,
@@ -2471,6 +2500,166 @@ mod tests {
             ),
             fixture.candidate
         );
+    }
+
+    #[tokio::test]
+    async fn a_transient_pull_lookup_after_push_retries_the_same_branch_and_pull_request() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("initial publish");
+        let branch = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task")
+            .branch
+            .expect("branch");
+
+        std::fs::write(fixture.repository_path.join("README.md"), "retried\n")
+            .expect("retried file");
+        git(&fixture.repository_path, &["add", "."]);
+        git(
+            &fixture.repository_path,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "retried repair",
+            ],
+        );
+        let repaired = git(&fixture.repository_path, &["rev-parse", "HEAD"]);
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                connection.execute(
+                    "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+                    rusqlite::params![repaired, fixture.task_id],
+                )?;
+                Ok(())
+            })
+            .expect("verified repair candidate");
+
+        fixture.pull_search_failures.store(1, Ordering::SeqCst);
+        let error = fixture
+            .runtime
+            .publish(fixture.task_id, &repaired, &control)
+            .await
+            .expect_err("the pull lookup is transiently unavailable");
+        assert!(error.is_transient(), "{error}");
+        assert_eq!(
+            git(
+                &fixture.remote_path,
+                &["rev-parse", &format!("refs/heads/{branch}")]
+            ),
+            repaired,
+            "the failed attempt still pushed the exact candidate"
+        );
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+        assert_eq!(
+            task.published_sha.as_deref(),
+            Some(fixture.candidate.as_str()),
+            "a transient lookup must not record or fail an incomplete publication"
+        );
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartPublishJob {
+                task_id: fixture.task_id,
+                expected_sha: repaired.clone(),
+            },
+            "reconciliation must retry the unrecorded publication"
+        );
+
+        fixture
+            .runtime
+            .publish(fixture.task_id, &repaired, &control)
+            .await
+            .expect("the retry converges on the same branch and pull request");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert_eq!(task.published_sha.as_deref(), Some(repaired.as_str()));
+        assert_eq!(task.pr_number, Some(1));
+        assert_eq!(task.branch.as_deref(), Some(branch.as_str()));
+        assert_eq!(fixture.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
+        assert_eq!(
+            git(
+                &fixture.remote_path,
+                &["rev-parse", &format!("refs/heads/{branch}")]
+            ),
+            repaired
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_fast_forward_publication_still_fails_the_task() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        let branch = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task")
+            .branch
+            .expect("branch");
+
+        let divergent = TempDir::new().expect("divergent repository");
+        let repository = divergent.path().join("repository");
+        std::fs::create_dir_all(&repository).expect("repository directory");
+        git(&repository, &["init", "-q", "-b", "main"]);
+        std::fs::write(repository.join("README.md"), "diverged\n").expect("file");
+        git(&repository, &["add", "."]);
+        git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                "diverged",
+            ],
+        );
+        git(
+            &repository,
+            &[
+                "push",
+                fixture.remote_path.to_str().expect("remote path"),
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        );
+
+        let error = fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect_err("a non-fast-forward push is terminal");
+        assert!(matches!(error, crate::error::Error::Conflict(_)), "{error}");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(!task.delivery_pending);
     }
 
     #[tokio::test]
