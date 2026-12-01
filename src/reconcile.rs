@@ -463,7 +463,16 @@ pub(crate) fn decide_delivery(
     }
     if pr.merged {
         if pr.head_sha == candidate_sha && pr.state == "closed" {
-            return Decision::ConfirmMerged { task_id };
+            if pr
+                .merge_commit_sha
+                .as_deref()
+                .is_some_and(|sha| !sha.is_empty())
+            {
+                return Decision::ConfirmMerged { task_id };
+            }
+            // The next observation may supply the integrated commit. Keep the
+            // exact matching merge under observation instead of failing it.
+            return Decision::Idle;
         }
         return Decision::FailTask {
             task_id,
@@ -1313,7 +1322,7 @@ mod tests {
         snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: true,
-            merge_commit_sha: None,
+            merge_commit_sha: Some(STALE.to_owned()),
             ..pr(CANDIDATE, "main")
         });
         assert_eq!(decide(&snapshot), Decision::ConfirmMerged { task_id: 7 });
@@ -1325,10 +1334,22 @@ mod tests {
         snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: true,
-            merge_commit_sha: None,
+            merge_commit_sha: Some(STALE.to_owned()),
             ..pr(CANDIDATE, "main")
         });
         assert_eq!(decide(&snapshot), Decision::ConfirmMerged { task_id: 7 });
+    }
+
+    #[test]
+    fn waits_for_an_integrated_commit_on_a_matching_merge() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+            state: "closed".to_owned(),
+            merged: true,
+            merge_commit_sha: None,
+            ..pr(CANDIDATE, "main")
+        });
+        assert_eq!(decide(&snapshot), Decision::Idle);
     }
 
     #[test]
@@ -1505,6 +1526,7 @@ mod tests {
             let pull = delivery.pr.as_mut().expect("pull request");
             pull.state = "closed".to_owned();
             pull.merged = true;
+            pull.merge_commit_sha = Some(STALE.to_owned());
         }
         assert_eq!(
             decide(&merged),

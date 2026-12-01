@@ -487,7 +487,10 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
          JOIN repositories d ON d.id = t.repository_id \
          JOIN pull_requests p ON p.task_id = t.id \
          WHERE (t.status IN (?1, ?2) AND t.delivery_pending = 1) \
-            OR (t.status = ?3 AND (p.state = 'open' OR p.merged = 1)) \
+            OR (t.status = ?3 AND ( \
+                 (p.state = 'open' AND p.head_sha = t.candidate_sha) \
+                 OR (p.merged = 1 AND p.head_sha = t.candidate_sha) \
+               )) \
          ORDER BY t.id",
     )?;
     let rows = statement
