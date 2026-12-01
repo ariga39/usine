@@ -1582,18 +1582,16 @@ fn merge_needs_sync(pull: &PullRequestObservation, failure: &str) -> bool {
     if !is_exact_sha(&pull.base_sha) {
         return false;
     }
-    if matches!(
-        pull.mergeable_state.as_deref(),
-        Some("dirty") | Some("behind")
-    ) {
+    if pull.mergeable_state.as_deref() == Some("dirty") {
         return true;
     }
+    // A generic "not mergeable" can be branch protection or a required review.
+    // Only a rejection that names the moving base is attributable to it.
     let failure = failure.to_ascii_lowercase();
     [
         "base branch was modified",
-        "not mergeable",
-        "merge conflict",
-        "has conflicts",
+        "base branch was updated",
+        "base was modified",
     ]
     .iter()
     .any(|diagnostic| failure.contains(diagnostic))
@@ -1896,6 +1894,7 @@ exit 0
         observed_merge_commit: Arc<Mutex<Option<String>>>,
         merge_moves_head_to: Arc<Mutex<Option<String>>>,
         merge_conflict: Arc<AtomicBool>,
+        merge_not_mergeable: Arc<AtomicBool>,
     }
 
     async fn list_pulls(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
@@ -2003,6 +2002,12 @@ exit 0
             if let Some(pull) = state.pulls.lock().expect("pulls").first_mut() {
                 pull["head"]["sha"] = json!(moved);
             }
+        }
+        if state.merge_not_mergeable.swap(false, Ordering::SeqCst) {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                Json(json!({ "message": "Pull Request is not mergeable" })),
+            );
         }
         if state.merge_conflict.swap(false, Ordering::SeqCst) {
             if let Some(pull) = state.pulls.lock().expect("pulls").first_mut() {
@@ -2149,6 +2154,7 @@ exit 0
         observed_merge_commit: Arc<Mutex<Option<String>>>,
         merge_moves_head_to: Arc<Mutex<Option<String>>>,
         merge_conflict: Arc<AtomicBool>,
+        merge_not_mergeable: Arc<AtomicBool>,
         runtime: DeliveryRuntime,
         task_id: i64,
         candidate: String,
@@ -2271,6 +2277,7 @@ exit 0
                 observed_merge_commit: Arc::new(Mutex::new(None)),
                 merge_moves_head_to: Arc::new(Mutex::new(None)),
                 merge_conflict: Arc::new(AtomicBool::new(false)),
+                merge_not_mergeable: Arc::new(AtomicBool::new(false)),
             };
             let router = Router::new()
                 .route("/repos/o/r/pulls", get(list_pulls).post(create_pull))
@@ -2323,6 +2330,7 @@ exit 0
                 observed_merge_commit: fake.observed_merge_commit,
                 merge_moves_head_to: fake.merge_moves_head_to,
                 merge_conflict: fake.merge_conflict,
+                merge_not_mergeable: fake.merge_not_mergeable,
                 runtime,
                 task_id: task.id,
                 candidate,
@@ -3216,6 +3224,31 @@ exit 0
         let base_sha = advance_main(&fixture, true);
         prepare_sync_task(&fixture, &base_sha, "grep -q resolved README.md");
         use_fake_implementer(&fixture);
+        // A COMMENTED-only review leaves the Task awaiting a decision while
+        // the pull request conflicts. Synchronization must accept that state.
+        fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                store::upsert_review(
+                    connection,
+                    fixture.task_id,
+                    &store::ReviewFact {
+                        review_id: 9,
+                        sha: fixture.candidate.clone(),
+                        state: "COMMENTED".to_owned(),
+                        author: "compte-rendu".to_owned(),
+                        body: "please continue".to_owned(),
+                        submitted_at: Some("2026-01-01T00:00:03Z".to_owned()),
+                    },
+                )?;
+                connection.execute(
+                    "UPDATE tasks SET status = 'awaiting_decision' WHERE id = ?1",
+                    [fixture.task_id],
+                )?;
+                Ok(())
+            })
+            .expect("awaiting decision");
 
         let job = run_sync_code_job(&fixture, &base_sha).await;
         let merged = assert_sync_result(&fixture, &job, &base_sha, "grep -q resolved README.md");
@@ -3228,6 +3261,50 @@ exit 0
             "the implementer's conflict resolution must be the verified candidate"
         );
         publish_sync_result(&fixture, &merged).await;
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::Idle,
+            "the synchronized head waits for a fresh review without retrying"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_generic_not_mergeable_rejection_is_not_mistaken_for_a_base_update() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture.merge_not_mergeable.store(true, Ordering::SeqCst);
+
+        let error = fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect_err("a policy-style rejection stays definitive");
+        assert!(matches!(error, crate::error::Error::Conflict(_)), "{error}");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        let sync_jobs: i64 = fixture
+            .runtime
+            .engine
+            .with(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM delivery_jobs \
+                     WHERE task_id = ?1 AND sync_base_sha IS NOT NULL",
+                    [fixture.task_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("sync requests");
+        assert_eq!(sync_jobs, 0, "a generic rejection must not request sync");
     }
 
     #[tokio::test]

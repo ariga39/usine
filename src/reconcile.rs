@@ -666,8 +666,10 @@ fn merge_or_sync(
             pr_number,
         };
     }
-    let behind = pr.mergeable_state.as_deref() == Some("behind");
-    if !behind && !snapshot.sync_requested(candidate_sha, &pr.base_sha) {
+    // A `behind` pull request may still merge under GitHub's own rules. Try
+    // the ready merge first; only an explicit rejection attributable to the
+    // advancing base records the synchronization request handled here.
+    if !snapshot.sync_requested(candidate_sha, &pr.base_sha) {
         return Decision::StartMergeJob {
             task_id,
             expected_sha: candidate_sha.to_owned(),
@@ -1501,30 +1503,49 @@ mod tests {
     }
 
     #[test]
-    fn synchronizes_a_behind_head_only_when_the_merge_is_ready() {
+    fn attempts_a_ready_merge_when_the_base_is_merely_behind() {
         let mut snapshot = merge_ready_snapshot();
         set_base(&mut snapshot, "behind");
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartMergeJob {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+                pr_number: 12,
+            },
+            "a behind PR may still merge; sync waits for a real rejection"
+        );
+    }
+
+    #[test]
+    fn retries_an_interrupted_sync_without_losing_the_verified_candidate() {
+        let mut snapshot = merge_ready_snapshot();
+        set_base(&mut snapshot, "clean");
+        snapshot
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .sync_requests
+            .push((CANDIDATE.to_owned(), BASE.to_owned()));
+        snapshot
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .syncs
+            .push(crate::store::SyncAttempt {
+                candidate_sha: CANDIDATE.to_owned(),
+                base_sha: BASE.to_owned(),
+                status: crate::store::CodeJobStatus::Interrupted,
+                failure: None,
+            });
         assert_eq!(
             decide(&snapshot),
             Decision::StartSyncCodeJob {
                 task_id: 7,
                 expected_sha: CANDIDATE.to_owned(),
                 base_sha: BASE.to_owned(),
-            }
-        );
-
-        let mut waiting = merge_ready_snapshot();
-        waiting
-            .delivery_task
-            .as_mut()
-            .expect("task")
-            .reviews
-            .clear();
-        set_base(&mut waiting, "behind");
-        assert_eq!(
-            decide(&waiting),
-            Decision::Idle,
-            "a base update must not start work before the merge gate is ready"
+            },
+            "an interruption must retry the same verified candidate"
         );
     }
 
