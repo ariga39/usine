@@ -746,13 +746,23 @@ fn decide_external_head(
             sha: observed_head.to_owned(),
         },
         Some(attempt) => match attempt.status {
-            crate::store::CodeJobStatus::Running | crate::store::CodeJobStatus::Succeeded => {
+            crate::store::CodeJobStatus::Running => Decision::Idle,
+            // A verifier-only run proves the head but promotes it only while
+            // the observed PR head still matches. If the head moved away and
+            // later returned, this success never completed adoption and must
+            // not strand the Task at Idle with the older candidate.
+            crate::store::CodeJobStatus::Succeeded
+                if snapshot.task.candidate_sha.as_deref() == Some(observed_head)
+                    && snapshot.task.published_sha.as_deref() == Some(observed_head) =>
+            {
                 Decision::Idle
             }
-            crate::store::CodeJobStatus::Interrupted => Decision::StartAdoptCodeJob {
-                task_id,
-                sha: observed_head.to_owned(),
-            },
+            crate::store::CodeJobStatus::Succeeded | crate::store::CodeJobStatus::Interrupted => {
+                Decision::StartAdoptCodeJob {
+                    task_id,
+                    sha: observed_head.to_owned(),
+                }
+            }
             crate::store::CodeJobStatus::Failed | crate::store::CodeJobStatus::Cancelled => {
                 Decision::FailTask {
                     task_id,
@@ -1732,6 +1742,21 @@ mod tests {
                 sha: STALE.to_owned(),
             },
             "only the exact adopted head may start a verifier-only job"
+        );
+
+        snapshot.delivery_task.as_mut().expect("task").adoptions =
+            vec![crate::store::AdoptionAttempt {
+                head_sha: STALE.to_owned(),
+                status: crate::store::CodeJobStatus::Succeeded,
+                failure: None,
+            }];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartAdoptCodeJob {
+                task_id: 7,
+                sha: STALE.to_owned(),
+            },
+            "a verifier success that never promoted the head must not strand the Task"
         );
 
         snapshot.delivery_task.as_mut().expect("task").adoptions =

@@ -22,7 +22,7 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS code_jobs (
     repair_review_id INTEGER,
     repair_feedback  TEXT,
     sync_base_sha    TEXT,
+    verify_only      INTEGER NOT NULL DEFAULT 0,
     created_at_ms  INTEGER NOT NULL,
     finished_at_ms INTEGER
 );
@@ -404,6 +405,12 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         migrate_to_v8(&transaction, path)?;
         version = 8;
     }
+    if version < 9 {
+        // Version 9 marks verifier-only adoption jobs so an ordinary initial
+        // CodeJob can never be mistaken for adoption evidence.
+        migrate_to_v9(&transaction, path)?;
+        version = 9;
+    }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
             "no migration step from schema version {version} to {SCHEMA_VERSION}"
@@ -552,6 +559,25 @@ fn migrate_to_v8(connection: &Connection, path: &Path) -> Result<()> {
                 path.display()
             ))
         })
+}
+
+/// Mark the one CodeJob shape that verifies an adopted external head.
+///
+/// Earlier rows keep the default so an initial CodeJob that happens to share
+/// the operator's reset PR head cannot be treated as adoption evidence.
+fn migrate_to_v9(connection: &Connection, path: &Path) -> Result<()> {
+    ensure_column(
+        connection,
+        "code_jobs",
+        "verify_only",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .map_err(|error| {
+        Error::internal(format!(
+            "cannot add verifier-only adoption evidence in {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Initialize the sandbox duration default on pre-feature repository rows.
@@ -949,6 +975,7 @@ mod tests {
             ("code_jobs", "repair_review_id"),
             ("code_jobs", "repair_feedback"),
             ("code_jobs", "sync_base_sha"),
+            ("code_jobs", "verify_only"),
             ("delivery_jobs", "sync_base_sha"),
             ("pull_requests", "merge_commit_sha"),
             ("pull_requests", "base_sha"),
@@ -1645,6 +1672,44 @@ mod tests {
         assert!(
             has_index(&connection, "code_jobs_one_sync_per_base"),
             "the sync index belongs after the additive column migration"
+        );
+    }
+
+    #[test]
+    fn migrates_version_eight_code_jobs_without_adoption_evidence() {
+        let temporary = TempDir::new().expect("temp");
+        let state = temporary.path();
+        let old = Connection::open(state.join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(super::SCHEMA)
+            .expect("current table shapes");
+        old.execute_batch(
+            "ALTER TABLE code_jobs DROP COLUMN verify_only;
+             INSERT INTO repositories (id, common_dir) VALUES (1, '/tmp/legacy-repository');
+             INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
+             VALUES (1, 1, '0123456789abcdef0123456789abcdef01234567', '[]', 'checked');
+             INSERT INTO code_jobs
+                 (id, repository_id, task_id, status, source_sha, implementer_vm,
+                  verifier_vm, checks, created_at_ms)
+             VALUES (1, 1, 1, 'succeeded',
+                 '0123456789abcdef0123456789abcdef01234567', 'implementer', 'verifier',
+                 '[]', 1);
+             PRAGMA user_version = 8;",
+        )
+        .expect("version eight shape with a retained CodeJob");
+        drop(old);
+
+        let connection = open(state).expect("migrated database");
+        assert!(has_column(&connection, "code_jobs", "verify_only"));
+        let verify_only: i64 = connection
+            .query_row(
+                "SELECT verify_only FROM code_jobs WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("retained CodeJob");
+        assert_eq!(
+            verify_only, 0,
+            "ordinary CodeJobs must never become adoption evidence"
         );
     }
 

@@ -135,6 +135,7 @@ pub fn start_code_job(
         vm_namespace,
         None,
         None,
+        false,
     )?;
     transaction.commit()?;
     Ok(job)
@@ -256,6 +257,7 @@ fn start_repair_code_job_for(
         vm_namespace,
         Some(&feedback),
         None,
+        false,
     )?;
     // A superseding review or a changed failure identity cannot inherit this
     // repair, so the freshly inserted job is executable immediately.
@@ -321,6 +323,7 @@ pub fn start_sync_code_job(
         vm_namespace,
         None,
         Some(base_sha),
+        false,
     )?;
     transaction.commit()?;
     Ok(Some(job))
@@ -411,6 +414,7 @@ pub fn start_adopt_code_job(
         vm_namespace,
         None,
         None,
+        true,
     )?;
     transaction.execute(
         "UPDATE tasks SET status = ?1, failure = NULL WHERE id = ?2 AND status IN (?3, ?4)",
@@ -420,6 +424,7 @@ pub fn start_adopt_code_job(
     Ok(Some(job))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_code_job(
     connection: &Connection,
     repository_id: i64,
@@ -428,6 +433,7 @@ fn insert_code_job(
     vm_namespace: &str,
     repair: Option<&RepairFeedback>,
     sync_base_sha: Option<&str>,
+    verify_only: bool,
 ) -> Result<CodeJob> {
     let created_at_ms = now_ms()?;
     let repair_review_id = repair.map(|feedback| feedback.review_id);
@@ -435,8 +441,9 @@ fn insert_code_job(
     if let Err(error) = connection.execute(
         "INSERT INTO code_jobs \
              (repository_id, task_id, status, source_sha, implementer_vm, verifier_vm, \
-              checks, repair_review_id, repair_feedback, sync_base_sha, created_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, '', '', '[]', ?5, ?6, ?7, ?8)",
+              checks, repair_review_id, repair_feedback, sync_base_sha, verify_only, \
+              created_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, '', '', '[]', ?5, ?6, ?7, ?8, ?9)",
         params![
             repository_id,
             task_id,
@@ -445,6 +452,7 @@ fn insert_code_job(
             repair_review_id,
             repair_feedback,
             sync_base_sha,
+            i64::from(verify_only),
             created_at_ms
         ],
     ) {
@@ -726,19 +734,14 @@ pub fn finish_code_job(
     Ok(job)
 }
 
-/// Whether this job verifies an external head named by an adoption decision.
+/// Whether this job is the verifier-only adoption attempt.
 fn is_adoption_job(connection: &Connection, job: &CodeJob) -> Result<bool> {
-    if job.repair_review_id.is_some() || job.sync_base_sha.is_some() {
-        return Ok(false);
-    }
-    let found: i64 = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_decisions \
-         WHERE task_id = ?1 AND sha = ?2 AND review_id = 0 AND failed_run_ids = '[]' \
-           AND decision = ?3)",
-        params![job.task_id, job.source_sha, TaskDecision::Adopt.as_str()],
+    let verify_only: i64 = connection.query_row(
+        "SELECT verify_only FROM code_jobs WHERE id = ?1",
+        [job.id],
         |row| row.get(0),
     )?;
-    Ok(found != 0)
+    Ok(verify_only != 0)
 }
 
 /// Mark every running job as interrupted and return all jobs whose VMs still
@@ -1391,6 +1394,135 @@ mod tests {
             task.delivery_pending,
             "the later head must go through its own adoption decision"
         );
+    }
+
+    #[test]
+    fn a_success_that_did_not_promote_does_not_strand_a_returning_head() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = adoption_decided(&mut connection);
+        let job = start_adopt_code_job(&mut connection, repository_id, task_id, STALE, "namespace")
+            .expect("adoption")
+            .expect("adoption CodeJob");
+        connection
+            .execute(
+                "UPDATE pull_requests SET head_sha = ?1 WHERE task_id = ?2",
+                rusqlite::params![REPAIRED, task_id],
+            )
+            .expect("head moved away");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(STALE),
+            &[],
+            None,
+            false,
+        )
+        .expect("verified but unpromoted adoption");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.candidate_sha.as_deref(), Some(CANDIDATE));
+        assert_eq!(task.published_sha.as_deref(), Some(CANDIDATE));
+
+        connection
+            .execute(
+                "UPDATE pull_requests SET head_sha = ?1 WHERE task_id = ?2",
+                rusqlite::params![STALE, task_id],
+            )
+            .expect("head returned");
+        let task = get_task(&connection, task_id).expect("task");
+        let settings = task.delivery.clone().expect("delivery settings");
+        let snapshot = load_delivery_task(&connection, task.clone()).expect("snapshot");
+        assert_eq!(
+            crate::reconcile::decide_delivery(&settings, &snapshot),
+            crate::reconcile::Decision::StartAdoptCodeJob {
+                task_id,
+                sha: STALE.to_owned(),
+            },
+            "an unpromoted verifier success must retry when the same head returns"
+        );
+        let retry =
+            start_adopt_code_job(&mut connection, repository_id, task_id, STALE, "namespace")
+                .expect("retry adoption")
+                .expect("returning head must resume verification");
+        assert_ne!(retry.id, job.id);
+        let verify_only: i64 = connection
+            .query_row(
+                "SELECT verify_only FROM code_jobs WHERE id = ?1",
+                [retry.id],
+                |row| row.get(0),
+            )
+            .expect("verifier-only marker");
+        assert_eq!(verify_only, 1);
+    }
+
+    #[test]
+    fn an_initial_code_job_is_not_adoption_evidence_after_a_pr_reset() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = adoption_ready(&mut connection);
+        let task = get_task(&connection, task_id).expect("task");
+        connection
+            .execute(
+                "INSERT INTO code_jobs \
+                     (repository_id, task_id, status, source_sha, implementer_vm, \
+                      verifier_vm, checks, created_at_ms) \
+                 VALUES (?1, ?2, 'succeeded', ?3, 'implementer', 'verifier', '[]', 1)",
+                rusqlite::params![repository_id, task_id, task.base_sha],
+            )
+            .expect("initial CodeJob");
+        connection
+            .execute(
+                "UPDATE pull_requests SET head_sha = ?1 WHERE task_id = ?2",
+                rusqlite::params![task.base_sha, task_id],
+            )
+            .expect("operator reset to source");
+
+        let wakeup =
+            start_head_change_notify_job(&mut connection, repository_id, task_id, &task.base_sha)
+                .expect("notify")
+                .expect("external head wakeup");
+        finish_notify_job(&mut connection, wakeup.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup finished");
+        record_head_adoption_decision(
+            &mut connection,
+            task_id,
+            &task.base_sha,
+            TaskDecision::Adopt,
+        )
+        .expect("adoption decision");
+
+        let task = get_task(&connection, task_id).expect("task");
+        let settings = task.delivery.clone().expect("delivery settings");
+        let snapshot = load_delivery_task(&connection, task).expect("snapshot");
+        assert!(
+            snapshot.adoptions.is_empty(),
+            "the ordinary initial CodeJob is not verifier-only adoption evidence"
+        );
+        assert_eq!(
+            crate::reconcile::decide_delivery(&settings, &snapshot),
+            crate::reconcile::Decision::StartAdoptCodeJob {
+                task_id,
+                sha: snapshot.task.base_sha.clone(),
+            }
+        );
+        let adoption = start_adopt_code_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            &snapshot.task.base_sha,
+            "namespace",
+        )
+        .expect("adoption")
+        .expect("reset head needs a real verifier-only adoption job");
+        let flags = connection
+            .prepare("SELECT id, verify_only FROM code_jobs ORDER BY id")
+            .expect("query")
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+            .expect("rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("flags");
+        assert_eq!(flags, vec![(1, 0), (adoption.id, 1)]);
     }
 
     #[test]

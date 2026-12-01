@@ -420,11 +420,7 @@ pub(crate) fn load_delivery_task(
     drop(statement);
     let mut statement = connection.prepare(
         "SELECT c.source_sha, c.status, c.failure FROM code_jobs c \
-         WHERE c.task_id = ?1 AND c.repair_review_id IS NULL AND c.sync_base_sha IS NULL \
-           AND EXISTS (SELECT 1 FROM task_decisions d \
-                       WHERE d.task_id = c.task_id AND d.sha = c.source_sha \
-                         AND d.review_id = 0 AND d.failed_run_ids = '[]' \
-                         AND d.decision = 'adopt') \
+         WHERE c.task_id = ?1 AND c.verify_only = 1 \
          ORDER BY c.id",
     )?;
     let adoptions = statement
