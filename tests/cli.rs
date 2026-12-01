@@ -1297,6 +1297,38 @@ fn cleared_duration_survives_later_sandbox_updates() {
     assert_eq!(changed_check["image"], "usine-next:latest");
     assert_eq!(changed_check["author_name"], "Usine Test");
 
+    let cleared_all = run_json(
+        &state,
+        &[
+            "repository",
+            "update",
+            &id,
+            "--clear-image",
+            "--clear-project-check",
+            "--clear-max-duration-seconds",
+        ],
+    );
+    assert!(cleared_all["image"].is_null());
+    assert!(cleared_all["project_check"].is_null());
+    assert!(cleared_all["max_duration_seconds"].is_null());
+
+    let restored = run_json(
+        &state,
+        &[
+            "repository",
+            "update",
+            &id,
+            "--image",
+            "usine-restored:latest",
+            "--project-check",
+            "true",
+        ],
+    );
+    assert!(restored["max_duration_seconds"].is_null());
+    assert_eq!(restored["image"], "usine-restored:latest");
+    assert_eq!(restored["project_check"]["command"], "true");
+    assert_eq!(restored["author_name"], "Usine Test");
+
     assert!(daemon.shutdown().success());
 }
 

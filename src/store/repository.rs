@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::*;
 
 const DEFAULT_PROJECT_CHECK_TIMEOUT_MS: u64 = 900_000;
-const DEFAULT_MAX_DURATION_SECONDS: u64 = 3600;
+pub(crate) const DEFAULT_MAX_DURATION_SECONDS: u64 = 3600;
 
 /// Configured integration method for a verified pull request.
 ///
@@ -231,9 +231,9 @@ fn validate_check(field: &str, command: &str, timeout_ms: u64) -> Result<()> {
 pub fn register_repository(connection: &mut Connection, common_dir: &str) -> Result<Repository> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(
-        "INSERT INTO repositories (common_dir) VALUES (?1) \
+        "INSERT INTO repositories (common_dir, max_duration_seconds) VALUES (?1, ?2) \
          ON CONFLICT(common_dir) DO NOTHING",
-        [common_dir],
+        params![common_dir, DEFAULT_MAX_DURATION_SECONDS as i64],
     )?;
     let repository = transaction.query_row(
         &format!("SELECT {REPOSITORY_COLUMNS} FROM repositories WHERE common_dir = ?1"),
@@ -526,17 +526,7 @@ pub fn update_repository(
             Some(value)
         }
         Some(None) => None,
-        None => match current.max_duration_seconds {
-            Some(value) => Some(value),
-            None if current.image.is_none()
-                && current.project_check.is_none()
-                && (update.image.as_ref().is_some_and(Option::is_some)
-                    || update.project_check.as_ref().is_some_and(Option::is_some)) =>
-            {
-                Some(DEFAULT_MAX_DURATION_SECONDS)
-            }
-            None => None,
-        },
+        None => current.max_duration_seconds,
     };
     let project_check = match &update.project_check {
         Some(Some(update)) => {
@@ -906,6 +896,89 @@ mod tests {
                 .as_ref()
                 .map(|check| check.command.as_str()),
             Some("false")
+        );
+    }
+
+    #[test]
+    fn clearing_all_sandbox_settings_leaves_restored_fields_ineligible() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-test-repository").expect("repository");
+        update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                image: Some(Some("image".to_owned())),
+                project_check: Some(Some(ProjectCheckUpdate {
+                    command: Some("true".to_owned()),
+                    timeout_ms: None,
+                })),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("initial configuration");
+
+        let cleared = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                image: Some(None),
+                max_duration_seconds: Some(None),
+                project_check: Some(None),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("cleared sandbox settings");
+        assert_eq!(cleared.image, None);
+        assert_eq!(cleared.max_duration_seconds, None);
+        assert_eq!(cleared.project_check, None);
+
+        let restored = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                image: Some(Some("restored-image".to_owned())),
+                project_check: Some(Some(ProjectCheckUpdate {
+                    command: Some("true".to_owned()),
+                    timeout_ms: None,
+                })),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("restored sandbox fields");
+        assert_eq!(restored.image.as_deref(), Some("restored-image"));
+        assert_eq!(restored.max_duration_seconds, None);
+        assert_eq!(
+            restored
+                .project_check
+                .as_ref()
+                .map(|check| check.command.as_str()),
+            Some("true")
+        );
+        assert_eq!(
+            get_repository_configuration(&connection, repository.id).expect("configuration"),
+            None
+        );
+
+        admit_task(
+            &mut connection,
+            repository.id,
+            "0123456789abcdef0123456789abcdef01234567",
+            Vec::new(),
+            TaskAuthorization { merge: false },
+        )
+        .expect("queued task");
+        let snapshots = reconciliation_snapshots(&connection).expect("snapshots");
+        let snapshot = snapshots
+            .iter()
+            .find(|snapshot| snapshot.repository_id == repository.id)
+            .expect("repository snapshot");
+        assert!(!snapshot.configured);
+        assert_eq!(snapshot.queued.len(), 1);
+        assert_eq!(
+            crate::reconcile::decide(snapshot),
+            crate::reconcile::Decision::Idle
         );
     }
 
