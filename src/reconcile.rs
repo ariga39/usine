@@ -429,6 +429,17 @@ pub(crate) fn decide_delivery(
     ) {
         return Decision::Idle;
     }
+    if snapshot.merge_dispatched
+        && !snapshot
+            .pr
+            .as_ref()
+            .is_some_and(|pr| pr.merged || pr.state == "closed")
+    {
+        // The dispatched merge owns the Task until a final merged or closed
+        // observation arrives. An open PR, a missing PR, a moved head, or a
+        // new review is reversible and cannot start competing work.
+        return Decision::Idle;
+    }
     let Some(branch) = task.branch.clone() else {
         return Decision::FailTask {
             task_id,
@@ -941,6 +952,7 @@ mod tests {
         snapshot.delivery_task = Some(DeliveryTaskSnapshot {
             task: task(false),
             campaign_abandoned: false,
+            merge_dispatched: false,
             pr: Some(pr(CANDIDATE, "main")),
             reviews: vec![review(1, CANDIDATE, "APPROVED", "compte-rendu")],
             review_comments: Vec::new(),
@@ -995,6 +1007,7 @@ mod tests {
         snapshot.delivery_task = Some(DeliveryTaskSnapshot {
             task,
             campaign_abandoned: false,
+            merge_dispatched: false,
             pr: None,
             reviews: Vec::new(),
             review_comments: Vec::new(),
@@ -1394,6 +1407,39 @@ mod tests {
             ..pr(CANDIDATE, "main")
         });
         assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn a_dispatched_merge_waits_for_its_definitive_outcome() {
+        let mut snapshot = approved_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery.task = task(true);
+        delivery.merge_dispatched = true;
+        assert_eq!(
+            decide(&snapshot),
+            Decision::Idle,
+            "an open dispatched merge cannot start another merge"
+        );
+
+        snapshot.delivery_task.as_mut().expect("task").reviews =
+            vec![review(2, CANDIDATE, "CHANGES_REQUESTED", "compte-rendu")];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::Idle,
+            "a review arriving before settlement cannot start repair"
+        );
+
+        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+            state: "closed".to_owned(),
+            merged: true,
+            merge_commit_sha: Some(STALE.to_owned()),
+            ..pr(CANDIDATE, "main")
+        });
+        assert_eq!(
+            decide(&snapshot),
+            Decision::ConfirmMerged { task_id: 7 },
+            "the matching definitive merge still settles"
+        );
     }
 
     #[test]

@@ -3172,52 +3172,19 @@ mod tests {
         )
         .expect("merge job");
         dispatch_delivery_job(&mut connection, job.id).expect("merge dispatched");
-        upsert_review(
-            &mut connection,
-            dispatched.id,
-            &ReviewFact {
-                review_id: 5,
-                sha: CANDIDATE.to_owned(),
-                state: "CHANGES_REQUESTED".to_owned(),
-                author: "compte-rendu".to_owned(),
-                body: "please change the dispatched work".to_owned(),
-                submitted_at: Some("2026-01-01T00:00:05Z".to_owned()),
-            },
-        )
-        .expect("changes requested review");
-        let repair = start_repair_code_job(
-            &mut connection,
-            repository.id,
-            dispatched.id,
-            &RepairFeedback {
-                review_id: 5,
-                reviewed_sha: CANDIDATE.to_owned(),
-                author: "compte-rendu".to_owned(),
-                body: "please change the dispatched work".to_owned(),
-                comments: Vec::new(),
-            },
-            "namespace",
-        )
-        .expect("repair decision")
-        .expect("active repair");
-        record_code_job_candidate(&mut connection, repair.id, STALE).expect("repair candidate");
-        finish_code_job(
-            &mut connection,
-            repair.id,
-            CodeJobStatus::Succeeded,
-            Some(STALE),
-            &[],
-            None,
-            false,
-        )
-        .expect("successful repair");
+        connection
+            .execute(
+                "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
+                rusqlite::params![STALE, dispatched.id],
+            )
+            .expect("newer persisted candidate");
         assert_eq!(
             get_task(&connection, dispatched.id)
                 .expect("dispatched")
                 .candidate_sha
                 .as_deref(),
             Some(STALE),
-            "an ordinary campaign must retain a successful repair candidate"
+            "the newer candidate remains visible before abandonment"
         );
         abandon_campaign(&mut connection, second.id).expect("dispatched abandonment");
         let task = get_task(&connection, dispatched.id).expect("dispatched");
