@@ -743,7 +743,7 @@ pub async fn push_candidate(
         Err(Error::conflict(format!(
             "non-fast-forward push to {remote_url} branch {branch} was rejected: {message}"
         )))
-    } else if transient_push_failure(&message) {
+    } else if transient_git_failure(&message) {
         Err(Error::transient(format!(
             "cannot push to {remote_url} branch {branch}: {message}"
         )))
@@ -754,8 +754,8 @@ pub async fn push_candidate(
     }
 }
 
-/// Recognise Git transport diagnostics that can succeed on a later push.
-fn transient_push_failure(message: &str) -> bool {
+/// Recognise Git transport diagnostics that can succeed on a later attempt.
+fn transient_git_failure(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     [
         "timed out",
@@ -875,9 +875,14 @@ pub async fn fetch_branch(
         return Ok(Some(()));
     }
     let message = String::from_utf8_lossy(&stderr).trim().to_owned();
-    Err(Error::unavailable(format!(
-        "cannot fetch authorized branch {branch} from {remote_url}: {message}"
-    )))
+    let detail = format!("cannot fetch authorized branch {branch} from {remote_url}: {message}");
+    if transient_git_failure(&message) {
+        // A later attempt can resolve the base without changing the request.
+        // Authentication and configuration refusals stay terminal.
+        Err(Error::transient(detail))
+    } else {
+        Err(Error::unavailable(detail))
+    }
 }
 
 async fn git(common_dir: &str, arguments: &[&str]) -> Result<Output> {
@@ -922,7 +927,7 @@ mod tests {
 
     use super::{
         MergeTree, create_merge_commit, fetch_branch, merge_tree, push_candidate, rev_parse,
-        transient_push_failure,
+        transient_git_failure,
     };
 
     fn git(path: &Path, arguments: &[&str]) -> String {
@@ -970,14 +975,14 @@ mod tests {
             "remote: Service unavailable",
             "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 503",
         ] {
-            assert!(transient_push_failure(message), "{message}");
+            assert!(transient_git_failure(message), "{message}");
         }
         for message in [
             "fatal: Authentication failed for 'https://github.com/o/r.git/'",
             "fatal: repository 'https://github.com/o/r.git/' not found",
             "error: failed to push some refs",
         ] {
-            assert!(!transient_push_failure(message), "{message}");
+            assert!(!transient_git_failure(message), "{message}");
         }
     }
 
@@ -1111,6 +1116,40 @@ mod tests {
             .expect("not interrupted"),
             MergeTree::Conflicts
         ));
+    }
+
+    #[tokio::test]
+    async fn fetch_classification_keeps_configuration_terminal_and_transport_retryable() {
+        let temporary = TempDir::new().expect("temp");
+        let repository = temporary.path().join("repository");
+        init_repository(&repository);
+        let common_dir = repository.to_str().expect("path");
+        let missing = temporary.path().join("missing.git");
+        let error = fetch_branch(
+            common_dir,
+            missing.to_str().expect("missing path"),
+            "main",
+            "refs/usine/test/missing",
+            None,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("a missing repository is terminal");
+        assert!(!error.is_transient(), "{error}");
+
+        let error = fetch_branch(
+            common_dir,
+            "http://127.0.0.1:1/repository.git",
+            "main",
+            "refs/usine/test/transport",
+            None,
+            &CancellationToken::new(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("a refused transport connection is retryable");
+        assert!(error.is_transient(), "{error}");
     }
 
     #[tokio::test]

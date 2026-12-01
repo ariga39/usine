@@ -643,6 +643,9 @@ impl Coordinator {
                 }
             }
             Some(Err(Error::Conflict(_))) => defer = true,
+            // A transport failure while resolving the base does not disprove
+            // the verified candidate. Keep the Task retryable.
+            Some(Err(error)) if error.is_transient() => defer = true,
             Some(Err(error)) if !run.cancel.is_cancelled() && !self.shutdown.is_cancelled() => {
                 let failure = error.to_string();
                 if let Err(error) = self
