@@ -442,6 +442,14 @@ pub fn next_link(headers: &HeaderMap) -> Result<Option<String>> {
         let links = parse_link_header::parse_with_rel(value).map_err(|error| {
             Error::internal(format!("cannot parse the GitHub Link header: {error}"))
         })?;
+        if links
+            .keys()
+            .any(|relationship| relationship.trim().is_empty())
+        {
+            return Err(Error::internal(
+                "GitHub returned a Link header with an empty relationship",
+            ));
+        }
         let Some(link) = links.get("next") else {
             continue;
         };
@@ -639,7 +647,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "link",
-            HeaderValue::from_static("</repos/o/r/pulls/1/reviews?page=2>; rel"),
+            HeaderValue::from_static("</repos/o/r/pulls/1/reviews?page=2>; rel="),
         );
         (
             StatusCode::OK,
@@ -689,10 +697,24 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_link_relationship_is_malformed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "link",
+            HeaderValue::from_static("<https://api.github.com/a?page=2>; rel="),
+        );
+        assert!(
+            next_link(&headers).is_err(),
+            "an empty rel key must not look like a completed listing"
+        );
+    }
+
+    #[test]
     fn malformed_link_headers_fail_instead_of_ending_the_listing() {
         for value in [
             "not a link header",
             "<https://api.github.com/a?page=2>; rel",
+            "<https://api.github.com/a?page=2>; rel=",
             "<>; rel=\"next\"",
             "",
         ] {
