@@ -14,33 +14,49 @@ use crate::sandbox::{MAX_DIAGNOSTIC_BYTES, RunInterruption, capture_bounded};
 const EXACT_SHA_LENGTH: usize = 40;
 const REPOSITORY_LOCK_FILE: &str = "usine-codejob.lock";
 
-/// Process-lifetime exclusive lock for one repository common directory.
+/// Process-lifetime lock for one repository common directory.
 ///
-/// The lock serializes live daemons and worktrees while they run; it leaves no
-/// ownership fact behind after the process exits.
+/// Independent `CodeJob`s in the same repository hold a shared lock while they
+/// use unique namespaced refs and the object database. Recovery and VM cleanup
+/// take the exclusive form so they never remove a VM beside live work. The lock
+/// leaves no ownership fact behind after the process exits.
 pub struct RepositoryLock {
     _file: std::fs::File,
 }
 
-pub fn lock_repository(common_dir: &str) -> Result<RepositoryLock> {
+fn repository_lock_file(common_dir: &str) -> Result<std::fs::File> {
     let path = Path::new(common_dir).join(REPOSITORY_LOCK_FILE);
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .open(&path)
-        .map_err(|error| Error::internal(format!("cannot open {}: {error}", path.display())))?;
-    FileExt::try_lock_exclusive(&file).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            Error::conflict(format!(
-                "repository {common_dir} already has an active CodeJob"
-            ))
-        } else {
-            Error::internal(format!("cannot lock {}: {error}", path.display()))
-        }
-    })?;
+        .map_err(|error| Error::internal(format!("cannot open {}: {error}", path.display())))
+}
+
+fn lock_conflict(common_dir: &str, error: std::io::Error) -> Error {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Error::conflict(format!(
+            "repository {common_dir} is busy with cleanup or recovery"
+        ))
+    } else {
+        Error::internal(format!("cannot lock repository {common_dir}: {error}"))
+    }
+}
+
+/// Allow concurrent local `CodeJob`s that use unique refs.
+pub fn lock_repository_shared(common_dir: &str) -> Result<RepositoryLock> {
+    let file = repository_lock_file(common_dir)?;
+    FileExt::try_lock_shared(&file).map_err(|error| lock_conflict(common_dir, error))?;
+    Ok(RepositoryLock { _file: file })
+}
+
+/// Exclude every local `CodeJob` while recovery or cleanup owns the repository.
+pub fn lock_repository(common_dir: &str) -> Result<RepositoryLock> {
+    let file = repository_lock_file(common_dir)?;
+    FileExt::try_lock_exclusive(&file).map_err(|error| lock_conflict(common_dir, error))?;
     Ok(RepositoryLock { _file: file })
 }
 

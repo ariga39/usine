@@ -1855,9 +1855,7 @@ mod tests {
             },
         )
         .expect("pending review");
-        let checked = crate::store::task::get_checked_task(&connection, repository.id)
-            .expect("checked")
-            .expect("task");
+        let checked = crate::store::get_task(&connection, task.id).expect("task");
         let snapshot = load_delivery_task(&connection, checked).expect("snapshot");
         assert_eq!(snapshot.reviews[0].state, "PENDING");
         assert!(snapshot.reviews[0].submitted_at.is_none());
@@ -1875,9 +1873,7 @@ mod tests {
             },
         )
         .expect("submitted review");
-        let checked = crate::store::task::get_checked_task(&connection, repository.id)
-            .expect("checked")
-            .expect("task");
+        let checked = crate::store::get_task(&connection, task.id).expect("task");
         let snapshot = load_delivery_task(&connection, checked).expect("snapshot");
         assert_eq!(snapshot.reviews.len(), 1);
         assert_eq!(snapshot.reviews[0].state, "APPROVED");

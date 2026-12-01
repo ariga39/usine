@@ -562,25 +562,7 @@ impl Engine {
                 repository.id
             )));
         }
-        let repository_lock = git::lock_repository(&repository.common_dir)?;
-        if let Some(existing) =
-            self.with(|connection| store::repository_delivery_owner(connection, repository.id))?
-        {
-            let continues_own_delivery =
-                (repair.is_some() || sync.is_some() || verify_only) && existing == task_id;
-            if !continues_own_delivery {
-                return Err(Error::conflict(
-                    if repair.is_some() || sync.is_some() || verify_only {
-                        format!(
-                            "repository {} is owned by another delivery Task",
-                            repository.id
-                        )
-                    } else {
-                        format!("repository {} has an active delivery Task", repository.id)
-                    },
-                ));
-            }
-        }
+        let repository_lock = git::lock_repository_shared(&repository.common_dir)?;
         if self.with(|connection| store::repository_cleanup_pending(connection, repository.id))? {
             return Err(Error::conflict(format!(
                 "repository {} still has an uncleaned CodeJob VM",
@@ -2449,7 +2431,7 @@ mod tests {
                 latest_sha: job.source_sha.clone(),
             }),
             verify_only: false,
-            _repository_lock: crate::git::lock_repository(&repository.common_dir)
+            _repository_lock: crate::git::lock_repository_shared(&repository.common_dir)
                 .expect("repository lock"),
         };
         let control = RunControl::detached();

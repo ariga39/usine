@@ -110,11 +110,30 @@ pub struct RepositorySnapshot {
     pub repository_id: i64,
     pub configured: bool,
     pub author_configured: bool,
-    pub active_job: bool,
     pub cleanup_pending: bool,
     pub queued: Vec<QueuedTask>,
     pub delivery: Option<DeliverySettings>,
-    pub delivery_task: Option<DeliveryTaskSnapshot>,
+    /// Every Task in delivery or review, ordered by Task identifier.
+    pub delivery_tasks: Vec<DeliveryTaskSnapshot>,
+    /// A merge is running or dispatched without a final outcome in this
+    /// repository. Only one merge may be in flight per repository.
+    pub merge_pending: bool,
+}
+
+impl RepositorySnapshot {
+    pub fn delivery_task(&self) -> Option<&DeliveryTaskSnapshot> {
+        self.delivery_tasks.first()
+    }
+
+    pub fn delivery_task_mut(&mut self) -> Option<&mut DeliveryTaskSnapshot> {
+        self.delivery_tasks.first_mut()
+    }
+
+    pub fn delivery_task_for(&self, task_id: i64) -> Option<&DeliveryTaskSnapshot> {
+        self.delivery_tasks
+            .iter()
+            .find(|delivery| delivery.task.id == task_id)
+    }
 }
 
 /// Load the facts that decide the next action for every registered repository.
@@ -149,11 +168,11 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
             [repository_id],
             |row| row.get(0),
         )?;
-        let active_job: i64 = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM code_jobs WHERE repository_id = ?1 AND status = ?2) \
-             OR EXISTS(SELECT 1 FROM delivery_jobs WHERE repository_id = ?1 AND status = ?2) \
-             OR EXISTS(SELECT 1 FROM notify_jobs WHERE repository_id = ?1 AND status = ?2)",
-            params![repository_id, RUNNING],
+        let merge_pending: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delivery_jobs \
+             WHERE repository_id = ?1 AND kind = ?2 \
+               AND (status = ?3 OR dispatched = 1))",
+            params![repository_id, MERGE, RUNNING],
             |row| row.get(0),
         )?;
         let cleanup_pending: i64 = connection.query_row(
@@ -177,42 +196,46 @@ pub fn reconciliation_snapshots(connection: &Connection) -> Result<Vec<Repositor
         drop(statement);
 
         let delivery = get_delivery_settings(connection, repository_id)?;
-        let delivery_task = match get_checked_task(connection, repository_id)? {
-            Some(task) => Some(load_delivery_task(connection, task)?),
-            None => None,
-        };
+        let delivery_tasks = get_checked_tasks(connection, repository_id)?
+            .into_iter()
+            .map(|task| load_delivery_task(connection, task))
+            .collect::<Result<Vec<_>>>()?;
         snapshots.push(RepositorySnapshot {
             repository_id,
             configured: configured != 0,
             author_configured: author_configured != 0,
-            active_job: active_job != 0,
             cleanup_pending: cleanup_pending != 0,
             queued,
             delivery,
-            delivery_task,
+            delivery_tasks,
+            merge_pending: merge_pending != 0,
         });
     }
     transaction.commit()?;
     Ok(snapshots)
 }
 
-pub(crate) fn get_checked_task(
-    connection: &Connection,
-    repository_id: i64,
-) -> Result<Option<Task>> {
-    connection
-        .query_row(
-            "SELECT id, repository_id, base_sha, title, instructions, acceptance, \
-                    acceptance_checks, status, candidate_sha, failure, \
-                    published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
-             FROM tasks WHERE repository_id = ?1 AND status IN (?2, ?3) AND delivery_pending = 1 \
-             ORDER BY id LIMIT 1",
+/// Every Task in delivery or review whose bound delivery facts still decide
+/// repository work, ordered by Task identifier.
+pub(crate) fn get_checked_tasks(connection: &Connection, repository_id: i64) -> Result<Vec<Task>> {
+    let mut statement = connection.prepare(
+        "SELECT id, repository_id, base_sha, title, instructions, acceptance, \
+                acceptance_checks, status, candidate_sha, failure, \
+                published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
+         FROM tasks WHERE repository_id = ?1 AND status IN (?2, ?3) AND delivery_pending = 1 \
+         ORDER BY id",
+    )?;
+    let tasks = statement
+        .query_map(
             params![repository_id, CHECKED, AWAITING_DECISION],
             stored_task_row,
-        )
-        .optional()?
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    tasks
+        .into_iter()
         .map(StoredTask::into_task)
-        .transpose()
+        .collect::<Result<Vec<_>>>()
 }
 
 pub fn admit_task(

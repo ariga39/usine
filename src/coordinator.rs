@@ -16,9 +16,26 @@ use crate::store::{self, CodeJobStatus, Task, TaskStatus};
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_POLL_SECONDS: u64 = 10;
 
+/// Default local VM concurrency for one daemon.
+pub const DEFAULT_MAX_CONCURRENT_CODE_JOBS: usize = 2;
+
+/// What one claimed run consumes besides its Task slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    /// A local implementer/verifier `CodeJob` that occupies a VM slot.
+    CodeJob,
+    /// Publication or observation work that needs no local VM.
+    Delivery,
+    /// A GitHub merge; at most one runs per repository.
+    Merge,
+    /// A bounded orchestrator wakeup.
+    Notify,
+}
+
 #[derive(Clone)]
 struct ActiveRun {
     repository_id: i64,
+    kind: RunKind,
     cancel: CancellationToken,
     finished: CancellationToken,
 }
@@ -31,6 +48,7 @@ enum Claim {
 
 struct CoordinatorState {
     runs: HashMap<i64, ActiveRun>,
+    merging: std::collections::HashSet<i64>,
     manual: std::collections::HashSet<i64>,
     campaign_releases: std::collections::HashSet<i64>,
     campaign_notifications: std::collections::HashSet<i64>,
@@ -41,6 +59,7 @@ pub struct Coordinator {
     engine: Arc<Engine>,
     delivery: Arc<DeliveryRuntime>,
     state: Mutex<CoordinatorState>,
+    max_concurrent_code_jobs: usize,
     wake: Arc<Notify>,
     shutdown: CancellationToken,
     tracker: TaskTracker,
@@ -48,6 +67,11 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn new(engine: Arc<Engine>) -> Self {
+        Self::with_max_concurrent_code_jobs(engine, DEFAULT_MAX_CONCURRENT_CODE_JOBS)
+    }
+
+    pub fn with_max_concurrent_code_jobs(engine: Arc<Engine>, limit: usize) -> Self {
+        assert!(limit > 0, "max_concurrent_code_jobs must be positive");
         let delivery = Arc::new(
             DeliveryRuntime::new(Arc::clone(&engine))
                 .unwrap_or_else(|_| DeliveryRuntime::with_disabled(Arc::clone(&engine))),
@@ -57,10 +81,12 @@ impl Coordinator {
             delivery,
             state: Mutex::new(CoordinatorState {
                 runs: HashMap::new(),
+                merging: std::collections::HashSet::new(),
                 manual: std::collections::HashSet::new(),
                 campaign_releases: std::collections::HashSet::new(),
                 campaign_notifications: std::collections::HashSet::new(),
             }),
+            max_concurrent_code_jobs: limit,
             wake: Arc::new(Notify::new()),
             shutdown: CancellationToken::new(),
             tracker: TaskTracker::new(),
@@ -200,34 +226,37 @@ impl Coordinator {
                 .engine
                 .with(|connection| store::get_task(connection, task_id))?;
             match task.status {
-                TaskStatus::Admitted => match self.claim(task_id, task.repository_id, true) {
-                    Claim::AlreadyActive(run) => {
-                        run.finished.cancelled().await;
+                TaskStatus::Admitted => {
+                    match self.claim(task_id, task.repository_id, RunKind::CodeJob, true) {
+                        Claim::AlreadyActive(run) => {
+                            run.finished.cancelled().await;
+                        }
+                        Claim::Busy => {
+                            return Err(Error::conflict(format!(
+                                "task {task_id} cannot start: the local CodeJob limit is reached \
+                             or repository {} work is already active",
+                                task.repository_id
+                            )));
+                        }
+                        Claim::Claimed(run) => {
+                            let prepared = tokio::select! {
+                                biased;
+                                _ = run.cancel.cancelled() => None,
+                                _ = self.shutdown.cancelled() => None,
+                                result = self.engine.prepare(task_id) => Some(result),
+                            };
+                            let result = match prepared {
+                                None => Err(Error::conflict(format!(
+                                    "task {task_id} was stopped before its CodeJob started"
+                                ))),
+                                Some(Err(error)) => Err(error),
+                                Some(Ok(prepared)) => self.execute_prepared(prepared, &run).await,
+                            };
+                            self.finish_run(task_id, true);
+                            return result;
+                        }
                     }
-                    Claim::Busy => {
-                        return Err(Error::conflict(format!(
-                            "repository {} already has an active CodeJob",
-                            task.repository_id
-                        )));
-                    }
-                    Claim::Claimed(run) => {
-                        let prepared = tokio::select! {
-                            biased;
-                            _ = run.cancel.cancelled() => None,
-                            _ = self.shutdown.cancelled() => None,
-                            result = self.engine.prepare(task_id) => Some(result),
-                        };
-                        let result = match prepared {
-                            None => Err(Error::conflict(format!(
-                                "task {task_id} was stopped before its CodeJob started"
-                            ))),
-                            Some(Err(error)) => Err(error),
-                            Some(Ok(prepared)) => self.execute_prepared(prepared, &run).await,
-                        };
-                        self.finish_run(task_id, true);
-                        return result;
-                    }
-                },
+                }
                 TaskStatus::Cancelled => {
                     return Err(Error::conflict(format!(
                         "task {task_id} is cancelled and cannot run"
@@ -326,136 +355,137 @@ impl Coordinator {
             if self.shutdown.is_cancelled() {
                 break;
             }
-            match reconcile::decide(&snapshot) {
-                Decision::Idle => {}
-                Decision::StartCodeJob { task_id } => {
-                    self.start_automatic(snapshot.repository_id, task_id, CodeJobRequest::Initial);
-                }
-                Decision::StartRepairCodeJob {
+            for decision in reconcile::decide_all(&snapshot) {
+                self.dispatch(snapshot.repository_id, decision)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch(self: &Arc<Self>, repository_id: i64, decision: Decision) -> Result<()> {
+        match decision {
+            Decision::Idle => {}
+            Decision::StartCodeJob { task_id } => {
+                self.start_automatic(repository_id, task_id, CodeJobRequest::Initial);
+            }
+            Decision::StartRepairCodeJob {
+                task_id,
+                reviewed_sha,
+                review_id,
+            } => {
+                self.start_automatic(
+                    repository_id,
                     task_id,
-                    reviewed_sha,
-                    review_id,
-                } => {
-                    self.start_automatic(
-                        snapshot.repository_id,
-                        task_id,
-                        CodeJobRequest::Repair {
-                            reviewed_sha,
-                            review_id,
-                        },
-                    );
-                }
-                Decision::StartSyncCodeJob {
+                    CodeJobRequest::Repair {
+                        reviewed_sha,
+                        review_id,
+                    },
+                );
+            }
+            Decision::StartSyncCodeJob {
+                task_id,
+                expected_sha,
+                base_sha,
+            } => {
+                self.start_automatic(
+                    repository_id,
                     task_id,
-                    expected_sha,
-                    base_sha,
-                } => {
-                    self.start_automatic(
-                        snapshot.repository_id,
-                        task_id,
-                        CodeJobRequest::Sync {
-                            candidate_sha: expected_sha,
-                            base_sha,
-                        },
-                    );
-                }
-                Decision::StartNotifyJob {
+                    CodeJobRequest::Sync {
+                        candidate_sha: expected_sha,
+                        base_sha,
+                    },
+                );
+            }
+            Decision::StartNotifyJob {
+                task_id,
+                sha,
+                review_id,
+            } => {
+                self.start_notify(repository_id, task_id, sha, review_id);
+            }
+            Decision::StartAdoptNotifyJob { task_id, sha } => {
+                self.start_adopt_notify(repository_id, task_id, sha);
+            }
+            Decision::StartAdoptCodeJob { task_id, sha } => {
+                self.start_automatic(
+                    repository_id,
                     task_id,
-                    sha,
-                    review_id,
-                } => {
-                    self.start_notify(snapshot.repository_id, task_id, sha, review_id);
-                }
-                Decision::StartAdoptNotifyJob { task_id, sha } => {
-                    self.start_adopt_notify(snapshot.repository_id, task_id, sha);
-                }
-                Decision::StartAdoptCodeJob { task_id, sha } => {
-                    self.start_automatic(
-                        snapshot.repository_id,
-                        task_id,
-                        CodeJobRequest::Adopt { head_sha: sha },
-                    );
-                }
-                Decision::StartCheckFailureNotifyJob {
+                    CodeJobRequest::Adopt { head_sha: sha },
+                );
+            }
+            Decision::StartCheckFailureNotifyJob {
+                task_id,
+                sha,
+                failed_run_ids,
+            } => {
+                self.start_check_failure_notify(repository_id, task_id, sha, failed_run_ids);
+            }
+            Decision::StartCheckFailureRepairCodeJob {
+                task_id,
+                reviewed_sha,
+                failed_run_ids,
+            } => {
+                self.start_automatic(
+                    repository_id,
                     task_id,
-                    sha,
-                    failed_run_ids,
-                } => {
-                    self.start_check_failure_notify(
-                        snapshot.repository_id,
-                        task_id,
-                        sha,
+                    CodeJobRequest::CheckFailureRepair {
+                        reviewed_sha,
                         failed_run_ids,
-                    );
-                }
-                Decision::StartCheckFailureRepairCodeJob {
+                    },
+                );
+            }
+            Decision::StartPublishJob {
+                task_id,
+                expected_sha,
+            } => {
+                self.start_delivery(
+                    repository_id,
                     task_id,
-                    reviewed_sha,
-                    failed_run_ids,
-                } => {
-                    self.start_automatic(
-                        snapshot.repository_id,
-                        task_id,
-                        CodeJobRequest::CheckFailureRepair {
-                            reviewed_sha,
-                            failed_run_ids,
-                        },
-                    );
-                }
-                Decision::StartPublishJob {
+                    DeliveryAction::Publish { expected_sha },
+                );
+            }
+            Decision::FinishReviewedPr {
+                task_id,
+                expected_sha,
+            } => {
+                self.start_delivery(
+                    repository_id,
                     task_id,
-                    expected_sha,
-                } => {
-                    self.start_delivery(
-                        snapshot.repository_id,
-                        task_id,
-                        DeliveryAction::Publish { expected_sha },
-                    );
-                }
-                Decision::FinishReviewedPr {
+                    DeliveryAction::FinishReviewed { expected_sha },
+                );
+            }
+            Decision::ConfirmMerged { task_id } => {
+                let Some(expected_sha) = self
+                    .engine
+                    .with(|connection| store::get_task(connection, task_id))?
+                    .candidate_sha
+                else {
+                    return Ok(());
+                };
+                self.start_delivery(
+                    repository_id,
                     task_id,
-                    expected_sha,
-                } => {
-                    self.start_delivery(
-                        snapshot.repository_id,
-                        task_id,
-                        DeliveryAction::FinishReviewed { expected_sha },
-                    );
-                }
-                Decision::ConfirmMerged { task_id } => {
-                    let Some(expected_sha) = snapshot
-                        .delivery_task
-                        .as_ref()
-                        .and_then(|delivery| delivery.task.candidate_sha.clone())
-                    else {
-                        continue;
-                    };
-                    self.start_delivery(
-                        snapshot.repository_id,
-                        task_id,
-                        DeliveryAction::ConfirmMerged { expected_sha },
-                    );
-                }
-                Decision::StartMergeJob {
+                    DeliveryAction::ConfirmMerged { expected_sha },
+                );
+            }
+            Decision::StartMergeJob {
+                task_id,
+                expected_sha,
+                pr_number,
+            } => {
+                self.start_delivery(
+                    repository_id,
                     task_id,
-                    expected_sha,
-                    pr_number,
-                } => {
-                    self.start_delivery(
-                        snapshot.repository_id,
-                        task_id,
-                        DeliveryAction::Merge {
-                            expected_sha,
-                            pr_number,
-                        },
-                    );
-                }
-                Decision::FailTask { task_id, failure } => {
-                    self.engine.with(|connection| {
-                        store::fail_delivery_task(connection, task_id, &failure)
-                    })?;
-                    self.wake();
-                }
+                    DeliveryAction::Merge {
+                        expected_sha,
+                        pr_number,
+                    },
+                );
+            }
+            Decision::FailTask { task_id, failure } => {
+                self.engine
+                    .with(|connection| store::fail_delivery_task(connection, task_id, &failure))?;
+                self.wake();
             }
         }
         Ok(())
@@ -468,7 +498,7 @@ impl Coordinator {
         sha: String,
         review_id: i64,
     ) {
-        let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
+        let Claim::Claimed(run) = self.claim(task_id, repository_id, RunKind::Notify, false) else {
             return;
         };
         let coordinator = Arc::clone(self);
@@ -500,7 +530,7 @@ impl Coordinator {
     }
 
     fn start_adopt_notify(self: &Arc<Self>, repository_id: i64, task_id: i64, sha: String) {
-        let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
+        let Claim::Claimed(run) = self.claim(task_id, repository_id, RunKind::Notify, false) else {
             return;
         };
         let coordinator = Arc::clone(self);
@@ -538,7 +568,7 @@ impl Coordinator {
         sha: String,
         failed_run_ids: Vec<i64>,
     ) {
-        let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
+        let Claim::Claimed(run) = self.claim(task_id, repository_id, RunKind::Notify, false) else {
             return;
         };
         let coordinator = Arc::clone(self);
@@ -648,7 +678,12 @@ impl Coordinator {
     }
 
     fn start_delivery(self: &Arc<Self>, repository_id: i64, task_id: i64, action: DeliveryAction) {
-        let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
+        let kind = if matches!(action, DeliveryAction::Merge { .. }) {
+            RunKind::Merge
+        } else {
+            RunKind::Delivery
+        };
+        let Claim::Claimed(run) = self.claim(task_id, repository_id, kind, false) else {
             return;
         };
         let coordinator = Arc::clone(self);
@@ -720,7 +755,8 @@ impl Coordinator {
         task_id: i64,
         request: CodeJobRequest,
     ) {
-        let Claim::Claimed(run) = self.claim(task_id, repository_id, false) else {
+        let Claim::Claimed(run) = self.claim(task_id, repository_id, RunKind::CodeJob, false)
+        else {
             return;
         };
         let coordinator = Arc::clone(self);
@@ -787,7 +823,7 @@ impl Coordinator {
         });
     }
 
-    fn claim(&self, task_id: i64, repository_id: i64, manual: bool) -> Claim {
+    fn claim(&self, task_id: i64, repository_id: i64, kind: RunKind, manual: bool) -> Claim {
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(_) => return Claim::Busy,
@@ -801,15 +837,24 @@ impl Coordinator {
         if let Some(run) = state.runs.get(&task_id) {
             return Claim::AlreadyActive(run.clone());
         }
-        if state
-            .runs
-            .values()
-            .any(|run| run.repository_id == repository_id)
-        {
+        if kind == RunKind::CodeJob {
+            // No more than the configured number of local CodeJobs across the
+            // daemon, regardless of which repositories own them.
+            let running = state
+                .runs
+                .values()
+                .filter(|run| run.kind == RunKind::CodeJob)
+                .count();
+            if running >= self.max_concurrent_code_jobs {
+                return Claim::Busy;
+            }
+        }
+        if kind == RunKind::Merge && !state.merging.insert(repository_id) {
             return Claim::Busy;
         }
         let run = ActiveRun {
             repository_id,
+            kind,
             cancel: CancellationToken::new(),
             finished: CancellationToken::new(),
         };
@@ -831,6 +876,11 @@ impl Coordinator {
             .ok()
             .and_then(|mut state| state.runs.remove(&task_id));
         if let Some(run) = run {
+            if run.kind == RunKind::Merge {
+                if let Ok(mut state) = self.state.lock() {
+                    state.merging.remove(&run.repository_id);
+                }
+            }
             run.finished.cancel();
         }
         if wake {
@@ -903,7 +953,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
-    use super::{ActiveRun, Coordinator, DeliveryAction, retries_publication};
+    use super::{ActiveRun, Claim, Coordinator, DeliveryAction, RunKind, retries_publication};
     use crate::codejob::Engine;
     use crate::error::Error;
     use crate::store::{
@@ -912,6 +962,65 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     const CANDIDATE: &str = "2222222222222222222222222222222222222222";
+
+    fn claim_coordinator(limit: usize) -> (TempDir, Arc<Coordinator>) {
+        let temporary = TempDir::new().expect("temp");
+        let connection = store::open(temporary.path()).expect("database");
+        let engine = Arc::new(
+            Engine::new(
+                temporary.path().to_path_buf(),
+                Arc::new(Mutex::new(connection)),
+                "msb".to_owned(),
+            )
+            .expect("engine"),
+        );
+        (
+            temporary,
+            Arc::new(Coordinator::with_max_concurrent_code_jobs(engine, limit)),
+        )
+    }
+
+    #[test]
+    fn same_repository_code_jobs_share_the_daemon_cap() {
+        let (_temporary, coordinator) = claim_coordinator(2);
+        assert!(matches!(
+            coordinator.claim(1, 10, RunKind::CodeJob, false),
+            Claim::Claimed(_)
+        ));
+        assert!(matches!(
+            coordinator.claim(2, 10, RunKind::CodeJob, false),
+            Claim::Claimed(_)
+        ));
+        assert!(
+            matches!(
+                coordinator.claim(3, 10, RunKind::CodeJob, false),
+                Claim::Busy
+            ),
+            "a third same-repository CodeJob must wait at the daemon cap"
+        );
+        coordinator.finish_run(1, false);
+        assert!(matches!(
+            coordinator.claim(3, 10, RunKind::CodeJob, false),
+            Claim::Claimed(_)
+        ));
+    }
+
+    #[test]
+    fn one_merge_runs_per_repository() {
+        let (_temporary, coordinator) = claim_coordinator(2);
+        assert!(matches!(
+            coordinator.claim(1, 10, RunKind::Merge, false),
+            Claim::Claimed(_)
+        ));
+        assert!(
+            matches!(coordinator.claim(2, 10, RunKind::Merge, false), Claim::Busy),
+            "a same-repository MergeJob must wait for the first outcome"
+        );
+        assert!(matches!(
+            coordinator.claim(3, 11, RunKind::Merge, false),
+            Claim::Claimed(_)
+        ));
+    }
 
     #[test]
     fn only_publication_uses_the_transient_retry_policy() {
@@ -1026,6 +1135,7 @@ mod tests {
         let coordinator = Arc::new(Coordinator::new(engine));
         let run = ActiveRun {
             repository_id: repository.id,
+            kind: super::RunKind::Merge,
             cancel: CancellationToken::new(),
             finished: CancellationToken::new(),
         };

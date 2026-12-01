@@ -30,7 +30,7 @@ pub const LOCK_FILE: &str = "usine.lock";
 pub const SOCKET_FILE: &str = "usine.sock";
 
 /// Run the daemon until `SIGINT` or `SIGTERM` requests a clean shutdown.
-pub async fn run(state_dir: PathBuf) -> Result<()> {
+pub async fn run(state_dir: PathBuf, max_concurrent_code_jobs: usize) -> Result<()> {
     prepare_state_directory(&state_dir)?;
     let state_dir = fs::canonicalize(&state_dir).map_err(|error| {
         Error::internal(format!(
@@ -46,7 +46,10 @@ pub async fn run(state_dir: PathBuf) -> Result<()> {
         connection,
         sandbox::executable(),
     )?);
-    let coordinator = Arc::new(Coordinator::new(Arc::clone(&engine)));
+    let coordinator = Arc::new(Coordinator::with_max_concurrent_code_jobs(
+        Arc::clone(&engine),
+        max_concurrent_code_jobs,
+    ));
     coordinator.recover().await?;
     coordinator.start();
     let socket_path = state_dir.join(SOCKET_FILE);

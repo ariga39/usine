@@ -1422,21 +1422,7 @@ impl DeliveryRuntime {
             ))
         })?;
         self.client()?;
-        self.ensure_ownership(task_id, repository.id)?;
         Ok((task, repository.common_dir, settings))
-    }
-
-    /// Require this daemon's durable delivery Task to own the repository.
-    fn ensure_ownership(&self, task_id: i64, repository_id: i64) -> Result<()> {
-        match self
-            .engine
-            .with(|connection| store::repository_delivery_owner(connection, repository_id))?
-        {
-            Some(owner) if owner == task_id => Ok(()),
-            _ => Err(Error::busy(format!(
-                "repository {repository_id} already has a different active delivery Task"
-            ))),
-        }
     }
 }
 
@@ -2569,7 +2555,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn awaiting_delivery_blocks_engine_prepare_for_another_task() {
+    async fn awaiting_delivery_allows_engine_prepare_for_another_task() {
         let fixture = Fixture::new(false).await;
         let control = RunControl::detached();
         fixture
@@ -2596,12 +2582,12 @@ exit 0
                 )
             })
             .expect("second task");
-        let error = match fixture.runtime.engine.prepare(second.id).await {
-            Ok(_) => panic!("a pending delivery Task must hold the repository"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, crate::error::Error::Conflict(_)));
-        assert!(error.to_string().contains("active delivery Task"));
+        fixture
+            .runtime
+            .engine
+            .prepare(second.id)
+            .await
+            .expect("an independent queued Task may start while a PR awaits review");
     }
 
     #[tokio::test]
@@ -2924,8 +2910,7 @@ exit 0
             .expect("repository snapshot");
         assert_eq!(
             snapshot
-                .delivery_task
-                .as_ref()
+                .delivery_task()
                 .expect("delivery task")
                 .pr
                 .as_ref()
@@ -4759,17 +4744,6 @@ exit 0
                 })
                 .expect("dispatch")
         );
-        assert_eq!(
-            fixture
-                .runtime
-                .engine
-                .with(|connection| {
-                    store::repository_delivery_owner(connection, task.repository_id)
-                })
-                .expect("owner"),
-            Some(task.id),
-            "an unresolved dispatched merge keeps durable delivery ownership"
-        );
     }
 
     #[tokio::test]
@@ -4821,17 +4795,6 @@ exit 0
                     store::delivery_merge_dispatched(connection, fixture.task_id)
                 })
                 .expect("dispatch")
-        );
-        assert_eq!(
-            fixture
-                .runtime
-                .engine
-                .with(|connection| {
-                    store::repository_delivery_owner(connection, task.repository_id)
-                })
-                .expect("owner"),
-            None,
-            "a settled known merge failure releases durable delivery ownership"
         );
     }
 
@@ -4902,17 +4865,6 @@ exit 0
                 .expect("task");
             assert_eq!(interrupted.status, TaskStatus::Checked);
             assert!(interrupted.delivery_pending);
-            assert_eq!(
-                fixture
-                    .runtime
-                    .engine
-                    .with(|connection| {
-                        store::repository_delivery_owner(connection, interrupted.repository_id)
-                    })
-                    .expect("owner"),
-                Some(interrupted.id),
-                "the crash leaves durable delivery ownership"
-            );
 
             fixture
                 .runtime
@@ -4936,17 +4888,6 @@ exit 0
                     })
                     .expect("dispatch"),
                 "recovery clears the settled dispatch"
-            );
-            assert_eq!(
-                fixture
-                    .runtime
-                    .engine
-                    .with(|connection| {
-                        store::repository_delivery_owner(connection, settled.repository_id)
-                    })
-                    .expect("owner"),
-                None,
-                "recovery releases durable delivery ownership"
             );
         }
     }
@@ -5470,37 +5411,18 @@ exit 0
     }
 
     #[tokio::test]
-    async fn cancel_releases_durable_delivery_ownership() {
+    async fn cancel_terminates_pending_delivery() {
         let fixture = Fixture::new(false).await;
         let task = fixture
             .runtime
             .engine
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
-        assert_eq!(
-            fixture
-                .runtime
-                .engine
-                .with(|connection| {
-                    store::repository_delivery_owner(connection, task.repository_id)
-                })
-                .expect("owner"),
-            Some(task.id)
-        );
+        assert!(task.delivery_pending);
 
         let coordinator = crate::coordinator::Coordinator::new(Arc::clone(&fixture.runtime.engine));
         let cancelled = coordinator.cancel_task(task.id).await.expect("cancel");
         assert_eq!(cancelled.status, TaskStatus::Cancelled);
-        assert_eq!(
-            fixture
-                .runtime
-                .engine
-                .with(|connection| {
-                    store::repository_delivery_owner(connection, cancelled.repository_id)
-                })
-                .expect("owner"),
-            None
-        );
     }
 
     #[tokio::test]
@@ -6065,7 +5987,11 @@ exit 0
             .into_iter()
             .find(|snapshot| snapshot.repository_id == 1)
             .expect("repository snapshot");
-        let delivery = snapshot.delivery_task.expect("delivery task");
+        let delivery = snapshot
+            .delivery_tasks
+            .into_iter()
+            .next()
+            .expect("delivery task");
         assert_eq!(
             delivery.pr.expect("pull request").head_sha.as_str(),
             published.as_str(),
@@ -6153,7 +6079,7 @@ exit 0
             .into_iter()
             .find(|snapshot| snapshot.repository_id == 1)
             .expect("repository snapshot");
-        let delivery = snapshot.delivery_task.as_ref().expect("delivery task");
+        let delivery = snapshot.delivery_task().expect("delivery task");
         assert_eq!(
             delivery
                 .pr

@@ -482,7 +482,7 @@ fn map_code_job_error(error: rusqlite::Error, repository_id: i64, repair: bool) 
                 Error::conflict("this review already has a repair CodeJob")
             } else {
                 Error::conflict(format!(
-                    "repository {repository_id} already has an active CodeJob"
+                    "task in repository {repository_id} already has an active CodeJob"
                 ))
             }
         }

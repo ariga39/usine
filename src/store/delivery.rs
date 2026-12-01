@@ -99,6 +99,24 @@ pub fn start_delivery_job(
             "task {task_id} belongs to an abandoned campaign and cannot start new delivery work"
         )));
     }
+    if kind == DeliveryJobKind::Merge {
+        let pending: i64 = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delivery_jobs \
+             WHERE repository_id = ?1 AND kind = ?2 \
+               AND (status = ?3 OR dispatched = 1))",
+            params![
+                repository_id,
+                DeliveryJobKind::Merge.as_str(),
+                CodeJobStatus::Running.as_str()
+            ],
+            |row| row.get(0),
+        )?;
+        if pending != 0 {
+            return Err(Error::conflict(format!(
+                "repository {repository_id} already has a MergeJob awaiting an outcome"
+            )));
+        }
+    }
     let created_at_ms = now_ms()?;
     if let Err(error) = transaction.execute(
         "INSERT INTO delivery_jobs \
@@ -114,21 +132,31 @@ pub fn start_delivery_job(
             created_at_ms
         ],
     ) {
-        return Err(map_delivery_job_error(error, repository_id));
+        return Err(map_delivery_job_error(error, repository_id, kind));
     }
     let job = get_delivery_job(&transaction, transaction.last_insert_rowid())?;
     transaction.commit()?;
     Ok(job)
 }
 
-fn map_delivery_job_error(error: rusqlite::Error, repository_id: i64) -> Error {
+fn map_delivery_job_error(
+    error: rusqlite::Error,
+    repository_id: i64,
+    kind: DeliveryJobKind,
+) -> Error {
     match &error {
         rusqlite::Error::SqliteFailure(code, _)
             if code.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
-            Error::conflict(format!(
-                "repository {repository_id} already has an active delivery job"
-            ))
+            if kind == DeliveryJobKind::Merge {
+                Error::conflict(format!(
+                    "repository {repository_id} already has an active MergeJob"
+                ))
+            } else {
+                Error::conflict(format!(
+                    "task in repository {repository_id} already has an active delivery job"
+                ))
+            }
         }
         _ => Error::Database(error),
     }
@@ -615,27 +643,6 @@ pub fn record_published_pull_request(
     Ok(())
 }
 
-/// Return the Task that currently owns durable delivery for a repository.
-///
-/// Terminal Tasks and Tasks without pending delivery never own the repository,
-/// so cancellation and settlement release the slot with their own durable
-/// status transition.
-pub fn repository_delivery_owner(
-    connection: &Connection,
-    repository_id: i64,
-) -> Result<Option<i64>> {
-    connection
-        .query_row(
-            "SELECT id FROM tasks \
-             WHERE repository_id = ?1 AND status IN (?2, ?3) AND delivery_pending = 1 \
-             ORDER BY id LIMIT 1",
-            params![repository_id, CHECKED, AWAITING_DECISION],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(Error::from)
-}
-
 /// Tasks whose open pull request still needs GitHub review and check facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryObservation {
@@ -888,7 +895,7 @@ mod tests {
             .expect("repository snapshot");
         assert!(snapshot.delivery.is_some());
         assert!(
-            snapshot.delivery_task.is_none(),
+            snapshot.delivery_tasks.is_empty(),
             "a terminal local-only checked task must not become delivery work"
         );
         assert_eq!(
@@ -1018,6 +1025,94 @@ mod tests {
     }
 
     #[test]
+    fn a_second_merge_waits_until_an_uncertain_merge_is_settled() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let first = checked_task(&mut connection);
+        let repository_id = get_task(&connection, first)
+            .expect("first task")
+            .repository_id;
+        let second = admit_task(
+            &mut connection,
+            repository_id,
+            SHA,
+            Vec::new(),
+            TaskAuthorization { merge: false },
+        )
+        .expect("second task");
+        let settings = get_delivery_settings(&connection, repository_id)
+            .expect("settings")
+            .expect("delivery");
+        connection
+            .execute(
+                "UPDATE tasks SET status = 'checked', candidate_sha = ?1, published_sha = ?1, \
+                     branch = 'usine/test/task-2', delivery_pending = 1, delivery = ?2 \
+                 WHERE id = ?3",
+                rusqlite::params![
+                    CANDIDATE,
+                    serde_json::to_string(&settings).expect("json"),
+                    second.id
+                ],
+            )
+            .expect("second delivery task");
+        let first_job = start_delivery_job(
+            &mut connection,
+            repository_id,
+            first,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(12),
+        )
+        .expect("first merge");
+        dispatch_delivery_job(&mut connection, first_job.id).expect("dispatch first");
+        finish_delivery_job(
+            &mut connection,
+            first_job.id,
+            CodeJobStatus::Interrupted,
+            Some("response was lost"),
+        )
+        .expect("uncertain first merge");
+
+        let snapshot = reconciliation_snapshots(&connection)
+            .expect("snapshots")
+            .into_iter()
+            .find(|snapshot| snapshot.repository_id == repository_id)
+            .expect("snapshot");
+        assert!(snapshot.merge_pending);
+        assert_eq!(
+            snapshot
+                .delivery_tasks
+                .iter()
+                .map(|delivery| delivery.task.id)
+                .collect::<Vec<_>>(),
+            vec![first, second.id],
+            "every same-repository delivery Task stays observable"
+        );
+
+        let error = start_delivery_job(
+            &mut connection,
+            repository_id,
+            second.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(13),
+        )
+        .expect_err("uncertain merge keeps the repository merge queue closed");
+        assert!(error.to_string().contains("awaiting an outcome"), "{error}");
+
+        clear_delivery_job_dispatch(&mut connection, first_job.id).expect("settle old dispatch");
+        start_delivery_job(
+            &mut connection,
+            repository_id,
+            second.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(13),
+        )
+        .expect("the settled merge releases the queue");
+    }
+
+    #[test]
     fn stale_merge_failure_does_not_settle_a_newer_interrupted_dispatch() {
         let temporary = TempDir::new().expect("temp");
         let mut connection = open(temporary.path()).expect("database");
@@ -1040,6 +1135,7 @@ mod tests {
             Some("older merge rejected"),
         )
         .expect("older rejection");
+        clear_delivery_job_dispatch(&mut connection, old.id).expect("retire old dispatch");
         let newer = start_delivery_job(
             &mut connection,
             task.repository_id,
