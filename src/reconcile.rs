@@ -226,23 +226,15 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
         return false;
     }
     for name in &proposal.required_checks {
-        let mut found = false;
-        for check in proposal
+        let latest = proposal
             .head_checks
             .iter()
             .filter(|check| &check.name == name)
-        {
-            found = true;
-            if !check.status.eq_ignore_ascii_case("completed")
-                || !check
-                    .conclusion
-                    .as_deref()
-                    .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
-            {
-                return false;
-            }
-        }
-        if !found {
+            .max_by_key(|check| check.run_id);
+        let Some(latest) = latest else {
+            return false;
+        };
+        if !check_passed_parts(&latest.status, latest.conclusion.as_deref()) {
             return false;
         }
     }
@@ -639,29 +631,31 @@ pub fn latest_commented<'a>(
 }
 
 /// Whether every selected CI check passed on the exact candidate commit.
+///
+/// Each name is judged by its latest run ID on that commit, so a rerun
+/// supersedes an earlier failure. A latest run that is still pending keeps the
+/// caller waiting instead of failing.
 pub fn selected_checks_pass(
     settings: &DeliverySettings,
     snapshot: &DeliveryTaskSnapshot,
     sha: &str,
 ) -> bool {
     settings.checks.iter().all(|name| {
-        let mut found = false;
-        for check in snapshot.checks_for(sha).filter(|check| check.name == *name) {
-            found = true;
-            if !check_passed(check) {
-                return false;
-            }
-        }
-        found
+        snapshot
+            .checks_for(sha)
+            .filter(|check| check.name == *name)
+            .max_by_key(|check| check.run_id)
+            .is_some_and(check_passed)
     })
 }
 
 fn check_passed(check: &CheckFact) -> bool {
-    check.status.eq_ignore_ascii_case("completed")
-        && check
-            .conclusion
-            .as_deref()
-            .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
+    check_passed_parts(&check.status, check.conclusion.as_deref())
+}
+
+fn check_passed_parts(status: &str, conclusion: Option<&str>) -> bool {
+    status.eq_ignore_ascii_case("completed")
+        && conclusion.is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("success"))
 }
 
 /// Trusted review outcome over one exact head SHA.
@@ -1352,11 +1346,37 @@ mod tests {
     }
 
     #[test]
-    fn newer_success_does_not_hide_a_current_same_name_failure() {
+    fn latest_success_clears_an_earlier_failed_run() {
         let mut snapshot = approved_snapshot();
         snapshot.delivery_task.as_mut().expect("task").checks = vec![
             check_run(10, CANDIDATE, "completed", Some("failure")),
             check_run(11, CANDIDATE, "completed", Some("success")),
+        ];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn latest_failure_blocks_after_an_earlier_success() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run(10, CANDIDATE, "completed", Some("success")),
+            check_run(11, CANDIDATE, "completed", Some("failure")),
+        ];
+        assert_eq!(decide(&snapshot), Decision::Idle);
+    }
+
+    #[test]
+    fn latest_pending_run_waits_after_an_earlier_success() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            check_run(10, CANDIDATE, "completed", Some("success")),
+            check_run(11, CANDIDATE, "in_progress", None),
         ];
         assert_eq!(decide(&snapshot), Decision::Idle);
     }
@@ -1982,6 +2002,52 @@ mod tests {
             campaign_evidence_satisfied(&campaign),
             "a failed attempt does not block a later verified correction of the same gap"
         );
+    }
+
+    #[test]
+    fn a_campaign_check_is_judged_by_its_latest_run() {
+        use crate::store::{CampaignDeliveryEvidence, NotifyHeadCheck};
+
+        let head_check = |run_id: i64, status: &str, conclusion: Option<&str>| NotifyHeadCheck {
+            name: "compte-rendu".to_owned(),
+            run_id,
+            status: status.to_owned(),
+            conclusion: conclusion.map(str::to_owned),
+        };
+        let delivered = |head_checks| {
+            let mut proposal =
+                campaign_proposal(1, "root", 1, Some(TaskStatus::Merged), Vec::new());
+            let candidate = proposal.task_candidate_sha.clone().expect("candidate");
+            proposal.delivery_configured = true;
+            proposal.delivery_base_branch = Some("main".to_owned());
+            proposal.required_checks = vec!["compte-rendu".to_owned()];
+            proposal.delivery = Some(CampaignDeliveryEvidence {
+                branch: Some("usine/test-namespace/task-7".to_owned()),
+                published_sha: Some(candidate.clone()),
+                pr_number: Some(9),
+                pr_url: Some("https://example.invalid/pull/9".to_owned()),
+                pr_state: Some("closed".to_owned()),
+                pr_head_sha: Some(candidate.clone()),
+                pr_head_ref: Some("usine/test-namespace/task-7".to_owned()),
+                pr_base_branch: Some("main".to_owned()),
+                pr_merged: true,
+            });
+            proposal.head_checks = head_checks;
+            campaign(vec![proposal])
+        };
+
+        assert!(campaign_evidence_satisfied(&delivered(vec![
+            head_check(10, "completed", Some("failure")),
+            head_check(11, "completed", Some("success")),
+        ])));
+        assert!(!campaign_evidence_satisfied(&delivered(vec![
+            head_check(10, "completed", Some("success")),
+            head_check(11, "completed", Some("failure")),
+        ])));
+        assert!(!campaign_evidence_satisfied(&delivered(vec![
+            head_check(10, "completed", Some("success")),
+            head_check(11, "in_progress", None),
+        ])));
     }
 
     #[test]
