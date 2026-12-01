@@ -3153,7 +3153,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_observations_block_merge() {
+    async fn rerun_success_unblocks_merge_after_an_earlier_failure() {
         let fixture = Fixture::new(true).await;
         let control = RunControl::detached();
         fixture
@@ -3181,11 +3181,54 @@ mod tests {
                 "conclusion": "success",
             }),
         ];
+        fixture
+            .runtime
+            .merge(fixture.task_id, &fixture.candidate, 1, &control)
+            .await
+            .expect("the latest passing rerun releases the merge");
+        assert_eq!(fixture.merges.lock().expect("merges").len(), 1);
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Merged);
+    }
+
+    #[tokio::test]
+    async fn latest_failed_rerun_still_blocks_merge() {
+        let fixture = Fixture::new(true).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        fixture.approve();
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe approved");
+        *fixture.checks.lock().expect("checks") = vec![
+            json!({
+                "id": 10,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "success",
+            }),
+            json!({
+                "id": 11,
+                "name": "compte-rendu",
+                "status": "completed",
+                "conclusion": "failure",
+            }),
+        ];
         let error = fixture
             .runtime
             .merge(fixture.task_id, &fixture.candidate, 1, &control)
             .await
-            .expect_err("re-run failure must block merge");
+            .expect_err("the latest failing run must block merge");
         assert!(matches!(error, crate::error::Error::Busy(_)));
         assert!(fixture.merges.lock().expect("merges").is_empty());
         let task = fixture
