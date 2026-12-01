@@ -208,7 +208,7 @@ pub struct CheckFact {
     pub conclusion: Option<String>,
 }
 
-/// Delivery facts for the one Task holding a repository's exclusivity.
+/// Delivery facts for one Task in a repository's delivery or review set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryTaskSnapshot {
     pub task: Task,

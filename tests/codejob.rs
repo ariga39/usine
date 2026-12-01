@@ -2762,6 +2762,13 @@ fn same_repository_tasks_use_both_code_job_slots_and_wait_at_the_cap() {
         "a third same-repository CodeJob must wait at max_concurrent_code_jobs:\n{}",
         fake.log_text()
     );
+    let third_id = tasks[2]["id"].as_i64().expect("third task id").to_string();
+    let conflict = failure(&state, &["task", "run", &third_id]);
+    assert!(
+        conflict.contains("local CodeJob limit is reached"),
+        "a synchronous run at the cap must report conflict: {conflict}"
+    );
+    assert_eq!(task_get(&state, &tasks[2])["status"], "admitted");
 
     fs::write(fake.data.join("release"), "").expect("release held implementers");
     for task in &tasks {
@@ -2936,11 +2943,32 @@ fn abandoning_a_campaign_removes_its_active_vm_and_blocks_dependent_work() {
         Duration::from_secs(10),
     );
     let other_task = other["task_id"].as_i64().expect("other task id");
-    wait_for_file(&fake.data.join("hold-started"), Duration::from_secs(10));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fake
+        .log_text()
+        .lines()
+        .filter(|line| line.starts_with("run ") && line.ends_with("-implementer"))
+        .count()
+        < 2
+    {
+        assert!(
+            Instant::now() < deadline,
+            "both active campaign implementers did not start:\n{}",
+            fake.log_text()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     let jobs = [
-        job_get(&state, &json!({ "id": 1 })),
-        job_get(&state, &json!({ "id": 2 })),
+        job_get_for_task(&state, &json!({ "id": root_task })),
+        job_get_for_task(&state, &json!({ "id": other_task })),
     ];
+    let job_ids = jobs
+        .iter()
+        .map(|job| job["id"].as_i64().expect("job id"))
+        .collect::<Vec<_>>();
+    for job in &jobs {
+        assert_eq!(job["status"], json!("running"), "{job}");
+    }
     let implementers = jobs
         .iter()
         .map(|job| {
@@ -2963,7 +2991,7 @@ fn abandoning_a_campaign_removes_its_active_vm_and_blocks_dependent_work() {
         "abandonment must not release dependent work"
     );
     assert_eq!(abandoned["proposals"][2]["task_status"], json!("cancelled"));
-    for id in [1, 2] {
+    for id in &job_ids {
         let job = job_get(&state, &json!({ "id": id }));
         assert_eq!(job["status"], json!("cancelled"), "{job}");
         assert_eq!(job["cleanup_pending"], json!(false), "{job}");
