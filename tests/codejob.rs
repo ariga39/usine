@@ -2381,6 +2381,12 @@ fn records_check_failure_evidence_durably() {
     assert_eq!(checks[2]["id"], "missing");
     assert_eq!(checks[2]["status"], "failed");
     assert_eq!(checks[2]["exit_code"], 1);
+    let failure = first_job["failure"].as_str().expect("failure");
+    assert!(
+        failure.contains("acceptance check \"missing\" exited with code 1"),
+        "{failure}"
+    );
+    assert!(!failure.contains("verification VM failed"), "{failure}");
 
     let second_path = temporary.path().join("second");
     init_repository(&second_path);
@@ -2404,6 +2410,12 @@ fn records_check_failure_evidence_durably() {
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0]["id"], "project");
     assert_eq!(checks[0]["status"], "failed");
+    let failure = second_job["failure"].as_str().expect("failure");
+    assert!(
+        failure.contains("project check \"project\" exited with code 1"),
+        "{failure}"
+    );
+    assert!(!failure.contains("verification VM failed"), "{failure}");
 
     daemon.stop();
     let daemon = Daemon::start(&state, &fake);
