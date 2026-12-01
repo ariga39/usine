@@ -296,7 +296,11 @@ impl Engine {
                 candidate_sha,
                 base_sha,
             } => {
-                if task.status != crate::store::TaskStatus::Checked || !task.delivery_pending {
+                if !matches!(
+                    task.status,
+                    crate::store::TaskStatus::Checked | crate::store::TaskStatus::AwaitingDecision
+                ) || !task.delivery_pending
+                {
                     return Err(Error::conflict(format!(
                         "task {task_id} is {} without pending delivery and cannot synchronize",
                         task.status.as_str()
