@@ -481,6 +481,9 @@ pub struct DeliveryObservation {
 }
 
 pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObservation>> {
+    // A reviewed PR stays observed while it is open, because its head can return
+    // to the candidate, and while a matching merge still lacks its integrated
+    // commit. Closed-unmerged and mismatched merged PRs cannot satisfy delivery.
     let mut statement = connection.prepare(
         "SELECT t.id, t.repository_id, p.number, t.delivery, t.published_sha, t.status \
          FROM tasks t \
@@ -488,8 +491,10 @@ pub fn delivery_observations(connection: &Connection) -> Result<Vec<DeliveryObse
          JOIN pull_requests p ON p.task_id = t.id \
          WHERE (t.status IN (?1, ?2) AND t.delivery_pending = 1) \
             OR (t.status = ?3 AND ( \
-                 (p.state = 'open' AND p.head_sha = t.candidate_sha) \
-                 OR (p.merged = 1 AND p.head_sha = t.candidate_sha) \
+                 p.state = 'open' \
+                 OR (p.merged = 1 AND p.head_sha = t.candidate_sha \
+                     AND p.base_branch = json_extract(t.delivery, '$.base_branch') \
+                     AND p.head_ref = t.branch) \
                )) \
          ORDER BY t.id",
     )?;
