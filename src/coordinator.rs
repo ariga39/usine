@@ -537,23 +537,23 @@ impl Coordinator {
                 cancel: run.cancel.clone(),
                 shutdown: coordinator.shutdown.clone(),
             };
-            let result = match action {
+            let result = match &action {
                 DeliveryAction::Publish { expected_sha } => {
                     coordinator
                         .delivery
-                        .publish(task_id, &expected_sha, &control)
+                        .publish(task_id, expected_sha, &control)
                         .await
                 }
                 DeliveryAction::FinishReviewed { expected_sha } => {
                     coordinator
                         .delivery
-                        .finish_reviewed(task_id, &expected_sha, &control)
+                        .finish_reviewed(task_id, expected_sha, &control)
                         .await
                 }
                 DeliveryAction::ConfirmMerged { expected_sha } => {
                     coordinator
                         .delivery
-                        .confirm_merged(task_id, &expected_sha, &control)
+                        .confirm_merged(task_id, expected_sha, &control)
                         .await
                 }
                 DeliveryAction::Merge {
@@ -562,7 +562,7 @@ impl Coordinator {
                 } => {
                     coordinator
                         .delivery
-                        .merge(task_id, &expected_sha, pr_number, &control)
+                        .merge(task_id, expected_sha, *pr_number, &control)
                         .await
                 }
             };
@@ -570,7 +570,7 @@ impl Coordinator {
             if let Err(error) = result {
                 if matches!(&error, Error::Busy(_)) {
                     wake = false;
-                } else if error.is_transient()
+                } else if retries_publication(&action, &error)
                     && !run.cancel.is_cancelled()
                     && !coordinator.shutdown.is_cancelled()
                 {
@@ -732,6 +732,11 @@ enum DeliveryAction {
     },
 }
 
+/// Only publication authorizes retrying a transient delivery failure.
+fn retries_publication(action: &DeliveryAction, error: &Error) -> bool {
+    matches!(action, DeliveryAction::Publish { .. }) && error.is_transient()
+}
+
 fn poll_seconds() -> u64 {
     std::env::var("USINE_GITHUB_POLL_SECONDS")
         .ok()
@@ -775,14 +780,49 @@ mod tests {
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
 
-    use super::{ActiveRun, Coordinator};
+    use super::{ActiveRun, Coordinator, DeliveryAction, retries_publication};
     use crate::codejob::Engine;
+    use crate::error::Error;
     use crate::store::{
         self, CodeJobStatus, DeliveryJobKind, DeliverySettings, TaskAuthorization, TaskStatus,
     };
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     const CANDIDATE: &str = "2222222222222222222222222222222222222222";
+
+    #[test]
+    fn only_publication_uses_the_transient_retry_policy() {
+        let transient = Error::transient("GitHub is unavailable");
+        for action in [
+            DeliveryAction::FinishReviewed {
+                expected_sha: CANDIDATE.to_owned(),
+            },
+            DeliveryAction::ConfirmMerged {
+                expected_sha: CANDIDATE.to_owned(),
+            },
+            DeliveryAction::Merge {
+                expected_sha: CANDIDATE.to_owned(),
+                pr_number: 1,
+            },
+        ] {
+            assert!(
+                !retries_publication(&action, &transient),
+                "only publication may retry a transient delivery error"
+            );
+        }
+        assert!(retries_publication(
+            &DeliveryAction::Publish {
+                expected_sha: CANDIDATE.to_owned(),
+            },
+            &transient
+        ));
+        assert!(!retries_publication(
+            &DeliveryAction::Publish {
+                expected_sha: CANDIDATE.to_owned(),
+            },
+            &Error::internal("malformed GitHub response")
+        ));
+    }
 
     #[tokio::test]
     async fn abandonment_signals_active_runs_for_tasks_that_cannot_be_cancelled() {

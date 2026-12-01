@@ -64,8 +64,12 @@ impl Error {
     }
 
     /// Whether a later attempt can succeed without changing the request.
+    ///
+    /// HTTP failures are classified where the request is made: transport and
+    /// remote-service failures become `Transient`, while request construction,
+    /// redirect policy, status, and response decoding failures stay permanent.
     pub fn is_transient(&self) -> bool {
-        matches!(self, Self::Transient(_) | Self::Http(_))
+        matches!(self, Self::Transient(_))
     }
 
     /// Stable machine-readable classification used in JSON error bodies.
