@@ -49,6 +49,9 @@ pub struct PullRequestObservation {
     pub url: String,
     pub state: String,
     pub merged: bool,
+    /// Commit GitHub actually placed on the base branch for a merged pull
+    /// request, including the generated squash or rebase commit.
+    pub merge_commit_sha: Option<String>,
     pub head_sha: String,
     pub head_ref: String,
     pub base_branch: String,
@@ -291,17 +294,22 @@ impl GitHubClient {
         Ok(runs)
     }
 
+    /// Merge one pull request with the configured integration method.
+    ///
+    /// Returns the commit GitHub placed on the base branch when the response
+    /// carries it. A missing SHA never turns a successful merge into a failure.
     pub async fn merge_pull_request(
         &self,
         owner: &str,
         name: &str,
         number: i64,
         expected_sha: &str,
-    ) -> Result<()> {
+        merge_method: crate::store::MergeMethod,
+    ) -> Result<Option<String>> {
         let url = self.repository_url(owner, name, &format!("/pulls/{number}/merge"));
         let body = serde_json::json!({
             "sha": expected_sha,
-            "merge_method": "merge",
+            "merge_method": merge_method.as_str(),
         });
         let response = self
             .http
@@ -315,7 +323,11 @@ impl GitHubClient {
             })?;
         let status = response.status();
         if status.is_success() {
-            return Ok(());
+            let bytes = response.bytes().await.unwrap_or_default();
+            let sha = serde_json::from_slice::<MergeResponseJson>(&bytes)
+                .ok()
+                .and_then(|response| response.sha);
+            return Ok(sha);
         }
         if status.is_server_error() {
             let error = self.status_error(response).await;
@@ -424,8 +436,16 @@ struct PullRequestJson {
     state: String,
     #[serde(default)]
     merged: bool,
+    #[serde(default)]
+    merge_commit_sha: Option<String>,
     head: RefJson,
     base: RefJson,
+}
+
+#[derive(Debug, Deserialize)]
+struct MergeResponseJson {
+    #[serde(default)]
+    sha: Option<String>,
 }
 
 impl PullRequestJson {
@@ -435,6 +455,7 @@ impl PullRequestJson {
             url: self.html_url,
             state: self.state,
             merged: self.merged,
+            merge_commit_sha: self.merge_commit_sha,
             head_sha: self.head.sha,
             head_ref: self.head.reference,
             base_branch: self.base.reference,

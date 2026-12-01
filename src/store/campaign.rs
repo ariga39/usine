@@ -194,7 +194,7 @@ pub struct CampaignNotifyJob {
 /// Host facts needed to release one ready Task proposal.
 ///
 /// The proposal's `base_sha` remains the immutable publication base. When a
-/// dependent follows same-repository predecessors, `same_repository_candidates`
+/// dependent follows same-repository predecessors, `same_repository_integrations`
 /// names the exact merged commits its admitted Task base must contain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CampaignRelease {
@@ -208,7 +208,7 @@ pub struct CampaignRelease {
     pub acceptance_checks: Vec<AcceptanceCheck>,
     pub authorization: TaskAuthorization,
     pub delivery: Option<DeliverySettings>,
-    pub same_repository_candidates: Vec<String>,
+    pub same_repository_integrations: Vec<String>,
 }
 
 /// Validate one Campaign Goal and its proposal DAG before publication.
@@ -639,8 +639,9 @@ pub fn campaign_snapshots(connection: &Connection) -> Result<Vec<Campaign>> {
 /// Load the exact host facts needed to release one ready Campaign proposal.
 ///
 /// Returns `None` while the proposal is not the next ready release or has
-/// already been admitted. Same-repository dependencies contribute their merged
-/// candidate SHAs; cross-repository dependencies deliberately contribute none.
+/// already been admitted. Same-repository dependencies contribute the exact
+/// integrated commit GitHub recorded for each merged predecessor; cross-repository
+/// dependencies deliberately contribute none.
 pub fn campaign_release(
     connection: &Connection,
     campaign_task_id: i64,
@@ -671,7 +672,7 @@ pub fn campaign_release(
     if proposal.task_id.is_some() {
         return Ok(None);
     }
-    let mut same_repository_candidates = Vec::new();
+    let mut same_repository_integrations = Vec::new();
     for dependency in &proposal.dependencies {
         let predecessors = crate::reconcile::campaign_effective_predecessors(
             &campaign,
@@ -694,9 +695,11 @@ pub fn campaign_release(
                     predecessor.key
                 ))
             })?;
-            let candidate_sha = connection
+            let integrated_sha = connection
                 .query_row(
-                    "SELECT candidate_sha FROM tasks WHERE id = ?1",
+                    "SELECT COALESCE(p.merge_commit_sha, t.candidate_sha) \
+                     FROM tasks t LEFT JOIN pull_requests p ON p.task_id = t.id \
+                     WHERE t.id = ?1",
                     [task_id],
                     |row| row.get::<_, Option<String>>(0),
                 )
@@ -704,15 +707,15 @@ pub fn campaign_release(
                 .flatten()
                 .ok_or_else(|| {
                     Error::invalid(format!(
-                        "merged same-repository predecessor {} has no candidate SHA",
+                        "merged same-repository predecessor {} has no integrated commit",
                         predecessor.key
                     ))
                 })?;
-            same_repository_candidates.push(candidate_sha);
+            same_repository_integrations.push(integrated_sha);
         }
     }
-    same_repository_candidates.sort();
-    same_repository_candidates.dedup();
+    same_repository_integrations.sort();
+    same_repository_integrations.dedup();
     Ok(Some(CampaignRelease {
         campaign_task_id,
         key: proposal.key.clone(),
@@ -724,7 +727,7 @@ pub fn campaign_release(
         acceptance_checks: proposal.acceptance_checks.clone(),
         authorization: proposal.authorization,
         delivery: get_delivery_settings(connection, proposal.repository_id)?,
-        same_repository_candidates,
+        same_repository_integrations,
     }))
 }
 
@@ -744,7 +747,8 @@ pub fn release_campaign_task(
 /// Release one ready proposal at an exact already-verified integrated base.
 ///
 /// The immutable proposal keeps its publication `base_sha`; only the admitted
-/// Task records the host base that contains same-repository predecessor merges.
+/// Task records the host base that contains same-repository predecessor
+/// integrations.
 pub(crate) fn release_campaign_task_at(
     connection: &mut Connection,
     campaign_task_id: i64,
@@ -757,14 +761,14 @@ pub(crate) fn release_campaign_task_at(
     };
     let base_sha = match (
         integrated_base,
-        release.same_repository_candidates.is_empty(),
+        release.same_repository_integrations.is_empty(),
     ) {
         (Some(base_sha), _) => base_sha,
         (None, true) => release.base_sha.as_str(),
         (None, false) => {
             return Err(Error::invalid(format!(
                 "campaign task {} requires an integrated base containing same-repository \
-                 predecessor merges",
+                 predecessor integrations",
                 release.key
             )));
         }
@@ -1569,7 +1573,22 @@ mod tests {
             false,
         )
         .expect("finish code job");
-        super::mark_task_merged(&mut connection, root.id).expect("merged");
+        super::record_pull_request(
+            &mut connection,
+            root.id,
+            &PullRequestFact {
+                number: 9,
+                url: "https://example.invalid/pull/9".to_owned(),
+                state: "closed".to_owned(),
+                head_sha: CANDIDATE.to_owned(),
+                head_ref: "usine/test/task-1".to_owned(),
+                base_branch: "main".to_owned(),
+                merged: true,
+                merge_commit_sha: Some(REPAIRED.to_owned()),
+            },
+        )
+        .expect("merged pull request");
+        super::mark_task_merged(&mut connection, root.id, None).expect("merged");
 
         let campaign = get_campaign(&connection, campaign.id).expect("campaign");
         assert_eq!(campaign.proposals[0].task_status, Some(TaskStatus::Merged));
@@ -1577,7 +1596,7 @@ mod tests {
             .expect("release facts")
             .expect("dependent is ready");
         assert_eq!(release.base_sha, SHA);
-        assert_eq!(release.same_repository_candidates, vec![CANDIDATE]);
+        assert_eq!(release.same_repository_integrations, vec![REPAIRED]);
         assert!(crate::reconcile::campaign_task_ready(
             &campaign,
             campaign.proposals[1].id
@@ -2108,6 +2127,7 @@ mod tests {
                 head_ref: branch.clone(),
                 base_branch: "main".to_owned(),
                 merged: false,
+                merge_commit_sha: None,
             },
         )
         .expect("published PR");
@@ -2211,6 +2231,7 @@ mod tests {
                 head_ref: branch.clone(),
                 base_branch: "main".to_owned(),
                 merged: false,
+                merge_commit_sha: None,
             },
         )
         .expect("refresh reviewed PR");
@@ -2239,6 +2260,7 @@ mod tests {
             head_ref: branch.clone(),
             base_branch: "main".to_owned(),
             merged: true,
+            merge_commit_sha: None,
         };
         assert!(
             super::refresh_campaign_observation(
@@ -2998,6 +3020,7 @@ mod tests {
                 head_ref: branch,
                 base_branch: "main".to_owned(),
                 merged: false,
+                merge_commit_sha: None,
             },
         )
         .expect("dispatched publication");
@@ -3120,7 +3143,7 @@ mod tests {
             assert!(refused.contains("abandoned campaign"), "{refused}");
         }
         assert_eq!(
-            super::mark_task_merged(&mut connection, dispatched.id)
+            super::mark_task_merged(&mut connection, dispatched.id, None)
                 .expect("merge observation")
                 .status,
             TaskStatus::Merged
@@ -3369,7 +3392,7 @@ mod tests {
             .expect("release facts")
             .expect("child ready");
         assert_eq!(
-            release.same_repository_candidates,
+            release.same_repository_integrations,
             vec![CANDIDATE.to_owned()],
             "the earlier reviewed_pr attempt must not shadow the merged correction"
         );
@@ -3378,5 +3401,86 @@ mod tests {
             .expect("child released");
         assert_eq!(child.status, TaskStatus::Admitted);
         assert_eq!(child.base_sha, CANDIDATE);
+    }
+
+    #[test]
+    fn a_recorded_human_merge_after_reviewed_pr_releases_a_same_repository_dependent() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-campaign-reviewed-release")
+                .expect("repo");
+        let campaign = publish_campaign(
+            &mut connection,
+            &campaign_plan(
+                repository.id,
+                vec![
+                    proposal("root", repository.id, Vec::new()),
+                    proposal("after", repository.id, vec!["root"]),
+                ],
+            ),
+        )
+        .expect("campaign");
+        let root = release_campaign_task(&mut connection, campaign.proposals[0].id)
+            .expect("release root")
+            .expect("root released");
+        let job = start_code_job(&mut connection, repository.id, root.id, SHA, "namespace")
+            .expect("code job");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("finish code job");
+        connection
+            .execute(
+                "UPDATE tasks SET delivery_pending = 1 WHERE id = ?1",
+                [root.id],
+            )
+            .expect("pending delivery");
+        super::mark_task_reviewed_pr(&mut connection, root.id).expect("reviewed PR");
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert!(!crate::reconcile::campaign_task_ready(
+            &campaign,
+            campaign.proposals[1].id
+        ));
+
+        super::record_pull_request(
+            &mut connection,
+            root.id,
+            &PullRequestFact {
+                number: 10,
+                url: "https://example.invalid/pull/10".to_owned(),
+                state: "closed".to_owned(),
+                head_sha: CANDIDATE.to_owned(),
+                head_ref: "usine/test/task-1".to_owned(),
+                base_branch: "main".to_owned(),
+                merged: true,
+                merge_commit_sha: Some(REPAIRED.to_owned()),
+            },
+        )
+        .expect("human merge observation");
+        super::mark_task_merged(&mut connection, root.id, Some(REPAIRED))
+            .expect("merged after reviewed PR");
+
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert_eq!(campaign.proposals[0].task_status, Some(TaskStatus::Merged));
+        let release = super::campaign_release(&connection, campaign.proposals[1].id)
+            .expect("release facts")
+            .expect("dependent is ready");
+        assert_eq!(release.same_repository_integrations, vec![REPAIRED]);
+        let child = super::release_campaign_task_at(
+            &mut connection,
+            campaign.proposals[1].id,
+            Some(REPAIRED),
+        )
+        .expect("release dependent")
+        .expect("dependent released");
+        assert_eq!(child.status, TaskStatus::Admitted);
+        assert_eq!(child.base_sha, REPAIRED);
     }
 }

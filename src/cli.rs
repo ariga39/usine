@@ -109,8 +109,7 @@ pub enum RepositoryCommand {
         /// Registered pull request base branch.
         #[arg(long)]
         base_branch: Option<String>,
-        /// Merge method stored for future delivery; delivery currently uses
-        /// GitHub's merge method until #569 enables the configured method.
+        /// Integration method Usine uses when it merges an approved pull request.
         #[arg(long, value_enum)]
         merge_method: Option<MergeMethodArgument>,
         /// Exact GitHub REST reviewer login, including any [bot] suffix;
@@ -186,8 +185,7 @@ pub enum RepositoryCommand {
         /// Registered pull request base branch.
         #[arg(long)]
         base_branch: Option<String>,
-        /// Merge method stored for future delivery; delivery currently uses
-        /// GitHub's merge method until #569 enables the configured method.
+        /// Integration method Usine uses when it merges an approved pull request.
         #[arg(long, value_enum)]
         merge_method: Option<MergeMethodArgument>,
         /// Exact GitHub REST reviewer login, including any [bot] suffix;

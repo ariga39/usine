@@ -197,7 +197,8 @@ pub(crate) fn load_delivery_task(
 ) -> Result<DeliveryTaskSnapshot> {
     let pr = connection
         .query_row(
-            "SELECT number, url, state, head_sha, head_ref, base_branch, merged \
+            "SELECT number, url, state, head_sha, head_ref, base_branch, merged, \
+                    merge_commit_sha \
              FROM pull_requests WHERE task_id = ?1",
             [task.id],
             |row| {
@@ -209,6 +210,7 @@ pub(crate) fn load_delivery_task(
                     head_ref: row.get(4)?,
                     base_branch: row.get(5)?,
                     merged: row.get(6)?,
+                    merge_commit_sha: row.get(7)?,
                 })
             },
         )

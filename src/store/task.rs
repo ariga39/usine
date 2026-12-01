@@ -431,12 +431,22 @@ pub fn mark_task_reviewed_pr(connection: &mut Connection, id: i64) -> Result<Tas
 }
 
 /// Record a successful expected-SHA merge.
-pub fn mark_task_merged(connection: &mut Connection, id: i64) -> Result<Task> {
+///
+/// `merge_commit_sha` is the exact commit GitHub placed on the base branch when
+/// the merge response carried it. The PR facts and Task status commit together.
+pub fn mark_task_merged(
+    connection: &mut Connection,
+    id: i64,
+    merge_commit_sha: Option<&str>,
+) -> Result<Task> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get_task(&transaction, id)?;
     if !matches!(
         task.status,
-        TaskStatus::Checked | TaskStatus::AwaitingDecision | TaskStatus::Cancelled
+        TaskStatus::Checked
+            | TaskStatus::AwaitingDecision
+            | TaskStatus::ReviewedPr
+            | TaskStatus::Cancelled
     ) {
         return Err(Error::conflict(format!(
             "task {id} is {} and cannot record a merge",
@@ -448,8 +458,9 @@ pub fn mark_task_merged(connection: &mut Connection, id: i64) -> Result<Task> {
         params![TaskStatus::Merged.as_str(), id],
     )?;
     transaction.execute(
-        "UPDATE pull_requests SET state = 'closed', merged = 1 WHERE task_id = ?1",
-        [id],
+        "UPDATE pull_requests SET state = 'closed', merged = 1, \
+             merge_commit_sha = COALESCE(?2, merge_commit_sha) WHERE task_id = ?1",
+        params![id, merge_commit_sha],
     )?;
     let task = get_task(&transaction, id)?;
     transaction.commit()?;

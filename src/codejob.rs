@@ -1659,6 +1659,7 @@ mod tests {
                 head_ref: "usine/test/task-1".to_owned(),
                 base_branch: "main".to_owned(),
                 merged: false,
+                merge_commit_sha: None,
             },
         )
         .expect("pull request");

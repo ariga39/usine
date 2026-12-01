@@ -215,9 +215,10 @@ pub fn assess(
 /// Release one ready Campaign proposal.
 ///
 /// A proposal with same-repository predecessors resolves the authorized remote
-/// branch into a private host ref, verifies every merged predecessor candidate
-/// is contained in that exact commit, and admits the Task from that integrated
-/// base. The immutable proposal keeps its publication base and authority.
+/// branch into a private host ref, verifies every predecessor's exact integrated
+/// commit (the pull request merge commit, possibly a squash or rebase commit)
+/// is contained in that exact base, and admits the Task from it. The immutable
+/// proposal keeps its publication base and authority.
 pub async fn release(
     engine: &Engine,
     campaign_task_id: i64,
@@ -228,7 +229,7 @@ pub async fn release(
     else {
         return Ok(None);
     };
-    if release.same_repository_candidates.is_empty() {
+    if release.same_repository_integrations.is_empty() {
         return engine
             .with(|connection| store::release_campaign_task(connection, campaign_task_id));
     }
@@ -306,10 +307,10 @@ async fn release_integrated(
         }
         None => return Ok(None),
     }
-    for candidate in &release.same_repository_candidates {
+    for integrated_commit in &release.same_repository_integrations {
         match git::is_ancestor(
             &repository.common_dir,
-            candidate,
+            integrated_commit,
             &integrated,
             shutdown,
             shutdown,
@@ -320,7 +321,7 @@ async fn release_integrated(
             Some(false) => {
                 return Err(Error::invalid(format!(
                     "authorized base {integrated} for campaign task {} does not contain \
-                     merged predecessor {candidate}",
+                     integrated predecessor {integrated_commit}",
                     release.key
                 )));
             }

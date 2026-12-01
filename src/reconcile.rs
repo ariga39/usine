@@ -462,13 +462,13 @@ pub(crate) fn decide_delivery(
         };
     }
     if pr.merged {
-        if task.authorization.merge && pr.head_sha == candidate_sha && pr.state == "closed" {
+        if pr.head_sha == candidate_sha && pr.state == "closed" {
             return Decision::ConfirmMerged { task_id };
         }
         return Decision::FailTask {
             task_id,
             failure: format!(
-                "pull request #{} was merged without matching authorized delivery",
+                "pull request #{} was merged at a head other than the verified candidate",
                 pr.number
             ),
         };
@@ -837,6 +837,7 @@ mod tests {
             head_ref: "usine/test-namespace/task-7".to_owned(),
             base_branch: base.to_owned(),
             merged: false,
+            merge_commit_sha: None,
         }
     }
 
@@ -1312,17 +1313,32 @@ mod tests {
         snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: true,
+            merge_commit_sha: None,
             ..pr(CANDIDATE, "main")
         });
         assert_eq!(decide(&snapshot), Decision::ConfirmMerged { task_id: 7 });
     }
 
     #[test]
-    fn refuses_an_unauthorized_pull_request_merged_externally() {
+    fn confirms_a_matching_external_merge_without_task_merge_authority() {
         let mut snapshot = approved_snapshot();
         snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: true,
+            merge_commit_sha: None,
+            ..pr(CANDIDATE, "main")
+        });
+        assert_eq!(decide(&snapshot), Decision::ConfirmMerged { task_id: 7 });
+    }
+
+    #[test]
+    fn refuses_an_external_merge_at_a_head_other_than_the_candidate() {
+        let mut snapshot = approved_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
+            state: "closed".to_owned(),
+            merged: true,
+            merge_commit_sha: None,
+            head_sha: STALE.to_owned(),
             ..pr(CANDIDATE, "main")
         });
         assert!(matches!(
@@ -1337,6 +1353,7 @@ mod tests {
         snapshot.delivery_task.as_mut().expect("task").pr = Some(PullRequestFact {
             state: "closed".to_owned(),
             merged: false,
+            merge_commit_sha: None,
             ..pr(CANDIDATE, "main")
         });
         assert!(matches!(
