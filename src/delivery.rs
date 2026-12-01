@@ -1070,6 +1070,29 @@ impl DeliveryRuntime {
         self.deliver_notify_job(job, sha, control).await
     }
 
+    /// Wake the responsible orchestrator for one externally changed head.
+    ///
+    /// This reuses the shared durable attempt lifecycle and current repository
+    /// wake command. The payload declares the explicit `adopt` action; a
+    /// wakeup failure keeps the Task awaiting a decision.
+    pub(crate) async fn notify_adoption_with_outcome(
+        &self,
+        task_id: i64,
+        sha: &str,
+        control: &RunControl,
+    ) -> Result<NotifyOutcome> {
+        let task = self
+            .engine
+            .with(|connection| store::get_task(connection, task_id))?;
+        let Some(job) = self.engine.with(|connection| {
+            store::start_head_change_notify_job(connection, task.repository_id, task_id, sha)
+        })?
+        else {
+            return Ok(NotifyOutcome::Skipped);
+        };
+        self.deliver_notify_job(job, sha, control).await
+    }
+
     async fn deliver_notify_job(
         &self,
         job: store::NotifyJob,
@@ -1093,18 +1116,32 @@ impl DeliveryRuntime {
             return Err(Error::unavailable(failure));
         };
         let payload = serde_json::to_string(&job.payload)?;
-        let wake = if job.review_id == 0 {
-            run_check_failure_wake_command(
-                &command,
-                &payload,
-                job.task_id,
-                sha,
-                &job.failed_run_ids,
-                control,
-            )
-            .await
-        } else {
-            run_wake_command(&command, &payload, job.task_id, sha, job.review_id, control).await
+        let wake = match job.payload.action {
+            store::NotifyAction::Adopt => {
+                run_adopt_wake_command(
+                    &command,
+                    &payload,
+                    job.task_id,
+                    sha,
+                    job.payload.published_sha.as_deref(),
+                    control,
+                )
+                .await
+            }
+            store::NotifyAction::Review if job.review_id == 0 => {
+                run_check_failure_wake_command(
+                    &command,
+                    &payload,
+                    job.task_id,
+                    sha,
+                    &job.failed_run_ids,
+                    control,
+                )
+                .await
+            }
+            store::NotifyAction::Review => {
+                run_wake_command(&command, &payload, job.task_id, sha, job.review_id, control).await
+            }
         };
         match wake {
             WakeRun::Succeeded => {
@@ -1523,6 +1560,32 @@ async fn run_wake_command(
 }
 
 /// Run one configured host wake command for terminal selected-check failures.
+/// Run one configured host wake command for an externally changed head.
+async fn run_adopt_wake_command(
+    command: &str,
+    payload: &str,
+    task_id: i64,
+    sha: &str,
+    published_sha: Option<&str>,
+    control: &RunControl,
+) -> WakeRun {
+    run_wake_command_with_environment(
+        command,
+        payload,
+        &[
+            ("USINE_TASK_ID", task_id.to_string()),
+            ("USINE_NOTIFY_SHA", sha.to_owned()),
+            ("USINE_NOTIFY_ACTION", "adopt".to_owned()),
+            (
+                "USINE_NOTIFY_PUBLISHED_SHA",
+                published_sha.unwrap_or_default().to_owned(),
+            ),
+        ],
+        control,
+    )
+    .await
+}
+
 async fn run_check_failure_wake_command(
     command: &str,
     payload: &str,
@@ -5861,7 +5924,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn live_head_divergence_fails_closed_before_merge() {
+    async fn live_head_divergence_is_not_merged_and_requests_adoption() {
         let fixture = Fixture::new(true).await;
         let control = RunControl::detached();
         fixture
@@ -5884,7 +5947,18 @@ exit 0
             .engine
             .with(|connection| store::get_task(connection, fixture.task_id))
             .expect("task");
-        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(
+            task.status,
+            TaskStatus::Checked,
+            "an unverified external head must not fail or merge the Task"
+        );
+        assert_eq!(
+            fixture.decision(),
+            crate::reconcile::Decision::StartAdoptNotifyJob {
+                task_id: fixture.task_id,
+                sha: "3333333333333333333333333333333333333333".to_owned(),
+            }
+        );
     }
 
     #[tokio::test]
@@ -6105,10 +6179,14 @@ exit 0
             .observe_all()
             .await
             .expect("observe genuine divergence");
-        assert!(matches!(
+        assert_eq!(
             fixture.decision(),
-            crate::reconcile::Decision::FailTask { task_id, .. } if task_id == fixture.task_id
-        ));
+            crate::reconcile::Decision::StartAdoptNotifyJob {
+                task_id: fixture.task_id,
+                sha: "3333333333333333333333333333333333333333".to_owned(),
+            },
+            "an external head pauses delivery for an adoption decision"
+        );
     }
 
     #[tokio::test]
@@ -6383,6 +6461,94 @@ exit 0
             })
             .expect("snapshot");
         assert_eq!(snapshot.reviews[0].state, "COMMENTED");
+        assert_eq!(fixture.decision(), crate::reconcile::Decision::Idle);
+    }
+
+    #[tokio::test]
+    async fn external_head_wakeup_declares_adoption_and_stays_pending() {
+        let fixture = Fixture::new(false).await;
+        let control = RunControl::detached();
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &control)
+            .await
+            .expect("publish");
+        let external = "3333333333333333333333333333333333333333";
+        fixture.remote.lock().expect("pulls")[0]["head"]["sha"] = json!(external);
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe external head");
+
+        let payload_path = fixture
+            .repository_path
+            .with_file_name("adoption-payload.json");
+        let environment_path = fixture
+            .repository_path
+            .with_file_name("adoption-environment.txt");
+        fixture.configure_wake(Some(format!(
+            "cat > {} && env > {}",
+            payload_path.to_str().expect("utf8"),
+            environment_path.to_str().expect("utf8")
+        )));
+        fixture
+            .runtime
+            .notify_adoption_with_outcome(fixture.task_id, external, &control)
+            .await
+            .expect("adoption wakeup");
+
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::AwaitingDecision);
+        assert_eq!(
+            task.candidate_sha.as_deref(),
+            Some(fixture.candidate.as_str())
+        );
+        assert_eq!(
+            task.published_sha.as_deref(),
+            Some(fixture.candidate.as_str())
+        );
+        let payload: Value = serde_json::from_str(
+            &std::fs::read_to_string(&payload_path).expect("adoption payload"),
+        )
+        .expect("payload json");
+        assert_eq!(payload["sha"], external);
+        assert_eq!(payload["action"], "adopt");
+        assert_eq!(payload["review_state"], "HEAD_CHANGED");
+        assert_eq!(payload["published_sha"], fixture.candidate);
+        assert_eq!(payload["head_sha"], external);
+        let environment = std::fs::read_to_string(&environment_path).expect("adoption environment");
+        assert!(
+            environment.contains("USINE_NOTIFY_ACTION=adopt"),
+            "{environment}"
+        );
+        assert!(
+            environment.contains(&format!("USINE_NOTIFY_SHA={external}")),
+            "{environment}"
+        );
+        assert!(
+            environment.contains(&format!("USINE_NOTIFY_PUBLISHED_SHA={}", fixture.candidate)),
+            "{environment}"
+        );
+
+        assert_eq!(
+            fixture
+                .runtime
+                .notify_adoption_with_outcome(fixture.task_id, external, &control)
+                .await
+                .expect("deduplicated adoption wakeup"),
+            NotifyOutcome::Skipped
+        );
+        let jobs = fixture
+            .runtime
+            .engine
+            .with(|connection| store::list_notify_jobs(connection, fixture.task_id))
+            .expect("notify jobs");
+        assert_eq!(jobs.len(), 1, "one wakeup per external head");
         assert_eq!(fixture.decision(), crate::reconcile::Decision::Idle);
     }
 

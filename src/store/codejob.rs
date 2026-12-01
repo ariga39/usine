@@ -364,6 +364,62 @@ pub fn start_check_failure_repair_code_job(
     )
 }
 
+/// Create the one durable verification `CodeJob` for an adopted external head.
+///
+/// The insertion transaction re-evaluates the pure delivery decision so a stale
+/// decision or a head that moved again cannot start a competing verification.
+/// The partial unique index on running jobs remains the authority for
+/// per-repository exclusivity.
+pub fn start_adopt_code_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    head_sha: &str,
+    vm_namespace: &str,
+) -> Result<Option<CodeJob>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    if task.repository_id != repository_id {
+        return Err(Error::invalid(format!(
+            "task {task_id} does not belong to repository {repository_id}"
+        )));
+    }
+    if task_in_abandoned_campaign(&transaction, task_id)? {
+        return Ok(None);
+    }
+    let snapshot = load_delivery_task(&transaction, task)?;
+    let settings = snapshot.task.delivery.clone().ok_or_else(|| {
+        Error::invalid(format!(
+            "task {task_id} has no bound GitHub delivery settings"
+        ))
+    })?;
+    let requested = matches!(
+        crate::reconcile::decide_delivery(&settings, &snapshot),
+        crate::reconcile::Decision::StartAdoptCodeJob {
+            task_id: decision_task,
+            sha: decision_sha,
+        } if decision_task == task_id && decision_sha == head_sha
+    );
+    if !requested {
+        return Ok(None);
+    }
+    let job = insert_code_job(
+        &transaction,
+        repository_id,
+        task_id,
+        head_sha,
+        vm_namespace,
+        None,
+        None,
+    )?;
+    transaction.execute(
+        "UPDATE tasks SET status = ?1, failure = NULL WHERE id = ?2 AND status IN (?3, ?4)",
+        params![CHECKED, task_id, CHECKED, AWAITING_DECISION],
+    )?;
+    transaction.commit()?;
+    Ok(Some(job))
+}
+
 fn insert_code_job(
     connection: &Connection,
     repository_id: i64,
@@ -608,9 +664,81 @@ pub fn finish_code_job(
             )?;
         }
     }
+    if is_adoption_job(&transaction, &job)?
+        && matches!(
+            task.status,
+            TaskStatus::Checked | TaskStatus::AwaitingDecision
+        )
+    {
+        let observed_head = transaction
+            .query_row(
+                "SELECT head_sha FROM pull_requests WHERE task_id = ?1",
+                [job.task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        // A head that moved again is not the commit this decision adopted.
+        // Leave the old verified candidate untouched so the new head goes
+        // through its own wakeup and decision instead of inheriting this one.
+        if observed_head.as_deref() == Some(job.source_sha.as_str()) {
+            match status {
+                CodeJobStatus::Succeeded => {
+                    transaction.execute(
+                        "UPDATE tasks SET status = ?1, candidate_sha = ?2, published_sha = ?2, \
+                             failure = NULL, delivery_pending = 1 \
+                         WHERE id = ?3 AND status IN (?4, ?5)",
+                        params![
+                            TaskStatus::Checked.as_str(),
+                            job.source_sha,
+                            job.task_id,
+                            TaskStatus::Checked.as_str(),
+                            TaskStatus::AwaitingDecision.as_str()
+                        ],
+                    )?;
+                }
+                CodeJobStatus::Failed => {
+                    let adoption_failure = format!(
+                        "adopting external head {} failed verification: {}",
+                        job.source_sha,
+                        failure.unwrap_or("verification failed")
+                    );
+                    transaction.execute(
+                        "UPDATE tasks SET status = ?1, failure = ?2, delivery_pending = 0 \
+                         WHERE id = ?3 AND status IN (?4, ?5)",
+                        params![
+                            TaskStatus::Failed.as_str(),
+                            adoption_failure,
+                            job.task_id,
+                            TaskStatus::Checked.as_str(),
+                            TaskStatus::AwaitingDecision.as_str()
+                        ],
+                    )?;
+                }
+                // An interruption keeps the explicit adoption decision and the
+                // last verified candidate, so reconciliation retries the same
+                // exact head.
+                CodeJobStatus::Interrupted | CodeJobStatus::Cancelled | CodeJobStatus::Running => {}
+            }
+        }
+    }
     let job = get_code_job(&transaction, job_id)?;
     transaction.commit()?;
     Ok(job)
+}
+
+/// Whether this job verifies an external head named by an adoption decision.
+fn is_adoption_job(connection: &Connection, job: &CodeJob) -> Result<bool> {
+    if job.repair_review_id.is_some() || job.sync_base_sha.is_some() {
+        return Ok(false);
+    }
+    let found: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_decisions \
+         WHERE task_id = ?1 AND sha = ?2 AND review_id = 0 AND failed_run_ids = '[]' \
+           AND decision = ?3)",
+        params![job.task_id, job.source_sha, TaskDecision::Adopt.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(found != 0)
 }
 
 /// Mark every running job as interrupted and return all jobs whose VMs still
@@ -1119,6 +1247,149 @@ mod tests {
                 .as_deref(),
             Some(REPAIRED),
             "restart must not overwrite the later verified sync candidate"
+        );
+    }
+
+    fn adoption_decided(connection: &mut rusqlite::Connection) -> (i64, i64) {
+        let (task_id, repository_id) = adoption_ready(connection);
+        let wakeup = start_head_change_notify_job(connection, repository_id, task_id, STALE)
+            .expect("notify")
+            .expect("external head wakeup");
+        finish_notify_job(connection, wakeup.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup finished");
+        record_head_adoption_decision(connection, task_id, STALE, TaskDecision::Adopt)
+            .expect("adoption decision");
+        (task_id, repository_id)
+    }
+
+    #[test]
+    fn a_verified_adoption_updates_the_published_head_exactly() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = adoption_decided(&mut connection);
+
+        let job = start_adopt_code_job(&mut connection, repository_id, task_id, STALE, "namespace")
+            .expect("adoption")
+            .expect("adoption CodeJob");
+        assert_eq!(job.source_sha, STALE);
+        assert_eq!(job.repair_review_id, None);
+        assert_eq!(job.sync_base_sha, None);
+        assert!(
+            start_adopt_code_job(&mut connection, repository_id, task_id, STALE, "namespace",)
+                .expect("deduplicated adoption")
+                .is_none()
+        );
+
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(STALE),
+            &[],
+            None,
+            false,
+        )
+        .expect("verified adoption");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert_eq!(task.candidate_sha.as_deref(), Some(STALE));
+        assert_eq!(task.published_sha.as_deref(), Some(STALE));
+        assert!(task.delivery_pending);
+        assert!(task.failure.is_none());
+    }
+
+    #[test]
+    fn a_failed_adoption_fails_the_task_with_verification_evidence() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = adoption_decided(&mut connection);
+        let job = start_adopt_code_job(&mut connection, repository_id, task_id, STALE, "namespace")
+            .expect("adoption")
+            .expect("adoption CodeJob");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Failed,
+            Some(STALE),
+            &[],
+            Some("acceptance check failed"),
+            false,
+        )
+        .expect("failed adoption");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.candidate_sha.as_deref(), Some(CANDIDATE));
+        assert!(!task.delivery_pending);
+        assert!(
+            task.failure
+                .as_deref()
+                .is_some_and(|failure| failure.contains(STALE)
+                    && failure.contains("acceptance check failed")),
+            "the failed external head and verifier diagnostic must remain durable"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_adoption_retries_the_same_exact_head() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = adoption_decided(&mut connection);
+        let job = start_adopt_code_job(&mut connection, repository_id, task_id, STALE, "namespace")
+            .expect("adoption")
+            .expect("adoption CodeJob");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Interrupted,
+            Some(STALE),
+            &[],
+            None,
+            false,
+        )
+        .expect("interrupted adoption");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert_eq!(task.candidate_sha.as_deref(), Some(CANDIDATE));
+        assert!(task.delivery_pending);
+
+        let retry =
+            start_adopt_code_job(&mut connection, repository_id, task_id, STALE, "namespace")
+                .expect("retry")
+                .expect("an interrupted adoption may be retried");
+        assert_ne!(retry.id, job.id);
+    }
+
+    #[test]
+    fn a_successful_adoption_does_not_apply_to_a_head_that_moved_again() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = adoption_decided(&mut connection);
+        let job = start_adopt_code_job(&mut connection, repository_id, task_id, STALE, "namespace")
+            .expect("adoption")
+            .expect("adoption CodeJob");
+        connection
+            .execute(
+                "UPDATE pull_requests SET head_sha = ?1 WHERE task_id = ?2",
+                rusqlite::params![REPAIRED, task_id],
+            )
+            .expect("moved head");
+        finish_code_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Succeeded,
+            Some(STALE),
+            &[],
+            None,
+            false,
+        )
+        .expect("verified older head");
+        let task = get_task(&connection, task_id).expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert_eq!(task.candidate_sha.as_deref(), Some(CANDIDATE));
+        assert_eq!(task.published_sha.as_deref(), Some(CANDIDATE));
+        assert!(
+            task.delivery_pending,
+            "the later head must go through its own adoption decision"
         );
     }
 

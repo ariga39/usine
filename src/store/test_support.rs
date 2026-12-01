@@ -219,6 +219,35 @@ fn delivery_ready(connection: &mut rusqlite::Connection) -> (i64, i64) {
     (task_id, repository_id)
 }
 
+pub(crate) fn adoption_ready(connection: &mut rusqlite::Connection) -> (i64, i64) {
+    let task_id = checked_task(connection);
+    let repository_id = connection
+        .query_row(
+            "SELECT repository_id FROM tasks WHERE id = ?1",
+            [task_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("repository id");
+    record_pull_request(
+        connection,
+        task_id,
+        &PullRequestFact {
+            number: 12,
+            url: "https://example.invalid/pull/12".to_owned(),
+            state: "open".to_owned(),
+            head_sha: STALE.to_owned(),
+            head_ref: "usine/test/task-1".to_owned(),
+            base_branch: "main".to_owned(),
+            merged: false,
+            merge_commit_sha: None,
+            base_sha: String::new(),
+            mergeable_state: None,
+        },
+    )
+    .expect("pull request");
+    (task_id, repository_id)
+}
+
 pub(crate) fn local_check_evidence(connection: &rusqlite::Connection, task_id: i64) {
     let repository_id: i64 = connection
         .query_row(

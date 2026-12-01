@@ -31,6 +31,10 @@ pub enum Decision {
         sha: String,
         review_id: i64,
     },
+    /// Wake the responsible orchestrator once for an external head change.
+    StartAdoptNotifyJob { task_id: i64, sha: String },
+    /// Fetch and verify one adopted external head before delivery resumes.
+    StartAdoptCodeJob { task_id: i64, sha: String },
     /// Wake the responsible orchestrator once for terminal selected-check
     /// failures on the exact candidate.
     StartCheckFailureNotifyJob {
@@ -539,15 +543,9 @@ pub(crate) fn decide_delivery(
         // A republication already pushed the verified candidate even when its
         // PR lookup failed before `published_sha` advanced. Accept that exact
         // pending candidate alongside the last recorded published head; any
-        // other head is still an unverified divergence.
-        return Decision::FailTask {
-            task_id,
-            failure: format!(
-                "pull request #{} head {} diverged from published {published_remote} and \
-                 pending candidate {candidate_sha}",
-                pr.number, pr.head_sha
-            ),
-        };
+        // other head is an external commit that needs an explicit adoption
+        // decision before Usine may act on it.
+        return decide_external_head(snapshot, task_id, &pr.head_sha);
     }
     if snapshot.campaign_abandoned {
         // An abandoned Campaign Task may only observe the outcome of a merge
@@ -661,6 +659,9 @@ pub(crate) fn decide_delivery(
                     decide_check_failure(snapshot, task_id, &candidate_sha, &failures)
                 }
             },
+            // `adopt` is bound to an external head, never to a review. A
+            // review-bound row of this kind cannot authorize delivery work.
+            TaskDecision::Adopt => Decision::Idle,
         };
     }
     match snapshot.notification(&trigger.sha, trigger.review_id) {
@@ -692,6 +693,74 @@ pub(crate) fn decide_delivery(
                 }
             }
             _ => Decision::Idle,
+        },
+    }
+}
+
+/// Pause an externally changed pull-request head until it is explicitly
+/// adopted and verified.
+///
+/// Review, failed-run, and external-head decisions share one durable identity
+/// space. An external head is the zero-review, empty-failed-run fact on the
+/// observed SHA, so a review or CI reply on another fact never authorizes it.
+fn decide_external_head(
+    snapshot: &DeliveryTaskSnapshot,
+    task_id: i64,
+    observed_head: &str,
+) -> Decision {
+    if !is_exact_sha(observed_head) {
+        return Decision::FailTask {
+            task_id,
+            failure: format!("pull request head {observed_head} is not an exact commit"),
+        };
+    }
+    let adopted = snapshot.decisions.iter().any(|decision| {
+        decision.sha == observed_head
+            && decision.review_id == 0
+            && decision.failed_run_ids.is_empty()
+            && decision.decision == TaskDecision::Adopt
+    });
+    if !adopted {
+        return match snapshot.head_change_notification(observed_head) {
+            None => Decision::StartAdoptNotifyJob {
+                task_id,
+                sha: observed_head.to_owned(),
+            },
+            Some(notify) => match notify.status {
+                // A failed or interrupted wakeup is durable evidence, not a
+                // terminal Task outcome. The store applies the bounded retry
+                // backoff before it creates another attempt.
+                crate::store::CodeJobStatus::Failed | crate::store::CodeJobStatus::Interrupted => {
+                    Decision::StartAdoptNotifyJob {
+                        task_id,
+                        sha: observed_head.to_owned(),
+                    }
+                }
+                _ => Decision::Idle,
+            },
+        };
+    }
+    match snapshot.adoption_attempt(observed_head) {
+        None => Decision::StartAdoptCodeJob {
+            task_id,
+            sha: observed_head.to_owned(),
+        },
+        Some(attempt) => match attempt.status {
+            crate::store::CodeJobStatus::Running | crate::store::CodeJobStatus::Succeeded => {
+                Decision::Idle
+            }
+            crate::store::CodeJobStatus::Interrupted => Decision::StartAdoptCodeJob {
+                task_id,
+                sha: observed_head.to_owned(),
+            },
+            crate::store::CodeJobStatus::Failed | crate::store::CodeJobStatus::Cancelled => {
+                Decision::FailTask {
+                    task_id,
+                    failure: attempt.failure.clone().unwrap_or_else(|| {
+                        format!("verifying external head {observed_head} failed")
+                    }),
+                }
+            }
         },
     }
 }
@@ -797,6 +866,8 @@ fn decide_check_failure(
             // A merge decision cannot override a failed selected check. Keep
             // the exact failure visible until a rerun or repair changes it.
             TaskDecision::Merge => Decision::Idle,
+            // Adoption belongs to an external head, not this failed-run set.
+            TaskDecision::Adopt => Decision::Idle,
         };
     }
     match snapshot.check_failure_notification(sha, &failed_run_ids) {
@@ -1239,6 +1310,7 @@ mod tests {
             repairs: Vec::new(),
             sync_requests: Vec::new(),
             syncs: Vec::new(),
+            adoptions: Vec::new(),
             decisions: Vec::new(),
             notifications: Vec::new(),
         });
@@ -1296,6 +1368,7 @@ mod tests {
             repairs: Vec::new(),
             sync_requests: Vec::new(),
             syncs: Vec::new(),
+            adoptions: Vec::new(),
             decisions: Vec::new(),
             notifications: Vec::new(),
         });
@@ -1609,14 +1682,182 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_when_the_remote_head_diverged() {
+    fn pauses_for_a_decision_when_the_remote_head_is_external() {
         let mut snapshot = approved_snapshot();
         let task = snapshot.delivery_task.as_mut().expect("task");
         task.pr = Some(pr(STALE, "main"));
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartAdoptNotifyJob {
+                task_id: 7,
+                sha: STALE.to_owned(),
+            },
+            "an external commit must pause the Task instead of killing it"
+        );
+    }
+
+    #[test]
+    fn a_verified_external_head_requires_its_own_wakeup_and_decision() {
+        let mut snapshot = approved_snapshot();
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.pr = Some(pr(STALE, "main"));
+            delivery.notifications = vec![crate::store::NotifyAttempt {
+                sha: STALE.to_owned(),
+                review_id: 0,
+                failed_run_ids: Vec::new(),
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::Idle,
+            "a successful wakeup waits for the explicit adoption decision"
+        );
+
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.decisions = vec![crate::store::DecisionFact {
+                sha: STALE.to_owned(),
+                review_id: 0,
+                failed_run_ids: Vec::new(),
+                decision: crate::store::TaskDecision::Adopt,
+                created_at_ms: 1,
+            }];
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartAdoptCodeJob {
+                task_id: 7,
+                sha: STALE.to_owned(),
+            },
+            "only the exact adopted head may start a verifier-only job"
+        );
+
+        snapshot.delivery_task.as_mut().expect("task").adoptions =
+            vec![crate::store::AdoptionAttempt {
+                head_sha: STALE.to_owned(),
+                status: crate::store::CodeJobStatus::Failed,
+                failure: Some("acceptance check failed".to_owned()),
+            }];
         assert!(matches!(
             decide(&snapshot),
             Decision::FailTask { task_id: 7, .. }
         ));
+    }
+
+    #[test]
+    fn external_head_identity_is_distinct_from_review_and_failed_run_facts() {
+        let mut snapshot = approved_snapshot();
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.pr = Some(pr(STALE, "main"));
+            delivery.notifications = vec![
+                crate::store::NotifyAttempt {
+                    sha: STALE.to_owned(),
+                    review_id: 5,
+                    failed_run_ids: Vec::new(),
+                    status: crate::store::CodeJobStatus::Succeeded,
+                },
+                crate::store::NotifyAttempt {
+                    sha: STALE.to_owned(),
+                    review_id: 0,
+                    failed_run_ids: vec![10],
+                    status: crate::store::CodeJobStatus::Succeeded,
+                },
+            ];
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartAdoptNotifyJob {
+                task_id: 7,
+                sha: STALE.to_owned(),
+            },
+            "review and failed-run wakeups on the same SHA cannot authorize adoption"
+        );
+
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.decisions = vec![
+                crate::store::DecisionFact {
+                    sha: STALE.to_owned(),
+                    review_id: 5,
+                    failed_run_ids: Vec::new(),
+                    decision: crate::store::TaskDecision::Merge,
+                    created_at_ms: 1,
+                },
+                crate::store::DecisionFact {
+                    sha: STALE.to_owned(),
+                    review_id: 0,
+                    failed_run_ids: vec![10],
+                    decision: crate::store::TaskDecision::Repair,
+                    created_at_ms: 2,
+                },
+                crate::store::DecisionFact {
+                    sha: STALE.to_owned(),
+                    review_id: 0,
+                    failed_run_ids: vec![10],
+                    decision: crate::store::TaskDecision::Adopt,
+                    created_at_ms: 3,
+                },
+            ];
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartAdoptNotifyJob {
+                task_id: 7,
+                sha: STALE.to_owned(),
+            },
+            "a decision bound to failed runs is not an external-head adoption"
+        );
+
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.notifications.push(crate::store::NotifyAttempt {
+                sha: STALE.to_owned(),
+                review_id: 0,
+                failed_run_ids: Vec::new(),
+                status: crate::store::CodeJobStatus::Succeeded,
+            });
+            delivery.decisions.push(crate::store::DecisionFact {
+                sha: STALE.to_owned(),
+                review_id: 0,
+                failed_run_ids: Vec::new(),
+                decision: crate::store::TaskDecision::Adopt,
+                created_at_ms: 4,
+            });
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartAdoptCodeJob {
+                task_id: 7,
+                sha: STALE.to_owned(),
+            },
+            "the zero-review, empty-failed-run identity owns adoption"
+        );
+    }
+
+    #[test]
+    fn an_external_head_decision_never_applies_to_a_later_head() {
+        let mut snapshot = approved_snapshot();
+        {
+            let delivery = snapshot.delivery_task.as_mut().expect("task");
+            delivery.pr = Some(pr("4444444444444444444444444444444444444444", "main"));
+            delivery.decisions = vec![crate::store::DecisionFact {
+                sha: STALE.to_owned(),
+                review_id: 0,
+                failed_run_ids: Vec::new(),
+                decision: crate::store::TaskDecision::Adopt,
+                created_at_ms: 1,
+            }];
+        }
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartAdoptNotifyJob {
+                task_id: 7,
+                sha: "4444444444444444444444444444444444444444".to_owned(),
+            }
+        );
     }
 
     #[test]
@@ -1640,10 +1881,14 @@ mod tests {
 
         snapshot.delivery_task.as_mut().expect("task").pr =
             Some(pr("4444444444444444444444444444444444444444", "main"));
-        assert!(matches!(
+        assert_eq!(
             decide(&snapshot),
-            Decision::FailTask { task_id: 7, .. }
-        ));
+            Decision::StartAdoptNotifyJob {
+                task_id: 7,
+                sha: "4444444444444444444444444444444444444444".to_owned(),
+            },
+            "a third head is an external change, not a failed publication"
+        );
     }
 
     #[test]
@@ -2265,7 +2510,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_to_repair_a_diverged_remote_head() {
+    fn an_external_head_pauses_before_repairing_a_changes_requested_review() {
         let mut snapshot = changes_requested_snapshot(vec![review(
             5,
             CANDIDATE,
@@ -2273,10 +2518,14 @@ mod tests {
             "compte-rendu",
         )]);
         snapshot.delivery_task.as_mut().expect("task").pr = Some(pr(STALE, "main"));
-        assert!(matches!(
+        assert_eq!(
             decide(&snapshot),
-            Decision::FailTask { task_id: 7, .. }
-        ));
+            Decision::StartAdoptNotifyJob {
+                task_id: 7,
+                sha: STALE.to_owned(),
+            },
+            "repair must wait until the externally changed head is adopted"
+        );
     }
 
     fn check_failure_snapshot(checks: Vec<CheckFact>) -> RepositorySnapshot {

@@ -63,12 +63,21 @@ pub struct SyncAttempt {
     pub failure: Option<String>,
 }
 
-/// The orchestrator's answer for one exact `(sha, review_id)` review.
+/// One verification attempt for an external pull-request head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionAttempt {
+    pub head_sha: String,
+    pub status: CodeJobStatus,
+    pub failure: Option<String>,
+}
+
+/// The orchestrator's answer for one exact review, failed-run set, or head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskDecision {
     Repair,
     Merge,
+    Adopt,
 }
 
 impl TaskDecision {
@@ -76,6 +85,7 @@ impl TaskDecision {
         match self {
             Self::Repair => "repair",
             Self::Merge => "merge",
+            Self::Adopt => "adopt",
         }
     }
 
@@ -83,11 +93,21 @@ impl TaskDecision {
         match value {
             "repair" => Ok(Self::Repair),
             "merge" => Ok(Self::Merge),
+            "adopt" => Ok(Self::Adopt),
             other => Err(Error::internal(format!(
                 "unsupported task decision {other} in the database"
             ))),
         }
     }
+}
+
+/// The exact fact that requires one responsible-orchestrator decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyAction {
+    #[default]
+    Review,
+    Adopt,
 }
 
 /// One recorded decision bound to an exact reviewed commit and review.
@@ -149,6 +169,13 @@ pub struct NotifyPayload {
     /// The current terminal failures carried by a check-failure wakeup.
     #[serde(default)]
     pub failed_checks: Vec<NotifyHeadCheck>,
+    /// The decision this wakeup asks the responsible orchestrator to record.
+    #[serde(default)]
+    pub action: NotifyAction,
+    /// The last locally verified publication, when the pull request head moved
+    /// to an external commit.
+    #[serde(default)]
+    pub published_sha: Option<String>,
 }
 
 /// One durable orchestrator wakeup attempt.
@@ -200,6 +227,7 @@ pub struct DeliveryTaskSnapshot {
     /// Sync requests recorded by a rejected merge for this exact pair.
     pub sync_requests: Vec<(String, String)>,
     pub syncs: Vec<SyncAttempt>,
+    pub adoptions: Vec<AdoptionAttempt>,
     pub decisions: Vec<DecisionFact>,
     pub notifications: Vec<NotifyAttempt>,
 }
@@ -234,6 +262,14 @@ impl DeliveryTaskSnapshot {
             .any(|(candidate, base)| candidate == candidate_sha && base == base_sha)
     }
 
+    /// The newest verification attempt for one external pull-request head.
+    pub fn adoption_attempt(&self, head_sha: &str) -> Option<&AdoptionAttempt> {
+        self.adoptions
+            .iter()
+            .rev()
+            .find(|adoption| adoption.head_sha == head_sha)
+    }
+
     pub fn notification(&self, sha: &str, review_id: i64) -> Option<&NotifyAttempt> {
         self.latest_notification(|notify| {
             notify.sha == sha && notify.review_id == review_id && notify.failed_run_ids.is_empty()
@@ -248,6 +284,15 @@ impl DeliveryTaskSnapshot {
     ) -> Option<&NotifyAttempt> {
         self.latest_notification(|notify| {
             notify.sha == sha && notify.review_id == 0 && notify.failed_run_ids == failed_run_ids
+        })
+    }
+
+    /// The authoritative wakeup for one externally changed head. This is the
+    /// zero-review/empty-failed-run identity, distinct from a review or CI
+    /// failure on the same SHA.
+    pub fn head_change_notification(&self, sha: &str) -> Option<&NotifyAttempt> {
+        self.latest_notification(|notify| {
+            notify.sha == sha && notify.review_id == 0 && notify.failed_run_ids.is_empty()
         })
     }
 
@@ -373,6 +418,35 @@ pub(crate) fn load_delivery_task(
         .query_map([task.id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
+    let mut statement = connection.prepare(
+        "SELECT c.source_sha, c.status, c.failure FROM code_jobs c \
+         WHERE c.task_id = ?1 AND c.repair_review_id IS NULL AND c.sync_base_sha IS NULL \
+           AND EXISTS (SELECT 1 FROM task_decisions d \
+                       WHERE d.task_id = c.task_id AND d.sha = c.source_sha \
+                         AND d.review_id = 0 AND d.failed_run_ids = '[]' \
+                         AND d.decision = 'adopt') \
+         ORDER BY c.id",
+    )?;
+    let adoptions = statement
+        .query_map([task.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let adoptions = adoptions
+        .into_iter()
+        .map(|(head_sha, status, failure)| {
+            Ok(AdoptionAttempt {
+                head_sha,
+                status: CodeJobStatus::parse(&status)?,
+                failure,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let decisions = load_decision_facts(connection, task.id)?;
     let notifications = load_notify_attempts(connection, task.id)?;
     let mut statement = connection.prepare(
@@ -404,6 +478,7 @@ pub(crate) fn load_delivery_task(
         repairs,
         sync_requests,
         syncs,
+        adoptions,
         decisions,
         notifications,
     })
@@ -814,6 +889,7 @@ fn notify_retry_delay_ms(failures: i64) -> i64 {
 enum NotifyTrigger {
     Review(i64),
     CheckFailure(Vec<i64>),
+    ExternalHead,
 }
 
 impl NotifyTrigger {
@@ -831,13 +907,13 @@ impl NotifyTrigger {
     fn review_id(&self) -> i64 {
         match self {
             Self::Review(review_id) => *review_id,
-            Self::CheckFailure(_) => 0,
+            Self::CheckFailure(_) | Self::ExternalHead => 0,
         }
     }
 
     fn failed_run_ids(&self) -> &[i64] {
         match self {
-            Self::Review(_) => &[],
+            Self::Review(_) | Self::ExternalHead => &[],
             Self::CheckFailure(failed_run_ids) => failed_run_ids,
         }
     }
@@ -848,6 +924,7 @@ impl NotifyTrigger {
             Self::CheckFailure(failed_run_ids) => {
                 format!("failed checks {failed_run_ids:?}")
             }
+            Self::ExternalHead => "the external head".to_owned(),
         }
     }
 }
@@ -902,6 +979,13 @@ fn start_notify_job_for(
             } if decision_task == task_id
                 && decision_sha == sha
                 && decision_run_ids == *failed_run_ids
+        ),
+        NotifyTrigger::ExternalHead => matches!(
+            crate::reconcile::decide_delivery(&settings, &snapshot),
+            crate::reconcile::Decision::StartAdoptNotifyJob {
+                task_id: decision_task,
+                sha: decision_sha,
+            } if decision_task == task_id && decision_sha == sha
         ),
     };
     if !requested {
@@ -971,6 +1055,9 @@ fn start_notify_job_for(
         }
         NotifyTrigger::CheckFailure(failed_run_ids) => {
             check_failure_notify_payload(&transaction, &snapshot, &settings, sha, failed_run_ids)?
+        }
+        NotifyTrigger::ExternalHead => {
+            head_change_notify_payload(&transaction, &snapshot, &settings, sha)?
         }
     };
     let payload = serde_json::to_string(&payload)?;
@@ -1050,6 +1137,25 @@ pub fn start_check_failure_notify_job(
         task_id,
         sha,
         NotifyTrigger::check_failure(failed_run_ids),
+    )
+}
+
+/// Create one retryable wakeup for an externally changed pull-request head.
+///
+/// This is the zero-review/empty-failed-run identity on the observed SHA. It
+/// shares the same durable retry lifecycle as review and CI-failure wakeups.
+pub fn start_head_change_notify_job(
+    connection: &mut Connection,
+    repository_id: i64,
+    task_id: i64,
+    sha: &str,
+) -> Result<Option<NotifyJob>> {
+    start_notify_job_for(
+        connection,
+        repository_id,
+        task_id,
+        sha,
+        NotifyTrigger::ExternalHead,
     )
 }
 
@@ -1138,6 +1244,8 @@ fn check_failure_notify_payload(
         head_checks,
         failed_run_ids: failed_run_ids.to_vec(),
         failed_checks,
+        action: NotifyAction::Review,
+        published_sha: snapshot.task.published_sha.clone(),
     })
 }
 
@@ -1194,6 +1302,59 @@ fn notify_payload(
         head_checks,
         failed_run_ids: Vec::new(),
         failed_checks: Vec::new(),
+        action: NotifyAction::Review,
+        published_sha: snapshot.task.published_sha.clone(),
+    })
+}
+
+fn head_change_notify_payload(
+    connection: &Connection,
+    snapshot: &DeliveryTaskSnapshot,
+    settings: &DeliverySettings,
+    sha: &str,
+) -> Result<NotifyPayload> {
+    let local_checks = bounded_local_checks(connection, snapshot.task.id)?;
+    let head_checks = snapshot
+        .checks_for(sha)
+        .map(notify_head_check)
+        .take(MAX_NOTIFY_LOCAL_CHECKS)
+        .collect();
+    let published_sha = snapshot.task.published_sha.clone();
+    let review = RepairFeedback {
+        review_id: 0,
+        reviewed_sha: sha.to_owned(),
+        author: "external".to_owned(),
+        body: format!(
+            "The pull request head moved from {} to external commit {sha}. Usine will not \
+             merge or repair an unverified head. Record `adopt` for `{sha}` to fetch this \
+             exact head and run the verifier VM before delivery resumes.",
+            published_sha
+                .as_deref()
+                .unwrap_or("the last published commit")
+        ),
+        comments: Vec::new(),
+    };
+    Ok(NotifyPayload {
+        task_id: snapshot.task.id,
+        repository_id: snapshot.task.repository_id,
+        sha: sha.to_owned(),
+        review_id: 0,
+        base_sha: snapshot.task.base_sha.clone(),
+        branch: snapshot.task.branch.clone(),
+        pr_number: snapshot.task.pr_number,
+        pr_url: snapshot.task.pr_url.clone(),
+        head_sha: snapshot.pr.as_ref().map(|pr| pr.head_sha.clone()),
+        base_branch: settings.base_branch.clone(),
+        merge_authorized: snapshot.task.authorization.merge,
+        acceptance: snapshot.task.acceptance.clone(),
+        review_state: "HEAD_CHANGED".to_owned(),
+        review,
+        local_checks,
+        head_checks,
+        failed_run_ids: Vec::new(),
+        failed_checks: Vec::new(),
+        action: NotifyAction::Adopt,
+        published_sha,
     })
 }
 
@@ -1272,6 +1433,7 @@ pub fn mark_running_notify_jobs_interrupted(connection: &mut Connection) -> Resu
 enum DecisionTrigger {
     Review(i64),
     CheckFailure(Vec<i64>),
+    ExternalHead,
 }
 
 /// Record one trigger-bound orchestrator decision.
@@ -1289,6 +1451,11 @@ fn record_decision_for(
     if matches!(trigger, DecisionTrigger::CheckFailure(_)) && decision != TaskDecision::Repair {
         return Err(Error::conflict(
             "terminal selected-check failures can only be repaired, not merged",
+        ));
+    }
+    if matches!(trigger, DecisionTrigger::ExternalHead) && decision != TaskDecision::Adopt {
+        return Err(Error::conflict(
+            "an external pull-request head can only be adopted, not repaired or merged",
         ));
     }
     let created_at_ms = now_ms()?;
@@ -1311,9 +1478,24 @@ fn record_decision_for(
                 task.status.as_str()
             )));
         }
+        DecisionTrigger::ExternalHead if !delivery_active => {
+            return Err(Error::conflict(format!(
+                "task {task_id} is {} without active delivery for an external-head decision",
+                task.status.as_str()
+            )));
+        }
         _ => {}
     }
-    if task.candidate_sha.as_deref() != Some(sha) || task.published_sha.as_deref() != Some(sha) {
+    if matches!(trigger, DecisionTrigger::ExternalHead) {
+        if task.candidate_sha.as_deref() == Some(sha) || task.published_sha.as_deref() == Some(sha)
+        {
+            return Err(Error::conflict(format!(
+                "decision for {sha} is stale; the task already verified that head"
+            )));
+        }
+    } else if task.candidate_sha.as_deref() != Some(sha)
+        || task.published_sha.as_deref() != Some(sha)
+    {
         return Err(Error::conflict(format!(
             "decision for {sha} is stale; task {task_id} is bound to a different head"
         )));
@@ -1421,6 +1603,7 @@ fn record_decision_for(
             let description = format!("the failed checks {current_run_ids:?} on {sha}");
             (0, current_run_ids, description)
         }
+        DecisionTrigger::ExternalHead => (0, Vec::new(), format!("the external head {sha}")),
     };
     let encoded = encode_run_ids(&failed_run_ids)?;
     let wakeup: i64 = transaction.query_row(
@@ -1489,6 +1672,11 @@ pub fn record_decision(
             "a review decision requires a positive review identifier",
         ));
     }
+    if decision == TaskDecision::Adopt {
+        return Err(Error::invalid(
+            "an adopt decision belongs to an external head, not a review",
+        ));
+    }
     record_decision_for(
         connection,
         task_id,
@@ -1523,6 +1711,27 @@ pub fn record_check_failure_decision(
         task_id,
         sha,
         DecisionTrigger::CheckFailure(failed_run_ids),
+        decision,
+    )
+}
+
+/// Record an explicit adoption decision for one externally changed head.
+///
+/// The decision is accepted only for the exact open pull-request head after a
+/// successful wakeup for that same head. Adoption never changes the trust,
+/// merge authority, or selected checks; it only allows the reconciler to fetch
+/// and verify the externally pushed commit before delivery resumes.
+pub fn record_head_adoption_decision(
+    connection: &mut Connection,
+    task_id: i64,
+    sha: &str,
+    decision: TaskDecision,
+) -> Result<Task> {
+    record_decision_for(
+        connection,
+        task_id,
+        sha,
+        DecisionTrigger::ExternalHead,
         decision,
     )
 }
@@ -2561,6 +2770,150 @@ mod tests {
         assert_eq!(jobs[0].status, CodeJobStatus::Failed);
         assert_eq!(jobs[0].failure.as_deref(), Some("wake failed"));
         assert_eq!(jobs[1].status, CodeJobStatus::Running);
+    }
+
+    #[test]
+    fn an_external_head_uses_the_shared_wakeup_lifecycle() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = adoption_ready(&mut connection);
+
+        let job = start_head_change_notify_job(&mut connection, repository_id, task_id, STALE)
+            .expect("notify")
+            .expect("external head wakeup");
+        assert_eq!(job.sha, STALE);
+        assert_eq!(job.review_id, 0);
+        assert!(job.failed_run_ids.is_empty());
+        assert_eq!(job.payload.action, NotifyAction::Adopt);
+        assert_eq!(job.payload.review_state, "HEAD_CHANGED");
+        assert_eq!(job.payload.published_sha.as_deref(), Some(CANDIDATE));
+        assert_eq!(job.payload.head_sha.as_deref(), Some(STALE));
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision
+        );
+        assert!(
+            start_head_change_notify_job(&mut connection, repository_id, task_id, STALE)
+                .expect("deduplicated wakeup")
+                .is_none()
+        );
+
+        finish_notify_job(
+            &mut connection,
+            job.id,
+            CodeJobStatus::Failed,
+            Some("wake failed"),
+        )
+        .expect("failed wakeup");
+        assert!(
+            start_head_change_notify_job(&mut connection, repository_id, task_id, STALE)
+                .expect("backoff check")
+                .is_none(),
+            "a failed external-head wakeup waits for its bounded backoff"
+        );
+        connection
+            .execute(
+                "UPDATE notify_jobs SET finished_at_ms = finished_at_ms - 60000 WHERE id = ?1",
+                [job.id],
+            )
+            .expect("expire backoff");
+        let retry = start_head_change_notify_job(&mut connection, repository_id, task_id, STALE)
+            .expect("retry")
+            .expect("retry started after backoff");
+        assert_ne!(retry.id, job.id);
+        finish_notify_job(&mut connection, retry.id, CodeJobStatus::Succeeded, None)
+            .expect("successful wakeup");
+        assert!(
+            start_head_change_notify_job(&mut connection, repository_id, task_id, STALE)
+                .expect("deduplicated wakeup")
+                .is_none(),
+            "a successful external-head wakeup is terminal"
+        );
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision,
+            "the Task keeps the verified PR while awaiting adoption"
+        );
+    }
+
+    #[test]
+    fn adoption_decisions_require_a_confirmed_wakeup_and_the_exact_head() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = adoption_ready(&mut connection);
+        let job = start_head_change_notify_job(&mut connection, repository_id, task_id, STALE)
+            .expect("notify")
+            .expect("external head wakeup");
+
+        assert!(matches!(
+            record_head_adoption_decision(&mut connection, task_id, STALE, TaskDecision::Adopt),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup finished");
+
+        assert!(matches!(
+            record_head_adoption_decision(&mut connection, task_id, STALE, TaskDecision::Merge),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        assert!(matches!(
+            record_head_adoption_decision(&mut connection, task_id, REPAIRED, TaskDecision::Adopt),
+            Err(crate::error::Error::Conflict(_))
+        ));
+        let task =
+            record_head_adoption_decision(&mut connection, task_id, STALE, TaskDecision::Adopt)
+                .expect("adoption decision");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert_eq!(task.candidate_sha.as_deref(), Some(CANDIDATE));
+        assert_eq!(task.published_sha.as_deref(), Some(CANDIDATE));
+        let snapshot =
+            load_delivery_task(&connection, get_task(&connection, task_id).expect("task"))
+                .expect("snapshot");
+        assert_eq!(snapshot.decisions.len(), 1);
+        assert_eq!(snapshot.decisions[0].sha, STALE);
+        assert_eq!(snapshot.decisions[0].review_id, 0);
+        assert!(snapshot.decisions[0].failed_run_ids.is_empty());
+        assert_eq!(snapshot.decisions[0].decision, TaskDecision::Adopt);
+        assert!(matches!(
+            record_head_adoption_decision(&mut connection, task_id, STALE, TaskDecision::Adopt),
+            Err(crate::error::Error::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn a_matching_head_does_not_request_an_adoption_wakeup() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        let repository_id: i64 = connection
+            .query_row(
+                "SELECT repository_id FROM tasks WHERE id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .expect("repository id");
+        record_pull_request(
+            &mut connection,
+            task_id,
+            &PullRequestFact {
+                number: 12,
+                url: "https://example.invalid/pull/12".to_owned(),
+                state: "open".to_owned(),
+                head_sha: CANDIDATE.to_owned(),
+                head_ref: "usine/test/task-1".to_owned(),
+                base_branch: "main".to_owned(),
+                merged: false,
+                merge_commit_sha: None,
+                base_sha: String::new(),
+                mergeable_state: None,
+            },
+        )
+        .expect("pull request");
+        assert!(
+            start_head_change_notify_job(&mut connection, repository_id, task_id, CANDIDATE)
+                .expect("matching head")
+                .is_none()
+        );
     }
 
     #[test]
