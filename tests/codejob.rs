@@ -68,6 +68,26 @@ case "${1:-}" in
             ;;
         esac
         ;;
+      implementer_absent)
+        case "$name" in
+          *-implementer)
+            echo "error: sandbox not found: $name" >&2
+            exit 1
+            ;;
+        esac
+        ;;
+      implementer_absent_verifier_remove_fails)
+        case "$name" in
+          *-implementer)
+            echo "error: sandbox not found: $name" >&2
+            exit 1
+            ;;
+          *-verifier)
+            echo "verifier removal failed" >&2
+            exit 1
+            ;;
+        esac
+        ;;
     esac
     if [ -f "$dir/cleanup-stall" ]; then
       : > "$dir/cleanup-stall-started"
@@ -2747,6 +2767,81 @@ fn operator_retries_pending_cleanup_after_failures_and_resumes_blocked_work() {
 
     let blocked = wait_for_task_status(&state, &blocked, "checked", Duration::from_secs(10));
     assert_eq!(blocked["status"], "checked");
+    assert_eq!(job_get(&state, &json!({ "id": 2 }))["status"], "succeeded");
+    daemon.stop();
+}
+
+#[test]
+fn treats_an_exact_missing_vm_as_cleaned_while_a_real_failure_still_blocks() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("verifier_remove_fails");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+
+    let daemon = Daemon::start(&state, &fake);
+    let repository = register(&state, &repository_path);
+    let repository_id = repository["id"].as_i64().expect("repository id");
+    configure(&state, repository_id, "true", 60);
+    let first = admit(&state, repository_id, &base_sha, &["first"]);
+    let result = run_task(&state, &first);
+    let job = result["job"].clone();
+    assert_eq!(result["task"]["status"], "failed", "{job}");
+    assert_eq!(job["status"], "failed", "{job}");
+    assert_eq!(job["cleanup_pending"], true, "{job}");
+    let implementer = job["implementer_vm"].as_str().expect("implementer VM");
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    assert_eq!(
+        fake.calls(),
+        vec![
+            format!("run {implementer}"),
+            format!("rm {implementer}"),
+            format!("run {verifier}"),
+            format!("rm {verifier}"),
+        ],
+        "the implementer removal must succeed before the verifier removal fails"
+    );
+
+    let repository_id_text = repository_id.to_string();
+    fake.scenario("implementer_absent_verifier_remove_fails");
+    let calls_before_retry = fake.calls();
+    let retry_failure = failure(&state, &["repository", "cleanup", &repository_id_text]);
+    assert!(
+        retry_failure.contains("verifier removal failed"),
+        "{retry_failure}"
+    );
+    assert!(
+        !retry_failure.contains("sandbox not found"),
+        "an exact absent VM must not be reported as a cleanup failure: {retry_failure}"
+    );
+    assert_eq!(
+        job_get(&state, &json!({ "id": 1 }))["cleanup_pending"],
+        true,
+        "the still-failing verifier VM must keep the repository blocked"
+    );
+    let retry_calls = fake
+        .calls()
+        .into_iter()
+        .skip(calls_before_retry.len())
+        .filter(|call| call.starts_with("rm "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        retry_calls,
+        vec![format!("rm {implementer}"), format!("rm {verifier}")],
+        "the retry must attempt both exact recorded names"
+    );
+
+    fake.scenario("implementer_absent");
+    let recovered = run_json(&state, &["repository", "cleanup", &repository_id_text]);
+    let recovered_jobs = recovered.as_array().expect("recovered jobs");
+    assert_eq!(recovered_jobs.len(), 1, "{recovered}");
+    assert_eq!(recovered_jobs[0]["cleanup_pending"], false, "{recovered}");
+
+    let next = admit(&state, repository_id, &base_sha, &["next"]);
+    let next = wait_for_task_status(&state, &next, "checked", Duration::from_secs(10));
+    assert_eq!(next["status"], "checked");
     assert_eq!(job_get(&state, &json!({ "id": 2 }))["status"], "succeeded");
     daemon.stop();
 }
