@@ -1294,19 +1294,18 @@ fn record_decision_for(
     let created_at_ms = now_ms()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get_task(&transaction, task_id)?;
+    let delivery_active = matches!(
+        task.status,
+        TaskStatus::AwaitingDecision | TaskStatus::Checked
+    ) && task.delivery_pending;
     match &trigger {
-        DecisionTrigger::Review(_) if task.status != TaskStatus::AwaitingDecision => {
+        DecisionTrigger::Review(_) if !delivery_active => {
             return Err(Error::conflict(format!(
                 "task {task_id} is {} and is not awaiting a decision",
                 task.status.as_str()
             )));
         }
-        DecisionTrigger::CheckFailure(_)
-            if !matches!(
-                task.status,
-                TaskStatus::AwaitingDecision | TaskStatus::Checked
-            ) || !task.delivery_pending =>
-        {
+        DecisionTrigger::CheckFailure(_) if !delivery_active => {
             return Err(Error::conflict(format!(
                 "task {task_id} is {} without active delivery for a check-failure decision",
                 task.status.as_str()
@@ -2195,6 +2194,96 @@ mod tests {
         let snapshot = load_delivery_task(&connection, task).expect("snapshot");
         assert_eq!(snapshot.decisions.len(), 1);
         assert_eq!(snapshot.decisions[0].failed_run_ids, vec![11]);
+    }
+
+    #[test]
+    fn inverse_delivered_replies_survive_a_rerun_that_clears_the_ci_trigger() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = check_failure_ready(&mut connection);
+        let review = ReviewFact {
+            review_id: 5,
+            sha: CANDIDATE.to_owned(),
+            state: "COMMENTED".to_owned(),
+            author: "compte-rendu".to_owned(),
+            body: "consider the boundary".to_owned(),
+            submitted_at: Some("2026-01-01T00:00:01Z".to_owned()),
+        };
+        upsert_review(&mut connection, task_id, &review).expect("commented review");
+        let review_wake = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
+            .expect("review notify")
+            .expect("review wakeup");
+        finish_notify_job(
+            &mut connection,
+            review_wake.id,
+            CodeJobStatus::Succeeded,
+            None,
+        )
+        .expect("delivered review wakeup");
+        let ci_wake = start_check_failure_notify_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            CANDIDATE,
+            &[10],
+        )
+        .expect("check failure notify")
+        .expect("check failure wakeup");
+        finish_notify_job(&mut connection, ci_wake.id, CodeJobStatus::Succeeded, None)
+            .expect("delivered check failure wakeup");
+
+        let task = record_check_failure_decision(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[10],
+            TaskDecision::Repair,
+        )
+        .expect("CI repair reply first");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+
+        // A successful rerun clears the CI trigger before the repair dispatches.
+        replace_observations(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            std::slice::from_ref(&review),
+            &[],
+            &[CheckFact {
+                sha: CANDIDATE.to_owned(),
+                name: "compte-rendu".to_owned(),
+                run_id: 11,
+                check_suite_id: 100,
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+            }],
+        )
+        .expect("successful rerun");
+
+        let task = record_decision(&mut connection, task_id, CANDIDATE, 5, TaskDecision::Merge)
+            .expect("the still-current review reply remains eligible");
+        assert_eq!(task.status, TaskStatus::Checked);
+        let snapshot = load_delivery_task(&connection, task).expect("snapshot");
+        assert_eq!(snapshot.decisions.len(), 2);
+        assert_eq!(
+            snapshot
+                .decisions
+                .iter()
+                .find(|decision| decision.review_id == 0)
+                .expect("check failure decision")
+                .failed_run_ids,
+            vec![10]
+        );
+        assert_eq!(
+            snapshot
+                .decisions
+                .iter()
+                .find(|decision| decision.review_id == 5)
+                .expect("review decision")
+                .failed_run_ids,
+            Vec::<i64>::new()
+        );
     }
 
     #[test]
