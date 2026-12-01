@@ -404,7 +404,10 @@ pub fn fail_task(connection: &mut Connection, id: i64, failure: &str) -> Result<
 pub fn fail_delivery_task(connection: &mut Connection, id: i64, failure: &str) -> Result<Task> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get_task(&transaction, id)?;
-    if task.status.is_terminal() {
+    if task.status.is_terminal() || delivery_merge_dispatched(&transaction, id)? {
+        // A failure decision may have been computed before this merge was
+        // dispatched. The dispatched merge owns the Task until its definitive
+        // outcome settles it, so this write cannot revoke that ownership.
         transaction.commit()?;
         return Ok(task);
     }

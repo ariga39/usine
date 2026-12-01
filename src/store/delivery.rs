@@ -324,11 +324,12 @@ pub fn get_delivery_job(connection: &Connection, id: i64) -> Result<DeliveryJob>
     stored.into_job()
 }
 
-/// Settle a MergeJob whose GitHub rejection is already known.
+/// Settle a MergeJob whose final GitHub outcome is not a merge of its head.
 ///
 /// The job status, its dispatched marker, and the Task failure commit in one
 /// transaction. A crash can therefore never leave a checked Task owning the
-/// repository after its dispatched merge was definitively rejected.
+/// repository after its dispatched merge was definitively rejected or a final
+/// observation disproved an earlier successful response.
 pub fn settle_merge_failure(connection: &mut Connection, job_id: i64, failure: &str) -> Result<()> {
     let finished_at_ms = now_ms()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -356,8 +357,9 @@ pub fn settle_merge_failure(connection: &mut Connection, job_id: i64, failure: &
                 ],
             )?;
         }
-        CodeJobStatus::Failed => {
-            // A previous daemon settled the job but crashed before the Task.
+        CodeJobStatus::Failed | CodeJobStatus::Succeeded => {
+            // A previous daemon settled the job but crashed before the Task, or
+            // a definitive observation disproved an earlier successful response.
             transaction.execute(
                 "UPDATE delivery_jobs SET dispatched = 0 WHERE id = ?1",
                 [job_id],
@@ -365,7 +367,7 @@ pub fn settle_merge_failure(connection: &mut Connection, job_id: i64, failure: &
         }
         _ => {
             return Err(Error::conflict(format!(
-                "delivery job {job_id} has no known merge rejection to settle"
+                "delivery job {job_id} has no known merge outcome to settle"
             )));
         }
     }
@@ -936,6 +938,76 @@ mod tests {
         let task = get_task(&connection, task_id).expect("task");
         assert_eq!(task.status, TaskStatus::Failed);
         assert!(!task.delivery_pending);
+    }
+
+    #[test]
+    fn a_stale_fail_decision_cannot_override_a_merge_dispatched_after_its_snapshot() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let task_id = checked_task(&mut connection);
+        let task = get_task(&connection, task_id).expect("task");
+        set_repository_configuration(
+            &mut connection,
+            task.repository_id,
+            &RepositoryConfiguration {
+                image: "image".to_owned(),
+                max_duration_seconds: 60,
+                project_check: ProjectCheck {
+                    command: "true".to_owned(),
+                    timeout_ms: 1000,
+                },
+            },
+        )
+        .expect("configuration");
+        record_pull_request(
+            &mut connection,
+            task_id,
+            &PullRequestFact {
+                number: 12,
+                url: "https://example.invalid/pull/12".to_owned(),
+                state: "open".to_owned(),
+                head_sha: STALE.to_owned(),
+                head_ref: task.branch.clone().expect("branch"),
+                base_branch: "main".to_owned(),
+                merged: false,
+                merge_commit_sha: None,
+            },
+        )
+        .expect("diverged pull request");
+        let snapshot = reconciliation_snapshots(&connection)
+            .expect("snapshots")
+            .into_iter()
+            .find(|snapshot| snapshot.repository_id == task.repository_id)
+            .expect("repository snapshot");
+        let crate::reconcile::Decision::FailTask { failure, .. } =
+            crate::reconcile::decide(&snapshot)
+        else {
+            panic!("the diverged head must produce an ordinary failure decision");
+        };
+
+        let job = start_delivery_job(
+            &mut connection,
+            task.repository_id,
+            task.id,
+            DeliveryJobKind::Merge,
+            CANDIDATE,
+            Some(12),
+        )
+        .expect("merge job");
+        dispatch_delivery_job(&mut connection, job.id).expect("dispatch after snapshot");
+
+        let task = fail_delivery_task(&mut connection, task_id, &failure)
+            .expect("stale failure applies without revoking the merge");
+
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+        assert!(delivery_merge_dispatched(&connection, task_id).expect("dispatch"));
+        assert_eq!(
+            get_delivery_job(&connection, job.id)
+                .expect("merge job")
+                .status,
+            CodeJobStatus::Running
+        );
     }
 
     #[test]
