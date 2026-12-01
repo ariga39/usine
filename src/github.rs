@@ -10,6 +10,20 @@ const TOKEN_ENV: &str = "USINE_GITHUB_TOKEN";
 const DEFAULT_API_URL: &str = "https://api.github.com";
 const MAX_ERROR_BODY: usize = 4096;
 
+/// Classify a failed HTTP operation without hiding permanent request faults.
+///
+/// Connection, timeout, and body-transfer failures can succeed on a later
+/// attempt. A request that cannot be built, a refused redirect, a status error,
+/// or a malformed response body is not retryable.
+fn request_error(error: reqwest::Error) -> Error {
+    let message = format!("GitHub request failed: {error}");
+    if error.is_builder() || error.is_redirect() || error.is_status() || error.is_decode() {
+        Error::internal(message)
+    } else {
+        Error::transient(message)
+    }
+}
+
 /// One observed native GitHub review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewObservation {
@@ -172,7 +186,8 @@ impl GitHubClient {
             .headers(self.headers()?)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(request_error)?;
         let pull = self.decode::<PullRequestJson>(response).await?;
         Ok(pull.into_observation())
     }
@@ -196,7 +211,8 @@ impl GitHubClient {
             .headers(self.headers()?)
             .json(&payload)
             .send()
-            .await?;
+            .await
+            .map_err(request_error)?;
         let pull = self.decode::<PullRequestJson>(response).await?;
         Ok(pull.into_observation())
     }
@@ -208,7 +224,13 @@ impl GitHubClient {
         number: i64,
     ) -> Result<PullRequestObservation> {
         let url = self.repository_url(owner, name, &format!("/pulls/{number}"));
-        let response = self.http.get(url).headers(self.headers()?).send().await?;
+        let response = self
+            .http
+            .get(url)
+            .headers(self.headers()?)
+            .send()
+            .await
+            .map_err(request_error)?;
         let pull = self.decode::<PullRequestJson>(response).await?;
         Ok(pull.into_observation())
     }
@@ -284,7 +306,8 @@ impl GitHubClient {
                 .get(page_url)
                 .headers(self.headers()?)
                 .send()
-                .await?;
+                .await
+                .map_err(request_error)?;
             let link = self.authorized_next(response.headers())?;
             let page = self.decode::<CheckRunsPage>(response).await?;
             runs.extend(page.check_runs.into_iter().map(|run| {
@@ -364,7 +387,8 @@ impl GitHubClient {
                 .get(page_url)
                 .headers(self.headers()?)
                 .send()
-                .await?;
+                .await
+                .map_err(request_error)?;
             let link = self.authorized_next(response.headers())?;
             let page = self.decode::<Vec<T>>(response).await?;
             items.extend(page);
@@ -402,7 +426,7 @@ impl GitHubClient {
         if !status.is_success() {
             return Err(self.status_error(response).await);
         }
-        let bytes = response.bytes().await?;
+        let bytes = response.bytes().await.map_err(request_error)?;
         serde_json::from_slice::<T>(&bytes).map_err(|error| {
             let body = String::from_utf8_lossy(&bytes);
             let body = body.chars().take(MAX_ERROR_BODY).collect::<String>();
@@ -573,7 +597,7 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
 
-    use super::{GitHubClient, next_link};
+    use super::{GitHubClient, next_link, request_error};
 
     #[derive(Clone)]
     struct Stub {
@@ -665,6 +689,17 @@ mod tests {
                 "user": { "login": "compte-rendu[bot]", "type": "Bot" }
             }])),
         )
+    }
+
+    async fn unavailable_pull() -> impl IntoResponse {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "message": "pull requests unavailable" })),
+        )
+    }
+
+    async fn malformed_pull() -> (StatusCode, &'static str) {
+        (StatusCode::OK, "not a pull request")
     }
 
     #[test]
@@ -814,6 +849,71 @@ mod tests {
         assert_eq!(checks.len(), 2);
         assert_eq!(checks[0].check_suite_id, 100);
         assert_eq!(checks[1].name, "project");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reads_retry_service_failures_but_not_malformed_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let base = format!("http://{address}");
+        let router = Router::new()
+            .route("/repos/o/r/pulls/1", get(unavailable_pull))
+            .route("/repos/o/r/pulls/2", get(malformed_pull));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("stub server");
+        });
+
+        let client = GitHubClient::new(base, "test-token".to_owned()).expect("client");
+        let unavailable = client
+            .get_pull_request("o", "r", 1)
+            .await
+            .expect_err("a service failure is not a completed read");
+        assert!(unavailable.is_transient(), "{unavailable}");
+        let malformed = client
+            .get_pull_request("o", "r", 2)
+            .await
+            .expect_err("a malformed response is not a completed read");
+        assert!(
+            !malformed.is_transient(),
+            "a permanently malformed response must not be retried: {malformed}"
+        );
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.expect("closed port");
+        let closed_address = closed.local_addr().expect("closed address");
+        drop(closed);
+        let unreachable =
+            GitHubClient::new(format!("http://{closed_address}"), "test-token".to_owned())
+                .expect("client");
+        let unavailable = unreachable
+            .get_pull_request("o", "r", 1)
+            .await
+            .expect_err("a refused connection is not a completed read");
+        assert!(unavailable.is_transient(), "{unavailable}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn response_decoding_errors_are_not_transient_http_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let base = format!("http://{address}");
+        let router = Router::new().route("/malformed", get(malformed_pull));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("stub server");
+        });
+
+        let response = reqwest::Client::new()
+            .get(format!("{base}/malformed"))
+            .send()
+            .await
+            .expect("response");
+        let error = response
+            .json::<Value>()
+            .await
+            .expect_err("the body is not JSON");
+        assert!(error.is_decode(), "{error}");
+        assert!(!request_error(error).is_transient());
         server.abort();
     }
 }
