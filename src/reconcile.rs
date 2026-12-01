@@ -503,12 +503,17 @@ pub(crate) fn decide_delivery(
             ),
         };
     }
-    let expected_remote = task.published_sha.as_deref().unwrap_or(&candidate_sha);
-    if pr.head_sha != expected_remote {
+    let published_remote = task.published_sha.as_deref().unwrap_or(&candidate_sha);
+    if pr.head_sha != published_remote && pr.head_sha != candidate_sha {
+        // A republication already pushed the verified candidate even when its
+        // PR lookup failed before `published_sha` advanced. Accept that exact
+        // pending candidate alongside the last recorded published head; any
+        // other head is still an unverified divergence.
         return Decision::FailTask {
             task_id,
             failure: format!(
-                "pull request #{} head {} diverged from the pushed candidate {expected_remote}",
+                "pull request #{} head {} diverged from published {published_remote} and \
+                 pending candidate {candidate_sha}",
                 pr.number, pr.head_sha
             ),
         };
@@ -1330,6 +1335,33 @@ mod tests {
         let mut snapshot = approved_snapshot();
         let task = snapshot.delivery_task.as_mut().expect("task");
         task.pr = Some(pr(STALE, "main"));
+        assert!(matches!(
+            decide(&snapshot),
+            Decision::FailTask { task_id: 7, .. }
+        ));
+    }
+
+    #[test]
+    fn accepts_only_the_pending_candidate_or_recorded_head_during_republication() {
+        let mut snapshot = approved_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery.task.candidate_sha = Some(CANDIDATE.to_owned());
+        delivery.task.published_sha = Some(STALE.to_owned());
+
+        for head in [STALE, CANDIDATE] {
+            snapshot.delivery_task.as_mut().expect("task").pr = Some(pr(head, "main"));
+            assert_eq!(
+                decide(&snapshot),
+                Decision::StartPublishJob {
+                    task_id: 7,
+                    expected_sha: CANDIDATE.to_owned(),
+                },
+                "a republication may observe its recorded head or exact pending candidate"
+            );
+        }
+
+        snapshot.delivery_task.as_mut().expect("task").pr =
+            Some(pr("4444444444444444444444444444444444444444", "main"));
         assert!(matches!(
             decide(&snapshot),
             Decision::FailTask { task_id: 7, .. }

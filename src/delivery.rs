@@ -2568,13 +2568,54 @@ mod tests {
             Some(fixture.candidate.as_str()),
             "a transient lookup must not record or fail an incomplete publication"
         );
+
+        // The real push moved the open PR head even though the lookup failed
+        // before `published_sha` advanced. A poll must not turn that pending
+        // verified candidate into a divergence.
+        fixture.remote.lock().expect("pulls")[0]["head"]["sha"] = json!(repaired);
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("poll the advanced pull request head");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
         assert_eq!(
-            fixture.decision(),
+            task.published_sha.as_deref(),
+            Some(fixture.candidate.as_str())
+        );
+        let snapshot = fixture
+            .runtime
+            .engine
+            .with(|connection| store::reconciliation_snapshots(connection))
+            .expect("snapshots")
+            .into_iter()
+            .find(|snapshot| snapshot.repository_id == 1)
+            .expect("repository snapshot");
+        assert_eq!(
+            snapshot
+                .delivery_task
+                .as_ref()
+                .expect("delivery task")
+                .pr
+                .as_ref()
+                .expect("pull request")
+                .head_sha,
+            repaired,
+            "the poll must record the head already advanced by the push"
+        );
+        assert_eq!(
+            crate::reconcile::decide(&snapshot),
             crate::reconcile::Decision::StartPublishJob {
                 task_id: fixture.task_id,
                 expected_sha: repaired.clone(),
             },
-            "reconciliation must retry the unrecorded publication"
+            "reconciliation must retry the unrecorded publication instead of failing the Task"
         );
 
         fixture
