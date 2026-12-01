@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use fs2::FileExt;
 use rusqlite::Connection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::{UnixListener, UnixSocket};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -79,6 +79,7 @@ pub async fn run(state_dir: PathBuf) -> Result<()> {
         router(AppState {
             engine,
             coordinator: Arc::clone(&coordinator),
+            state_dir: state_dir.clone(),
         }),
         coordinator,
     )
@@ -192,6 +193,7 @@ impl Drop for SocketFile {
 struct AppState {
     engine: Arc<Engine>,
     coordinator: Arc<Coordinator>,
+    state_dir: PathBuf,
 }
 
 impl AppState {
@@ -221,20 +223,40 @@ fn router(state: AppState) -> Router {
             "/repositories/{id}/delivery",
             get(get_delivery_settings).post(update_delivery_settings),
         )
-        .route("/tasks", post(admit_task))
+        .route("/status", get(get_status))
+        .route("/tasks", get(list_tasks).post(admit_task))
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/tasks/{id}/run", post(run_task))
         .route("/tasks/{id}/decide", post(decide_task))
         .route("/tasks/{id}/job", get(get_task_code_job))
         .route("/jobs/{id}", get(get_code_job))
-        .route("/campaigns", post(publish_campaign))
+        .route("/campaigns", get(list_campaigns).post(publish_campaign))
         .route("/campaigns/{id}", get(get_campaign))
         .route("/campaigns/{id}/checkpoint", post(checkpoint_campaign))
         .route("/campaigns/{id}/assess", post(assess_campaign))
         .route("/campaigns/{id}/proposals", post(propose_campaign))
         .route("/campaigns/{id}/abandon", post(abandon_campaign))
         .with_state(state)
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonStatus {
+    running: bool,
+    version: &'static str,
+    pid: u32,
+    state_dir: String,
+}
+
+async fn get_status(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<DaemonStatus>, Error> {
+    Ok(Json(DaemonStatus {
+        running: true,
+        version: env!("CARGO_PKG_VERSION"),
+        pid: std::process::id(),
+        state_dir: state.state_dir.display().to_string(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -372,6 +394,12 @@ async fn admit_task(
     Ok(Json(task))
 }
 
+async fn list_tasks(State(state): State<AppState>) -> std::result::Result<Json<Vec<Task>>, Error> {
+    Ok(Json(
+        state.with(|connection| store::list_tasks(connection))?,
+    ))
+}
+
 async fn get_task(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
@@ -481,6 +509,14 @@ async fn publish_campaign(
     let campaign = campaign::publish(&state.engine, input, &shutdown).await?;
     state.coordinator.wake();
     Ok(Json(campaign))
+}
+
+async fn list_campaigns(
+    State(state): State<AppState>,
+) -> std::result::Result<Json<Vec<Campaign>>, Error> {
+    Ok(Json(
+        state.with(|connection| store::list_campaigns(connection))?,
+    ))
 }
 
 async fn get_campaign(

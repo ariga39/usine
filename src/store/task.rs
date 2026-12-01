@@ -333,6 +333,20 @@ pub fn get_task(connection: &Connection, id: i64) -> Result<Task> {
     stored.into_task()
 }
 
+/// List every admitted Task in durable identifier order.
+pub fn list_tasks(connection: &Connection) -> Result<Vec<Task>> {
+    let mut statement = connection.prepare(
+        "SELECT id, repository_id, base_sha, title, instructions, acceptance, \
+                acceptance_checks, status, candidate_sha, failure, \
+                published_sha, pr_number, pr_url, branch, delivery, delivery_pending, merge_authorized \
+         FROM tasks ORDER BY id",
+    )?;
+    let stored = statement
+        .query_map([], stored_task_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    stored.into_iter().map(StoredTask::into_task).collect()
+}
+
 /// Cancel one Task, whether it is queued or waiting on delivery.
 pub fn cancel_task(connection: &mut Connection, id: i64) -> Result<Task> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
