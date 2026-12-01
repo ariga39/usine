@@ -528,8 +528,10 @@ pub fn update_repository(
         Some(None) => None,
         None => match current.max_duration_seconds {
             Some(value) => Some(value),
-            None if update.image.as_ref().is_some_and(Option::is_some)
-                || update.project_check.as_ref().is_some_and(Option::is_some) =>
+            None if current.image.is_none()
+                && current.project_check.is_none()
+                && (update.image.as_ref().is_some_and(Option::is_some)
+                    || update.project_check.as_ref().is_some_and(Option::is_some)) =>
             {
                 Some(DEFAULT_MAX_DURATION_SECONDS)
             }
@@ -836,6 +838,75 @@ mod tests {
         )
         .expect("partial update");
         assert_eq!(partial.max_duration_seconds, Some(90));
+    }
+
+    #[test]
+    fn cleared_duration_stays_cleared_when_sandbox_settings_change_later() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/usine-test-repository").expect("repository");
+        let initial = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                image: Some(Some("image".to_owned())),
+                project_check: Some(Some(ProjectCheckUpdate {
+                    command: Some("true".to_owned()),
+                    timeout_ms: None,
+                })),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("initial configuration");
+        assert_eq!(
+            initial.max_duration_seconds,
+            Some(super::DEFAULT_MAX_DURATION_SECONDS)
+        );
+
+        let cleared = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                max_duration_seconds: Some(None),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("cleared duration");
+        assert_eq!(cleared.max_duration_seconds, None);
+
+        let changed_image = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                image: Some(Some("next-image".to_owned())),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("image update");
+        assert_eq!(changed_image.max_duration_seconds, None);
+        assert_eq!(changed_image.image.as_deref(), Some("next-image"));
+
+        let changed_check = update_repository(
+            &mut connection,
+            repository.id,
+            &RepositoryUpdate {
+                project_check: Some(Some(ProjectCheckUpdate {
+                    command: Some("false".to_owned()),
+                    timeout_ms: None,
+                })),
+                ..RepositoryUpdate::default()
+            },
+        )
+        .expect("check update");
+        assert_eq!(changed_check.max_duration_seconds, None);
+        assert_eq!(
+            changed_check
+                .project_check
+                .as_ref()
+                .map(|check| check.command.as_str()),
+            Some("false")
+        );
     }
 
     #[test]

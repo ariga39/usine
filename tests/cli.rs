@@ -1236,6 +1236,71 @@ fn explicit_nulls_clear_optional_settings_through_cli_and_api() {
 }
 
 #[test]
+fn cleared_duration_survives_later_sandbox_updates() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+
+    let daemon = Daemon::start(&state);
+    let repository = run_json(
+        &state,
+        &[
+            "repository",
+            "register",
+            repository_path.to_str().expect("UTF-8 repository path"),
+        ],
+    );
+    let id = repository["id"]
+        .as_i64()
+        .expect("repository id")
+        .to_string();
+    let initial = run_json(
+        &state,
+        &[
+            "repository",
+            "update",
+            &id,
+            "--image",
+            "usine-test:latest",
+            "--project-check",
+            "true",
+            "--author-name",
+            "Usine Test",
+        ],
+    );
+    assert_eq!(initial["max_duration_seconds"], 3600);
+
+    let cleared = run_json(
+        &state,
+        &["repository", "update", &id, "--clear-max-duration-seconds"],
+    );
+    assert!(cleared["max_duration_seconds"].is_null());
+    assert_eq!(cleared["image"], "usine-test:latest");
+    assert_eq!(cleared["project_check"]["command"], "true");
+
+    let changed_image = run_json(
+        &state,
+        &["repository", "update", &id, "--image", "usine-next:latest"],
+    );
+    assert!(changed_image["max_duration_seconds"].is_null());
+    assert_eq!(changed_image["image"], "usine-next:latest");
+    assert_eq!(changed_image["project_check"]["command"], "true");
+    assert_eq!(changed_image["author_name"], "Usine Test");
+
+    let changed_check = run_json(
+        &state,
+        &["repository", "update", &id, "--project-check", "false"],
+    );
+    assert!(changed_check["max_duration_seconds"].is_null());
+    assert_eq!(changed_check["project_check"]["command"], "false");
+    assert_eq!(changed_check["image"], "usine-next:latest");
+    assert_eq!(changed_check["author_name"], "Usine Test");
+
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
 fn rejects_a_decision_before_the_task_awaits_one() {
     let temporary = TempDir::new().expect("temp directory");
     let state = state_directory(&temporary);
