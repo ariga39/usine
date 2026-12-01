@@ -680,6 +680,17 @@ pub(crate) fn decide_delivery(
                     review_id: trigger.review_id,
                 }
             }
+            // A delivered review wakeup does not suppress an independent CI
+            // failure on the same head. Its wakeup has its own failure
+            // identity and is deduplicated separately.
+            crate::store::CodeJobStatus::Succeeded => {
+                match selected_check_outcome(settings, snapshot, &candidate_sha) {
+                    SelectedCheckOutcome::Failed(failures) => {
+                        decide_check_failure(snapshot, task_id, &candidate_sha, &failures)
+                    }
+                    SelectedCheckOutcome::Pending | SelectedCheckOutcome::Passed => Decision::Idle,
+                }
+            }
             _ => Decision::Idle,
         },
     }
@@ -863,7 +874,11 @@ pub fn selected_check_outcome(
     snapshot: &DeliveryTaskSnapshot,
     sha: &str,
 ) -> SelectedCheckOutcome {
-    let mut any = false;
+    if settings.checks.is_empty() {
+        // No selected checks means nothing can block delivery. Campaign
+        // evidence applies the same rule to an empty required-check list.
+        return SelectedCheckOutcome::Passed;
+    }
     let mut pending = false;
     let mut failures = Vec::new();
     for name in &settings.checks {
@@ -875,8 +890,13 @@ pub fn selected_check_outcome(
                 check.conclusion.as_deref(),
             ))
         }));
+        if latest.is_empty() {
+            // Each configured name owns its own evidence. A pass for another
+            // name cannot erase one that has never reported.
+            pending = true;
+            continue;
+        }
         for (source, (run_id, status, conclusion)) in latest {
-            any = true;
             if check_passed_parts(status, conclusion) {
                 continue;
             }
@@ -900,7 +920,7 @@ pub fn selected_check_outcome(
                 .then_with(|| left.run_id.cmp(&right.run_id))
         });
         SelectedCheckOutcome::Failed(failures)
-    } else if !any || pending {
+    } else if pending {
         SelectedCheckOutcome::Pending
     } else {
         SelectedCheckOutcome::Passed
@@ -1062,8 +1082,9 @@ pub fn latest_unresolved_changes_requested<'a>(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::{
-        Decision, ReviewVerdict, campaign_effective_predecessors, campaign_evidence_satisfied,
-        campaign_task_ready, decide, review_verdict,
+        Decision, ReviewVerdict, SelectedCheckOutcome, campaign_effective_predecessors,
+        campaign_evidence_satisfied, campaign_task_ready, decide, review_verdict,
+        selected_check_outcome,
     };
     use crate::store::{
         CampaignStatus, CheckFact, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact,
@@ -1188,6 +1209,19 @@ mod tests {
             check_suite_id,
             status: status.to_owned(),
             conclusion: conclusion.map(str::to_owned),
+        }
+    }
+
+    fn named_check_run(
+        name: &str,
+        run_id: i64,
+        sha: &str,
+        status: &str,
+        conclusion: Option<&str>,
+    ) -> CheckFact {
+        CheckFact {
+            name: name.to_owned(),
+            ..check_run(run_id, sha, status, conclusion)
         }
     }
 
@@ -2281,6 +2315,119 @@ mod tests {
     }
 
     #[test]
+    fn every_configured_check_name_keeps_its_own_latest_evidence() {
+        let mut snapshot = check_failure_snapshot(vec![named_check_run(
+            "first",
+            10,
+            CANDIDATE,
+            "completed",
+            Some("success"),
+        )]);
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery.task.delivery.as_mut().expect("settings").checks =
+            vec!["first".to_owned(), "second".to_owned()];
+        assert_eq!(
+            selected_check_outcome(
+                delivery.task.delivery.as_ref().expect("settings"),
+                delivery,
+                CANDIDATE
+            ),
+            SelectedCheckOutcome::Pending,
+            "a passing first check cannot erase a second name that never reported"
+        );
+
+        snapshot.delivery_task.as_mut().expect("task").checks = vec![
+            named_check_run("first", 10, CANDIDATE, "completed", Some("success")),
+            named_check_run("second", 11, CANDIDATE, "completed", Some("success")),
+        ];
+        let delivery = snapshot.delivery_task.as_ref().expect("task");
+        assert_eq!(
+            selected_check_outcome(
+                delivery.task.delivery.as_ref().expect("settings"),
+                delivery,
+                CANDIDATE
+            ),
+            SelectedCheckOutcome::Passed
+        );
+    }
+
+    #[test]
+    fn no_configured_checks_keep_the_original_passing_delivery_rule() {
+        let mut snapshot = approved_snapshot();
+        let delivery = snapshot.delivery_task.as_mut().expect("task");
+        delivery
+            .task
+            .delivery
+            .as_mut()
+            .expect("settings")
+            .checks
+            .clear();
+        delivery.checks.clear();
+        assert_eq!(
+            selected_check_outcome(
+                delivery.task.delivery.as_ref().expect("settings"),
+                delivery,
+                CANDIDATE
+            ),
+            SelectedCheckOutcome::Passed,
+            "an empty selected-check list was always satisfied"
+        );
+        assert_eq!(
+            decide(&snapshot),
+            Decision::FinishReviewedPr {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_delivered_review_wakeup_does_not_suppress_a_later_ci_failure() {
+        let mut snapshot = commented_snapshot();
+        snapshot.delivery_task.as_mut().expect("task").notifications =
+            vec![crate::store::NotifyAttempt {
+                sha: CANDIDATE.to_owned(),
+                review_id: 5,
+                failed_run_ids: Vec::new(),
+                status: crate::store::CodeJobStatus::Succeeded,
+            }];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::Idle,
+            "the review reply is still pending while CI has not reported"
+        );
+
+        snapshot.delivery_task.as_mut().expect("task").checks =
+            vec![check_run(10, CANDIDATE, "completed", Some("failure"))];
+        assert_eq!(
+            decide(&snapshot),
+            Decision::StartCheckFailureNotifyJob {
+                task_id: 7,
+                sha: CANDIDATE.to_owned(),
+                failed_run_ids: vec![10],
+            },
+            "the independent CI failure gets its own wakeup without a review reply"
+        );
+
+        snapshot
+            .delivery_task
+            .as_mut()
+            .expect("task")
+            .notifications
+            .push(crate::store::NotifyAttempt {
+                sha: CANDIDATE.to_owned(),
+                review_id: 0,
+                failed_run_ids: vec![10],
+                status: crate::store::CodeJobStatus::Succeeded,
+            });
+        assert_eq!(
+            decide(&snapshot),
+            Decision::Idle,
+            "each delivered trigger identity is deduplicated independently"
+        );
+    }
+
+    #[test]
     fn a_successful_rerun_resumes_the_approved_delivery() {
         let mut snapshot = approved_snapshot();
         snapshot.delivery_task.as_mut().expect("task").checks = vec![
@@ -2845,6 +2992,22 @@ mod tests {
             head_check(0, 10, "completed", Some("failure")),
             head_check(0, 10, "completed", Some("success")),
         ])));
+
+        let mut missing = delivered(vec![head_check(0, 10, "completed", Some("success"))]);
+        missing.proposals[0]
+            .required_checks
+            .push("never-reported".to_owned());
+        assert!(
+            !campaign_evidence_satisfied(&missing),
+            "a passing check cannot erase another configured name"
+        );
+
+        let mut no_checks = delivered(Vec::new());
+        no_checks.proposals[0].required_checks.clear();
+        assert!(
+            campaign_evidence_satisfied(&no_checks),
+            "an empty required-check list matches delivery's satisfied rule"
+        );
     }
 
     #[test]
