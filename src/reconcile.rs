@@ -607,13 +607,14 @@ pub(crate) fn decide_delivery(
             review_id: trigger.review_id,
         },
         Some(notify) => match notify.status {
+            // A failed or interrupted wakeup is durable evidence, not a
+            // terminal Task outcome. The store applies the bounded retry
+            // backoff before it creates another attempt.
             crate::store::CodeJobStatus::Failed | crate::store::CodeJobStatus::Interrupted => {
-                Decision::FailTask {
+                Decision::StartNotifyJob {
                     task_id,
-                    failure: format!(
-                        "responsible orchestrator wakeup for review {} on {} did not complete",
-                        trigger.review_id, trigger.sha
-                    ),
+                    sha: trigger.sha.clone(),
+                    review_id: trigger.review_id,
                 }
             }
             _ => Decision::Idle,
@@ -1818,7 +1819,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_or_interrupted_wakeups_fail_closed() {
+    fn failed_or_interrupted_wakeups_are_retried_without_failing_the_task() {
         for status in [
             crate::store::CodeJobStatus::Failed,
             crate::store::CodeJobStatus::Interrupted,
@@ -1830,10 +1831,15 @@ mod tests {
                     review_id: 5,
                     status,
                 }];
-            assert!(matches!(
+            assert_eq!(
                 decide(&snapshot),
-                Decision::FailTask { task_id: 7, .. }
-            ));
+                Decision::StartNotifyJob {
+                    task_id: 7,
+                    sha: CANDIDATE.to_owned(),
+                    review_id: 5,
+                },
+                "{status:?} must preserve the verified PR and retry the wakeup"
+            );
         }
     }
 
