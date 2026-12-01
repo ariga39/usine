@@ -113,6 +113,10 @@ impl Coordinator {
         });
     }
 
+    pub(crate) fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
     pub fn wake(&self) {
         self.wake.notify_one();
     }

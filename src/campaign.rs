@@ -89,11 +89,21 @@ impl PublicationRequest {
 /// persists that exact SHA. Every supplied SHA must name an exact commit in the
 /// repository that owns it. Git verification happens before the publication
 /// transaction, so an unverifiable input leaves no Campaign row behind.
-pub async fn publish(engine: &Engine, request: PublicationRequest) -> Result<Campaign> {
+pub async fn publish(
+    engine: &Engine,
+    request: PublicationRequest,
+    shutdown: &CancellationToken,
+) -> Result<Campaign> {
     let anchor_sha = match request.anchor_sha.as_deref() {
         Some(sha) => sha.to_owned(),
         None => {
-            remote::resolve_target(engine, request.repository_id, "campaign anchor_sha").await?
+            remote::resolve_target(
+                engine,
+                request.repository_id,
+                "campaign anchor_sha",
+                shutdown,
+            )
+            .await?
         }
     };
     let mut campaign = request.into_campaign(anchor_sha);
@@ -113,6 +123,7 @@ pub async fn publish(engine: &Engine, request: PublicationRequest) -> Result<Cam
                     engine,
                     proposal.repository_id,
                     &format!("proposal {} base_sha", proposal.key),
+                    shutdown,
                 )
                 .await?
             }
@@ -142,6 +153,7 @@ pub async fn propose(
     engine: &Engine,
     campaign_id: i64,
     proposals: Vec<ProposalRequest>,
+    shutdown: &CancellationToken,
 ) -> Result<Campaign> {
     if proposals.is_empty() {
         return Err(Error::invalid(
@@ -157,6 +169,7 @@ pub async fn propose(
                     engine,
                     request.repository_id,
                     &format!("proposal {} base_sha", request.key),
+                    shutdown,
                 )
                 .await?
             }

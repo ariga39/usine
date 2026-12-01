@@ -170,6 +170,30 @@ impl GitHubClient {
         Ok(pull.into_observation())
     }
 
+    pub async fn update_pull_request(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        title: &str,
+        body: &str,
+    ) -> Result<PullRequestObservation> {
+        let url = self.repository_url(owner, name, &format!("/pulls/{number}"));
+        let payload = serde_json::json!({
+            "title": title,
+            "body": body,
+        });
+        let response = self
+            .http
+            .patch(url)
+            .headers(self.headers()?)
+            .json(&payload)
+            .send()
+            .await?;
+        let pull = self.decode::<PullRequestJson>(response).await?;
+        Ok(pull.into_observation())
+    }
+
     pub async fn get_pull_request(
         &self,
         owner: &str,
