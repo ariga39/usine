@@ -248,6 +248,9 @@ where
 
 /// Remove one exact VM. No wildcard or label sweep is used. The operation is
 /// bounded so a wedged runtime cannot hold the job open indefinitely.
+///
+/// A genuine `error: sandbox not found: <name>` response confirms that this
+/// exact VM is absent. Any other unsuccessful response remains a cleanup error.
 pub async fn remove(msb: &str, name: &str) -> Result<()> {
     let child = Command::new(msb)
         .args(["rm", "-f", name])
@@ -267,7 +270,7 @@ pub async fn remove(msb: &str, name: &str) -> Result<()> {
             )));
         }
     };
-    if !output.status.success() {
+    if !output.status.success() && !is_missing_sandbox(&output.stderr, name) {
         return Err(Error::internal(format!(
             "cannot remove microsandbox {name}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
@@ -276,7 +279,36 @@ pub async fn remove(msb: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_missing_sandbox(stderr: &[u8], name: &str) -> bool {
+    std::str::from_utf8(stderr)
+        .map(|stderr| stderr.trim() == format!("error: sandbox not found: {name}"))
+        .unwrap_or(false)
+}
+
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::internal(format!("{} is not UTF-8", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_missing_sandbox;
+
+    #[test]
+    fn treats_only_the_exact_missing_name_as_absent() {
+        assert!(is_missing_sandbox(
+            b"error: sandbox not found: vm-1\n",
+            "vm-1"
+        ));
+        assert!(!is_missing_sandbox(
+            b"error: sandbox not found: vm-2\n",
+            "vm-1"
+        ));
+        assert!(!is_missing_sandbox(
+            b"error: sandbox not found: vm-1\nmore detail",
+            "vm-1"
+        ));
+        assert!(!is_missing_sandbox(b"sandbox not found: vm-1", "vm-1"));
+        assert!(!is_missing_sandbox(b"error: removal failed", "vm-1"));
+    }
 }
