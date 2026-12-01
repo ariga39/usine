@@ -80,10 +80,10 @@ pub enum RepositoryCommand {
         /// Timeout for the project check, in seconds.
         #[arg(long)]
         project_check_timeout_seconds: Option<u64>,
-        /// Commit author name used by the implementer.
+        /// Commit author name used by automatic implementation and repair.
         #[arg(long)]
         author_name: Option<String>,
-        /// Commit author email used by the implementer.
+        /// Commit author email used by automatic implementation and repair.
         #[arg(long)]
         author_email: Option<String>,
         /// Implementer executable overriding OpenCode.
@@ -109,7 +109,8 @@ pub enum RepositoryCommand {
         /// Registered pull request base branch.
         #[arg(long)]
         base_branch: Option<String>,
-        /// GitHub merge method.
+        /// Merge method stored for future delivery; delivery currently uses
+        /// GitHub's merge method until #569 enables the configured method.
         #[arg(long, value_enum)]
         merge_method: Option<MergeMethodArgument>,
         /// Exact GitHub REST reviewer login, including any [bot] suffix;
@@ -149,10 +150,10 @@ pub enum RepositoryCommand {
         /// Maximum duration of each microVM, in seconds.
         #[arg(long)]
         max_duration_seconds: Option<u64>,
-        /// Commit author name used by the implementer.
+        /// Commit author name used by automatic implementation and repair.
         #[arg(long)]
         author_name: Option<String>,
-        /// Commit author email used by the implementer.
+        /// Commit author email used by automatic implementation and repair.
         #[arg(long)]
         author_email: Option<String>,
         /// Implementer executable overriding OpenCode.
@@ -185,7 +186,8 @@ pub enum RepositoryCommand {
         /// Registered pull request base branch.
         #[arg(long)]
         base_branch: Option<String>,
-        /// GitHub merge method.
+        /// Merge method stored for future delivery; delivery currently uses
+        /// GitHub's merge method until #569 enables the configured method.
         #[arg(long, value_enum)]
         merge_method: Option<MergeMethodArgument>,
         /// Exact GitHub REST reviewer login, including any [bot] suffix;

@@ -1159,22 +1159,33 @@ impl DeliveryRuntime {
 }
 
 async fn pull_request_title(task: &Task, common_dir: &str) -> Result<String> {
-    if let Some(title) = task
+    let title = if let Some(title) = task
         .title
         .as_deref()
         .filter(|title| !title.trim().is_empty())
     {
-        return Ok(title.trim().to_owned());
+        title.trim().to_owned()
+    } else if let Some(item) = task.acceptance.iter().find(|item| !item.trim().is_empty()) {
+        item.trim().to_owned()
+    } else if let Some(candidate) = task.candidate_sha.as_deref() {
+        git::commit_subject(common_dir, candidate)
+            .await?
+            .unwrap_or_else(|| format!("Usine task {}", task.id))
+    } else {
+        format!("Usine task {}", task.id)
+    };
+    Ok(fit_github_title(title))
+}
+
+/// GitHub rejects pull request titles longer than 256 characters.
+fn fit_github_title(title: String) -> String {
+    const MAX_CHARACTERS: usize = 256;
+    if title.chars().count() <= MAX_CHARACTERS {
+        return title;
     }
-    if let Some(item) = task.acceptance.iter().find(|item| !item.trim().is_empty()) {
-        return Ok(item.trim().to_owned());
-    }
-    if let Some(candidate) = task.candidate_sha.as_deref() {
-        if let Some(subject) = git::commit_subject(common_dir, candidate).await? {
-            return Ok(subject);
-        }
-    }
-    Ok(format!("Usine task {}", task.id))
+    let mut fitted = title.chars().take(MAX_CHARACTERS - 1).collect::<String>();
+    fitted.push('…');
+    fitted
 }
 
 fn pull_request_body(task: &Task, checks: &[CheckEvidence]) -> String {
@@ -1537,7 +1548,9 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
 
-    use super::{DeliveryRuntime, WakeRun, run_wake_command};
+    use super::{
+        DeliveryRuntime, WakeRun, pull_request_body, pull_request_title, run_wake_command,
+    };
     use crate::codejob::{Engine, RunControl};
     use crate::github::GitHubClient;
     use crate::store::{
@@ -1919,6 +1932,70 @@ mod tests {
         fn drop(&mut self) {
             self.server.abort();
         }
+    }
+
+    fn title_task(acceptance: Vec<String>, candidate: Option<String>) -> store::Task {
+        store::Task {
+            id: 1,
+            repository_id: 1,
+            base_sha: "1".repeat(40),
+            title: None,
+            instructions: None,
+            acceptance,
+            acceptance_checks: Vec::new(),
+            status: TaskStatus::Checked,
+            candidate_sha: candidate,
+            published_sha: None,
+            pr_number: None,
+            pr_url: None,
+            branch: None,
+            delivery: None,
+            delivery_pending: true,
+            authorization: TaskAuthorization { merge: false },
+            failure: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn long_acceptance_titles_fit_github_but_bodies_keep_full_acceptance() {
+        let long = "a".repeat(300);
+        let task = title_task(vec![long.clone()], Some("2".repeat(40)));
+        let title = pull_request_title(&task, "")
+            .await
+            .expect("generated title");
+        assert_eq!(title.chars().count(), 256, "{title}");
+        assert!(title.ends_with('…'));
+        assert!(pull_request_body(&task, &[]).contains(&long));
+    }
+
+    #[tokio::test]
+    async fn long_commit_subject_titles_fit_github() {
+        let temporary = TempDir::new().expect("temp");
+        let repository = temporary.path().join("repository");
+        std::fs::create_dir_all(&repository).expect("repository");
+        git(&repository, &["init", "-q"]);
+        std::fs::write(repository.join("README.md"), "title\n").expect("file");
+        git(&repository, &["add", "."]);
+        let subject = "subject".repeat(50);
+        git(
+            &repository,
+            &[
+                "-c",
+                "user.name=Usine Test",
+                "-c",
+                "user.email=usine@example.invalid",
+                "commit",
+                "-qm",
+                &subject,
+            ],
+        );
+        let candidate = git(&repository, &["rev-parse", "HEAD"]);
+        let task = title_task(Vec::new(), Some(candidate));
+        let title = pull_request_title(&task, repository.to_str().expect("path"))
+            .await
+            .expect("generated title");
+        assert_eq!(title.chars().count(), 256, "{title}");
+        assert!(title.ends_with('…'));
     }
 
     #[tokio::test]
