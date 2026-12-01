@@ -73,6 +73,14 @@ pub struct PullRequestObservation {
     pub head_sha: String,
     pub head_ref: String,
     pub base_branch: String,
+    /// Commit the pull request's base branch advanced to when observed.
+    pub base_sha: String,
+    /// GitHub's mergeability verdict for the exact observed head and base.
+    ///
+    /// `behind` and `dirty` are recoverable synchronization events rather than
+    /// delivery failures. GitHub computes the value asynchronously, so it may
+    /// be absent or `unknown` on a fresh observation.
+    pub mergeable_state: Option<String>,
 }
 
 /// Thin typed client for the six GitHub REST endpoints Usine needs.
@@ -501,6 +509,7 @@ struct UserJson {
 
 #[derive(Debug, Deserialize)]
 struct RefJson {
+    #[serde(default)]
     sha: String,
     #[serde(rename = "ref")]
     reference: String,
@@ -515,6 +524,8 @@ struct PullRequestJson {
     merged: bool,
     #[serde(default)]
     merge_commit_sha: Option<String>,
+    #[serde(default)]
+    mergeable_state: Option<String>,
     head: RefJson,
     base: RefJson,
 }
@@ -536,6 +547,8 @@ impl PullRequestJson {
             head_sha: self.head.sha,
             head_ref: self.head.reference,
             base_branch: self.base.reference,
+            base_sha: self.base.sha,
+            mergeable_state: self.mergeable_state,
         }
     }
 }

@@ -284,6 +284,147 @@ pub async fn export_ref_bundle(
     }
 }
 
+/// Export two commits as one bundle for a conflict-resolving guest.
+///
+/// Both commits become temporary private refs so the bundle advertises exactly
+/// the candidate and base histories the guest must merge. The refs and
+/// `FETCH_HEAD` state are restored before returning.
+pub async fn export_bundle_with_base(
+    common_dir: &str,
+    sha: &str,
+    temporary_ref: &str,
+    base_sha: &str,
+    bundle: &Path,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<RunInterruption>> {
+    if let Some(parent) = bundle.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let bundle_text = path_text(bundle)?;
+    let base_ref = format!("{temporary_ref}-base");
+    update_ref(common_dir, temporary_ref, Some(sha)).await?;
+    update_ref(common_dir, &base_ref, Some(base_sha)).await?;
+    let result = git_with_cancellation(
+        common_dir,
+        &["bundle", "create", bundle_text, temporary_ref, &base_ref],
+        cancel,
+        shutdown,
+    )
+    .await;
+    let cleanup_first = update_ref(common_dir, temporary_ref, None).await;
+    let cleanup_second = update_ref(common_dir, &base_ref, None).await;
+    let result = result?;
+    cleanup_first?;
+    cleanup_second?;
+    match result {
+        ControlledGit::Finished(output) if !output.status.success() => {
+            Err(Error::internal(format!(
+                "cannot export synchronization bundle: {}",
+                controlled_stderr(&output)
+            )))
+        }
+        ControlledGit::Finished(_) => Ok(None),
+        ControlledGit::Interrupted(interruption) => Ok(Some(interruption)),
+    }
+}
+
+/// Compute the merged tree of two commits without touching worktree state.
+pub enum MergeTree {
+    Clean(String),
+    Conflicts,
+}
+
+pub async fn merge_tree(
+    common_dir: &str,
+    ours: &str,
+    theirs: &str,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
+) -> Result<Option<MergeTree>> {
+    let output = match git_with_cancellation(
+        common_dir,
+        &["merge-tree", "--write-tree", "--no-messages", ours, theirs],
+        cancel,
+        shutdown,
+    )
+    .await?
+    {
+        ControlledGit::Interrupted(_) => return Ok(None),
+        ControlledGit::Finished(output) => output,
+    };
+    if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let tree = stdout
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|line| is_exact_sha(line))
+            .ok_or_else(|| Error::internal("git merge-tree produced no readable merged tree"))?;
+        return Ok(Some(MergeTree::Clean(tree.to_owned())));
+    }
+    if output.status.code() == Some(1) {
+        return Ok(Some(MergeTree::Conflicts));
+    }
+    Err(Error::internal(format!(
+        "cannot compute the merged tree: {}",
+        controlled_stderr(&output)
+    )))
+}
+
+/// Record one merge commit with both parents without checking out a worktree.
+pub async fn create_merge_commit(
+    common_dir: &str,
+    tree: &str,
+    ours: &str,
+    theirs: &str,
+    message: &str,
+    author_name: &str,
+    author_email: &str,
+) -> Result<String> {
+    let name_setting = format!("user.name={author_name}");
+    let email_setting = format!("user.email={author_email}");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(common_dir)
+        .args([
+            "-c",
+            &name_setting,
+            "-c",
+            &email_setting,
+            "commit-tree",
+            tree,
+            "-p",
+            ours,
+            "-p",
+            theirs,
+            "-m",
+            message,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| Error::internal(format!("cannot run git: {error}")))?;
+    if !output.status.success() {
+        return Err(Error::internal(format!(
+            "cannot create the synchronization merge commit: {}",
+            stderr(&output)
+        )));
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !is_exact_sha(&sha) {
+        return Err(Error::internal(
+            "git commit-tree produced an invalid merge commit",
+        ));
+    }
+    Ok(sha)
+}
+
+/// Point one private ref at an exact commit.
+pub async fn set_ref(common_dir: &str, reference: &str, sha: &str) -> Result<()> {
+    update_ref(common_dir, reference, Some(sha)).await
+}
+
 /// Verify the bundle itself before any object or ref is imported.
 pub async fn verify_bundle(
     common_dir: &str,

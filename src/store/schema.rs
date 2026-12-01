@@ -22,7 +22,7 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS code_jobs (
     cleanup_pending INTEGER NOT NULL DEFAULT 0,
     repair_review_id INTEGER,
     repair_feedback  TEXT,
+    sync_base_sha    TEXT,
     created_at_ms  INTEGER NOT NULL,
     finished_at_ms INTEGER
 );
@@ -132,7 +133,17 @@ CREATE TABLE IF NOT EXISTS pull_requests (
     head_ref    TEXT NOT NULL,
     base_branch TEXT NOT NULL,
     merged      INTEGER NOT NULL DEFAULT 0,
-    merge_commit_sha TEXT
+    merge_commit_sha TEXT,
+    base_sha    TEXT NOT NULL DEFAULT '',
+    mergeable_state TEXT
+);
+
+CREATE TABLE IF NOT EXISTS delivery_sync_requests (
+    task_id       INTEGER NOT NULL REFERENCES tasks(id),
+    candidate_sha TEXT NOT NULL,
+    base_sha      TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (task_id, candidate_sha, base_sha)
 );
 
 CREATE TABLE IF NOT EXISTS github_reviews (
@@ -236,6 +247,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS campaign_notify_jobs_one_running
 
 CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_running_per_repository
     ON code_jobs(repository_id) WHERE status = 'running';
+
+CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_sync_per_base
+    ON code_jobs(task_id, source_sha, sync_base_sha)
+    WHERE sync_base_sha IS NOT NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS delivery_jobs_one_running_per_repository
     ON delivery_jobs(repository_id) WHERE status = 'running';
@@ -390,6 +405,16 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         migrate_to_v6(&transaction, path)?;
         version = 6;
     }
+    if version < 7 {
+        // Version 7 records GitHub's mergeability and base commit so a blocked
+        // merge becomes a deduplicated synchronization event, and tracks the
+        // CodeJobs that repair one exact candidate/base pair.
+        transaction.execute_batch(SCHEMA).map_err(|error| {
+            Error::internal(format!("cannot initialize {}: {error}", path.display()))
+        })?;
+        migrate_to_v7(&transaction, path)?;
+        version = 7;
+    }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
             "no migration step from schema version {version} to {SCHEMA_VERSION}"
@@ -434,6 +459,41 @@ fn migrate_to_v5(connection: &Connection, path: &Path) -> Result<()> {
                 path.display()
             ))
         })
+}
+
+/// Record mergeability and the exact candidate/base pair of a sync attempt.
+fn migrate_to_v7(connection: &Connection, path: &Path) -> Result<()> {
+    for (table, column, declaration) in [
+        ("pull_requests", "base_sha", "TEXT NOT NULL DEFAULT ''"),
+        ("pull_requests", "mergeable_state", "TEXT"),
+        ("code_jobs", "sync_base_sha", "TEXT"),
+    ] {
+        ensure_column(connection, table, column, declaration).map_err(|error| {
+            Error::internal(format!(
+                "cannot record synchronization facts in {}: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS delivery_sync_requests (\
+                 task_id       INTEGER NOT NULL REFERENCES tasks(id), \
+                 candidate_sha TEXT NOT NULL, \
+                 base_sha      TEXT NOT NULL, \
+                 created_at_ms INTEGER NOT NULL, \
+                 PRIMARY KEY (task_id, candidate_sha, base_sha)); \
+             CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_sync_per_base \
+                 ON code_jobs(task_id, source_sha, sync_base_sha) \
+                 WHERE sync_base_sha IS NOT NULL;",
+        )
+        .map_err(|error| {
+            Error::internal(format!(
+                "cannot initialize synchronization deduplication in {}: {error}",
+                path.display()
+            ))
+        })?;
+    Ok(())
 }
 
 /// Initialize the sandbox duration default on pre-feature repository rows.

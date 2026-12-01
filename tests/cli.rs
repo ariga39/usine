@@ -1754,6 +1754,9 @@ fn releases_campaign_dependents_from_exact_predecessor_states() {
             base_branch: "main".to_owned(),
             merged: true,
             merge_commit_sha: Some(integrated.clone()),
+
+            base_sha: String::new(),
+            mergeable_state: None,
         },
     )
     .expect("squash merge commit");
@@ -2148,6 +2151,9 @@ fn wakes_campaign_assessment_once_and_accepts_matching_exact_sha_evidence() {
                 base_branch: "main".to_owned(),
                 merged: true,
                 merge_commit_sha: None,
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("published pull request");
@@ -2425,6 +2431,9 @@ fn verified_corrective_work_resolves_the_assessed_failed_proposal() {
                 base_branch: "main".to_owned(),
                 merged: true,
                 merge_commit_sha: None,
+
+                base_sha: String::new(),
+                mergeable_state: None,
             },
         )
         .expect("corrective publication");

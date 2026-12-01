@@ -54,6 +54,15 @@ pub struct RepairAttempt {
     pub status: CodeJobStatus,
 }
 
+/// One durable synchronization attempt for an exact candidate/base pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncAttempt {
+    pub candidate_sha: String,
+    pub base_sha: String,
+    pub status: CodeJobStatus,
+    pub failure: Option<String>,
+}
+
 /// The orchestrator's answer for one exact `(sha, review_id)` review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -175,6 +184,9 @@ pub struct DeliveryTaskSnapshot {
     pub review_comments: Vec<ReviewCommentFact>,
     pub checks: Vec<CheckFact>,
     pub repairs: Vec<RepairAttempt>,
+    /// Sync requests recorded by a rejected merge for this exact pair.
+    pub sync_requests: Vec<(String, String)>,
+    pub syncs: Vec<SyncAttempt>,
     pub decisions: Vec<DecisionFact>,
     pub notifications: Vec<NotifyAttempt>,
 }
@@ -192,6 +204,20 @@ impl DeliveryTaskSnapshot {
         self.repairs
             .iter()
             .find(|repair| repair.source_sha == sha && repair.review_id == review_id)
+    }
+
+    /// The newest synchronization attempt for one exact candidate/base pair.
+    pub fn sync_attempt(&self, candidate_sha: &str, base_sha: &str) -> Option<&SyncAttempt> {
+        self.syncs
+            .iter()
+            .find(|sync| sync.candidate_sha == candidate_sha && sync.base_sha == base_sha)
+    }
+
+    /// Whether a blocked merge requested synchronization for this pair.
+    pub fn sync_requested(&self, candidate_sha: &str, base_sha: &str) -> bool {
+        self.sync_requests
+            .iter()
+            .any(|(candidate, base)| candidate == candidate_sha && base == base_sha)
     }
 
     pub fn notification(&self, sha: &str, review_id: i64) -> Option<&NotifyAttempt> {
@@ -220,8 +246,8 @@ pub(crate) fn load_delivery_task(
 ) -> Result<DeliveryTaskSnapshot> {
     let pr = connection
         .query_row(
-            "SELECT number, url, state, head_sha, head_ref, base_branch, merged, \
-                    merge_commit_sha \
+            "SELECT number, url, state, head_sha, head_ref, base_branch, base_sha, \
+                    mergeable_state, merged, merge_commit_sha \
              FROM pull_requests WHERE task_id = ?1",
             [task.id],
             |row| {
@@ -232,8 +258,10 @@ pub(crate) fn load_delivery_task(
                     head_sha: row.get(3)?,
                     head_ref: row.get(4)?,
                     base_branch: row.get(5)?,
-                    merged: row.get(6)?,
-                    merge_commit_sha: row.get(7)?,
+                    base_sha: row.get(6)?,
+                    mergeable_state: row.get(7)?,
+                    merged: row.get(8)?,
+                    merge_commit_sha: row.get(9)?,
                 })
             },
         )
@@ -281,6 +309,40 @@ pub(crate) fn load_delivery_task(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut statement = connection.prepare(
+        "SELECT source_sha, sync_base_sha, status, failure FROM code_jobs \
+         WHERE task_id = ?1 AND sync_base_sha IS NOT NULL ORDER BY id",
+    )?;
+    let syncs = statement
+        .query_map([task.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let syncs = syncs
+        .into_iter()
+        .map(|(candidate_sha, base_sha, status, failure)| {
+            Ok(SyncAttempt {
+                candidate_sha,
+                base_sha,
+                status: CodeJobStatus::parse(&status)?,
+                failure,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut statement = connection.prepare(
+        "SELECT candidate_sha, base_sha FROM delivery_sync_requests \
+         WHERE task_id = ?1 ORDER BY created_at_ms",
+    )?;
+    let sync_requests = statement
+        .query_map([task.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
     let decisions = load_decision_facts(connection, task.id)?;
     let notifications = load_notify_attempts(connection, task.id)?;
     let mut statement = connection.prepare(
@@ -310,6 +372,8 @@ pub(crate) fn load_delivery_task(
         review_comments,
         checks,
         repairs,
+        sync_requests,
+        syncs,
         decisions,
         notifications,
     })
