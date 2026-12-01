@@ -246,12 +246,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS code_jobs_one_running_per_repository
 CREATE UNIQUE INDEX IF NOT EXISTS delivery_jobs_one_running_per_repository
     ON delivery_jobs(repository_id) WHERE status = 'running';
 
-CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_review
-    ON notify_jobs(task_id, sha, review_id, failed_run_ids) WHERE status = 'running';
-
-CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_succeeded_per_review
-    ON notify_jobs(task_id, sha, review_id, failed_run_ids) WHERE status = 'succeeded';
-
 CREATE UNIQUE INDEX IF NOT EXISTS notify_jobs_one_running_per_repository
     ON notify_jobs(repository_id) WHERE status = 'running';
 "#;
@@ -868,6 +862,17 @@ mod tests {
             .expect("index")
     }
 
+    fn index_columns(connection: &Connection, index: &str) -> Vec<String> {
+        let mut statement = connection
+            .prepare(&format!("PRAGMA index_info('{index}')"))
+            .expect("index info");
+        statement
+            .query_map([], |row| row.get::<_, String>(2))
+            .expect("index column names")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("index columns")
+    }
+
     #[test]
     fn fresh_databases_reusing_a_path_get_distinct_task_branches() {
         let temporary = TempDir::new().expect("temp");
@@ -1101,6 +1106,75 @@ mod tests {
             )
             .expect("old tables");
         assert_eq!(old_tables, 0);
+    }
+
+    #[test]
+    fn migrates_a_version_three_notify_table_with_its_old_unique_index() {
+        let temporary = TempDir::new().expect("temp");
+        let old = Connection::open(temporary.path().join(DATABASE_FILE)).expect("old database");
+        old.execute_batch(
+            "PRAGMA user_version = 3;
+             CREATE TABLE repositories (
+                 id                   INTEGER PRIMARY KEY,
+                 common_dir           TEXT NOT NULL UNIQUE,
+                 max_duration_seconds INTEGER
+             );
+             CREATE TABLE tasks (
+                 id            INTEGER PRIMARY KEY,
+                 repository_id INTEGER NOT NULL REFERENCES repositories(id),
+                 base_sha      TEXT NOT NULL,
+                 acceptance    TEXT NOT NULL,
+                 status        TEXT NOT NULL
+             );
+             CREATE TABLE notify_jobs (
+                 id             INTEGER PRIMARY KEY,
+                 repository_id  INTEGER NOT NULL REFERENCES repositories(id),
+                 task_id        INTEGER NOT NULL REFERENCES tasks(id),
+                 sha            TEXT NOT NULL,
+                 review_id      INTEGER NOT NULL,
+                 status         TEXT NOT NULL,
+                 payload        TEXT NOT NULL,
+                 failure        TEXT,
+                 created_at_ms  INTEGER NOT NULL,
+                 finished_at_ms INTEGER
+             );
+             CREATE UNIQUE INDEX notify_jobs_one_per_review
+                 ON notify_jobs(task_id, sha, review_id);
+             INSERT INTO repositories (id, common_dir) VALUES (1, '/tmp/legacy-repository');
+             INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
+             VALUES (1, 1, '2222222222222222222222222222222222222222', '[]', 'awaiting_decision');
+             INSERT INTO notify_jobs
+                 (id, repository_id, task_id, sha, review_id, status, payload,
+                  created_at_ms)
+             VALUES (1, 1, 1, '2222222222222222222222222222222222222222', 5,
+                 'succeeded', '{}', 1);",
+        )
+        .expect("version three notify schema");
+        drop(old);
+
+        let connection = open(temporary.path()).expect("migrated database");
+        assert!(has_column(&connection, "notify_jobs", "failed_run_ids"));
+        assert!(
+            !has_index(&connection, "notify_jobs_one_per_review"),
+            "the legacy single-shot index is retired"
+        );
+        for index in [
+            "notify_jobs_one_running_per_review",
+            "notify_jobs_one_succeeded_per_review",
+        ] {
+            assert!(
+                index_columns(&connection, index).contains(&"failed_run_ids".to_owned()),
+                "{index} must be owned by the version eight migration"
+            );
+        }
+        let wake: (i64, String) = connection
+            .query_row(
+                "SELECT review_id, failed_run_ids FROM notify_jobs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("retained review wakeup");
+        assert_eq!(wake, (5, "[]".to_owned()));
     }
 
     #[test]

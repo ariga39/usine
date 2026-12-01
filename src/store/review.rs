@@ -1294,11 +1294,25 @@ fn record_decision_for(
     let created_at_ms = now_ms()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = get_task(&transaction, task_id)?;
-    if task.status != TaskStatus::AwaitingDecision {
-        return Err(Error::conflict(format!(
-            "task {task_id} is {} and is not awaiting a decision",
-            task.status.as_str()
-        )));
+    match &trigger {
+        DecisionTrigger::Review(_) if task.status != TaskStatus::AwaitingDecision => {
+            return Err(Error::conflict(format!(
+                "task {task_id} is {} and is not awaiting a decision",
+                task.status.as_str()
+            )));
+        }
+        DecisionTrigger::CheckFailure(_)
+            if !matches!(
+                task.status,
+                TaskStatus::AwaitingDecision | TaskStatus::Checked
+            ) || !task.delivery_pending =>
+        {
+            return Err(Error::conflict(format!(
+                "task {task_id} is {} without active delivery for a check-failure decision",
+                task.status.as_str()
+            )));
+        }
+        _ => {}
     }
     if task.candidate_sha.as_deref() != Some(sha) || task.published_sha.as_deref() != Some(sha) {
         return Err(Error::conflict(format!(
@@ -1451,8 +1465,8 @@ fn record_decision_for(
         });
     }
     transaction.execute(
-        "UPDATE tasks SET status = ?1, failure = NULL WHERE id = ?2 AND status = ?3",
-        params![CHECKED, task_id, AWAITING_DECISION],
+        "UPDATE tasks SET status = ?1, failure = NULL WHERE id = ?2 AND status IN (?3, ?4)",
+        params![CHECKED, task_id, AWAITING_DECISION, CHECKED],
     )?;
     let task = get_task(&transaction, task_id)?;
     transaction.commit()?;
@@ -2181,6 +2195,72 @@ mod tests {
         let snapshot = load_delivery_task(&connection, task).expect("snapshot");
         assert_eq!(snapshot.decisions.len(), 1);
         assert_eq!(snapshot.decisions[0].failed_run_ids, vec![11]);
+    }
+
+    #[test]
+    fn completed_or_replaced_tasks_cannot_receive_a_check_failure_decision() {
+        let completed = TempDir::new().expect("temp");
+        let mut connection = open(completed.path()).expect("database");
+        let (task_id, repository_id) = check_failure_ready(&mut connection);
+        let job = start_check_failure_notify_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            CANDIDATE,
+            &[10],
+        )
+        .expect("notify")
+        .expect("check failure wakeup");
+        finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("notify finished");
+        connection
+            .execute(
+                "UPDATE tasks SET status = 'merged' WHERE id = ?1",
+                [task_id],
+            )
+            .expect("completed task");
+        let error = record_check_failure_decision(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[10],
+            TaskDecision::Repair,
+        )
+        .expect_err("a completed Task cannot receive a decision");
+        assert!(
+            error.to_string().contains("without active delivery"),
+            "{error}"
+        );
+
+        let replaced = TempDir::new().expect("temp");
+        let mut connection = open(replaced.path()).expect("database");
+        let (task_id, repository_id) = check_failure_ready(&mut connection);
+        let job = start_check_failure_notify_job(
+            &mut connection,
+            repository_id,
+            task_id,
+            CANDIDATE,
+            &[10],
+        )
+        .expect("notify")
+        .expect("check failure wakeup");
+        finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+            .expect("notify finished");
+        connection
+            .execute(
+                "UPDATE tasks SET candidate_sha = ?1, published_sha = ?1 WHERE id = ?2",
+                rusqlite::params![STALE, task_id],
+            )
+            .expect("replaced task");
+        let error = record_check_failure_decision(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[10],
+            TaskDecision::Repair,
+        )
+        .expect_err("a replaced Task cannot receive a stale decision");
+        assert!(error.to_string().contains("stale"), "{error}");
     }
 
     #[test]
