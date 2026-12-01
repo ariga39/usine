@@ -55,7 +55,7 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum DaemonCommand {
-    /// Show daemon readiness and durable work counts.
+    /// Show the selected daemon's liveness and identity.
     Status,
 }
 
