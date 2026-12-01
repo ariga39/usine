@@ -98,9 +98,9 @@ pub struct CodeJob {
 
 /// Create the durable `CodeJob` record before any VM is created.
 ///
-/// The partial unique index on running jobs is the authority for
-/// per-repository exclusivity, including tasks admitted through linked
-/// worktrees that share one canonical repository.
+/// The partial unique index on running jobs keeps one CodeJob per Task,
+/// including tasks admitted through linked worktrees that share one canonical
+/// repository. The daemon's VM cap bounds concurrent CodeJobs across Tasks.
 pub fn start_code_job(
     connection: &mut Connection,
     repository_id: i64,
@@ -371,8 +371,7 @@ pub fn start_check_failure_repair_code_job(
 ///
 /// The insertion transaction re-evaluates the pure delivery decision so a stale
 /// decision or a head that moved again cannot start a competing verification.
-/// The partial unique index on running jobs remains the authority for
-/// per-repository exclusivity.
+/// The partial unique index on running jobs keeps one CodeJob per Task.
 pub fn start_adopt_code_job(
     connection: &mut Connection,
     repository_id: i64,

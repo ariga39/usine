@@ -28,7 +28,7 @@ The entire system (single-task delivery and multi-task Campaigns) is built from 
 | **`Task`** | One deliverable unit (one PR line): repository, resolved `base_sha`, original acceptance items, `authorization.merge`, fixed task branch, PR metadata, current `head_sha`, and optional Campaign membership/dependencies. **Owns one delivery line** from start until terminal (`checked` for local-only repos; `merged`, `reviewed_pr`, `failed`, or `cancelled` for delivered repos). Independent same-repository Tasks may be in delivery or review together; local VM work is bounded by `max_concurrent_code_jobs` and merges serialize per repository. | Long-lived across repair rounds until terminal |
 | **`Job`** | One strictly forward-only execution whose terminal state is immutable:<br>• `CodeJob(source_sha, brief, checks)` → dual ephemeral VMs producing verified `candidate_sha`<br>• `SyncCodeJob(candidate_sha, base_sha)` → merges the advanced base into the candidate: a clean host merge skips the implementer VM and runs only the verifier, while conflicting files use the implementer VM and then the same verifier<br>• `PublishJob(candidate_sha, branch)` → non-force `git push` + PR create/reuse<br>• `MergeJob(pr_number, expected_sha)` → GitHub Merge API<br>• `NotifyJob(dedup_key, payload)` → one bounded orchestrator wakeup attempt for an exact review | Immutable once terminal; failed wakeup attempts remain durable and may be retried |
 | **`Facts`** | Durable observations in SQLite written by CLI/API inputs, `Job` completions, and GitHub polling (`reviews`, `checks`, `decisions`). State tables are the sole source of truth (no event-sourcing replay). | Append/upsert facts; deduplicated by natural keys |
-| **`Reconciler`** | Pure, level-triggered decision logic over the current durable snapshot of a repository's active `Task` (and `Campaign` in R2). Computes the single next `Job` or terminal state transition. | Pure function, I/O-free, idempotent |
+| **`Reconciler`** | Pure, level-triggered decision logic over the current durable snapshot of a repository's delivery `Task`s and admitted queue (and `Campaign` in R2). Computes every action that may start: independent per-Task delivery decisions, one `CodeJob` per admitted Task subject to the daemon VM cap, and at most one `MergeJob` per repository. | Pure function, I/O-free, idempotent |
 
 ### Why `Task` and `Job` are separate
 
@@ -115,9 +115,11 @@ Key guarantees:
 
 ```mermaid
 flowchart TD
-    Start["reconcile(repo snapshot)"] --> Active{"Active Job running?"}
-    Active -->|"yes"| Wait["Wait (abort & msb rm -f if cancelled)"]
-    Active -->|"no"| HasCand{"Verified candidate SHA for current round?"}
+    Start["reconcile(repository snapshot)"] --> Tasks["Evaluate each delivery Task independently<br/>plus the admitted queue"]
+    Tasks -->|"needs a local CodeJob"| Slot{"Local VM slot available?"}
+    Slot -->|"no"| Queue["Leave admitted work queued<br/>usine task run reports conflict<br/>other Tasks continue independently"]
+    Slot -->|"yes"| HasCand{"Verified candidate SHA for current round?"}
+    Tasks -->|"has a verified candidate"| HasCand
 
     HasCand -->|"no"| RunCode["Create CodeJob (source = base_sha)"]
     HasCand -->|"yes"| HasDel{"Delivery configured?"}
@@ -141,7 +143,9 @@ flowchart TD
     Gate -->|"APPROVED or decision = merge, CI green"| Auth{"authorization.merge?"}
 
     Auth -->|"no"| RevPr["Terminal: reviewed_pr"]
-    Auth -->|"yes"| RunMerge["Create MergeJob (expected_sha)"]
+    Auth -->|"yes"| MergeIdle{"Same-repository merge idle?"}
+    MergeIdle -->|"no"| WaitMerge["Wait for its merged, closed, or recovered outcome<br/>other Tasks continue independently"]
+    MergeIdle -->|"yes"| RunMerge["Create MergeJob (expected_sha)"]
 
     RevPr --> R2["R2 Campaign reconcile: release downstream Tasks or notify assessment"]
 ```
