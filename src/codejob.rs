@@ -925,10 +925,18 @@ impl Engine {
                 );
             }
         };
+        let check_failure = check_failure(&checks);
         let evidence_failure = evidence_failure(acceptance_checks, &checks);
         let worker_failed = run.timed_out || !run.success;
         if worker_failed {
-            failure = Some(join_failure(failure, worker_failure("verification", &run)));
+            let summary = if run.timed_out {
+                worker_failure("verification", &run)
+            } else {
+                check_failure
+                    .clone()
+                    .unwrap_or_else(|| worker_failure("verification", &run))
+            };
+            failure = Some(join_failure(failure, summary));
         }
         let passed = failure.is_none()
             && !worker_failed
@@ -943,7 +951,7 @@ impl Engine {
         };
         let failure = match failure {
             Some(failure) => Some(failure),
-            None => evidence_failure,
+            None => check_failure.or(evidence_failure),
         };
         Ok(Completion {
             status,
@@ -1843,6 +1851,28 @@ fn evidence_failure(
         ));
     }
     None
+}
+
+/// Name each check that recorded an unsuccessful exit, so the job summary
+/// distinguishes a check failure from a VM startup or runtime failure.
+fn check_failure(checks: &[CheckEvidence]) -> Option<String> {
+    let failures = checks
+        .iter()
+        .filter(|check| check.status == CheckStatus::Failed)
+        .map(|check| match check.exit_code {
+            Some(exit_code) => format!(
+                "{} \"{}\" exited with code {exit_code}",
+                check.kind_text(),
+                check.id
+            ),
+            None => format!("{} \"{}\" failed", check.kind_text(), check.id),
+        })
+        .collect::<Vec<_>>();
+    if failures.is_empty() {
+        None
+    } else {
+        Some(failures.join("; "))
+    }
 }
 
 fn worker_failure(phase: &str, run: &sandbox::SandboxRun) -> String {
