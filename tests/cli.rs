@@ -537,6 +537,9 @@ fn admits_cancels_and_persists_tasks_across_restart() {
         .expect("task identifier")
         .to_string();
 
+    let listed = run_json(&state, &["task", "list"]);
+    assert_eq!(listed, json!([task.clone(), without_acceptance.clone()]));
+
     let invalid_shas = [
         SHA[..39].to_owned(),
         format!("{SHA}0"),
@@ -614,6 +617,10 @@ fn admits_cancels_and_persists_tasks_across_restart() {
         "admitted"
     );
     assert_eq!(
+        run_json(&state, &["task", "list"]),
+        json!([restored, run_json(&state, &["task", "get", &second_id])])
+    );
+    assert_eq!(
         run_json(&state, &["repository", "get", &repository_id]),
         repository
     );
@@ -673,6 +680,8 @@ fn parses_every_normal_cli_invocation() {
     for arguments in [
         &["--help"][..],
         &["--version"][..],
+        &["daemon", "--help"][..],
+        &["daemon", "status", "--help"][..],
         &["repository", "--help"][..],
         &["repository", "register", "--help"][..],
         &["repository", "get", "--help"][..],
@@ -681,6 +690,7 @@ fn parses_every_normal_cli_invocation() {
         &["repository", "configure-delivery", "--help"][..],
         &["task", "--help"][..],
         &["task", "admit", "--help"][..],
+        &["task", "list", "--help"][..],
         &["task", "get", "--help"][..],
         &["task", "cancel", "--help"][..],
         &["task", "run", "--help"][..],
@@ -689,6 +699,7 @@ fn parses_every_normal_cli_invocation() {
         &["job", "get", "--help"][..],
         &["campaign", "--help"][..],
         &["campaign", "publish", "--help"][..],
+        &["campaign", "list", "--help"][..],
         &["campaign", "get", "--help"][..],
         &["campaign", "abandon", "--help"][..],
     ] {
@@ -726,6 +737,7 @@ fn parses_every_normal_cli_invocation() {
             "build passes",
         ][..],
         &["task", "admit", "--repository", "1", "--base-sha", SHA][..],
+        &["task", "list"][..],
         &["task", "get", "1"][..],
         &["task", "cancel", "1"][..],
         &["task", "run", "1"][..],
@@ -751,8 +763,10 @@ fn parses_every_normal_cli_invocation() {
         ][..],
         &["job", "get", "1"][..],
         &["job", "get", "--task", "1"][..],
+        &["campaign", "list"][..],
         &["campaign", "get", "1"][..],
         &["campaign", "abandon", "1"][..],
+        &["daemon", "status"][..],
     ] {
         let stderr = failure(usine(&state, arguments).output().expect("run usine"));
         assert!(
@@ -1699,6 +1713,19 @@ fn publishes_campaign_goals_and_verifies_the_host_anchor() {
         .as_i64()
         .expect("released task id")
         .to_string();
+    let listed = run_json(&state, &["campaign", "list"]);
+    assert_eq!(listed, json!([released.clone()]));
+    let status = run_json(&state, &["daemon", "status"]);
+    assert_eq!(status["running"], true);
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert!(status["pid"].as_u64().is_some_and(|pid| pid > 0));
+    assert_eq!(
+        status["state_dir"],
+        fs::canonicalize(&state)
+            .expect("canonical state directory")
+            .to_str()
+            .expect("UTF-8 state directory")
+    );
     let task = run_json(&state, &["task", "get", &released_task_id]);
     assert_eq!(
         task["authorization"]["merge"], true,

@@ -621,6 +621,11 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
     })
 }
 
+/// List every published Campaign in durable identifier order.
+pub fn list_campaigns(connection: &Connection) -> Result<Vec<Campaign>> {
+    campaign_snapshots(connection)
+}
+
 /// Load every published Campaign for level-triggered release decisions.
 pub fn campaign_snapshots(connection: &Connection) -> Result<Vec<Campaign>> {
     let transaction = connection.unchecked_transaction()?;

@@ -27,7 +27,10 @@ pub enum Command {
     ///
     /// GitHub delivery credentials are read from USINE_GITHUB_TOKEN and stay
     /// inside this host process for REST calls and host `git push`.
-    Daemon,
+    Daemon {
+        #[command(subcommand)]
+        command: Option<DaemonCommand>,
+    },
     /// Register, configure, and inspect local Git repositories.
     Repository {
         #[command(subcommand)]
@@ -48,6 +51,12 @@ pub enum Command {
         #[command(subcommand)]
         command: CampaignCommand,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommand {
+    /// Show daemon readiness and durable work counts.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -321,6 +330,8 @@ pub enum TaskCommand {
         #[arg(long)]
         merge: bool,
     },
+    /// List every admitted Task.
+    List,
     /// Show one Task.
     Get {
         /// Durable Task identifier.
@@ -418,6 +429,8 @@ pub enum CampaignCommand {
         #[arg(long, value_name = "PATH")]
         proposals: PathBuf,
     },
+    /// List every published Campaign.
+    List,
     /// Show one published Campaign and its current proposal states.
     Get {
         /// Durable Campaign identifier.
@@ -490,7 +503,10 @@ async fn execute(cli: &Cli) -> Result<()> {
         .as_deref()
         .ok_or_else(|| Error::invalid("--state-dir is required"))?;
     let (method, path, body) = match &cli.command {
-        Command::Daemon => return daemon::run(state_dir.to_path_buf()).await,
+        Command::Daemon { command } => match command {
+            None => return daemon::run(state_dir.to_path_buf()).await,
+            Some(DaemonCommand::Status) => (Method::GET, "/status".to_owned(), None),
+        },
         Command::Repository { command } => match command {
             RepositoryCommand::Register { path } => {
                 let path = fs::canonicalize(path).map_err(|error| {
@@ -798,6 +814,7 @@ async fn execute(cli: &Cli) -> Result<()> {
                     })),
                 )
             }
+            TaskCommand::List => (Method::GET, "/tasks".to_owned(), None),
             TaskCommand::Get { task_id } => (Method::GET, format!("/tasks/{task_id}"), None),
             TaskCommand::Cancel { task_id } => {
                 (Method::POST, format!("/tasks/{task_id}/cancel"), None)
@@ -868,6 +885,7 @@ async fn execute(cli: &Cli) -> Result<()> {
                     })),
                 )
             }
+            CampaignCommand::List => (Method::GET, "/campaigns".to_owned(), None),
             CampaignCommand::Get { campaign_id } => {
                 (Method::GET, format!("/campaigns/{campaign_id}"), None)
             }
