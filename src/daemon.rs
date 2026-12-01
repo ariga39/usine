@@ -391,6 +391,8 @@ async fn cancel_task(
 struct DecideTask {
     sha: String,
     review_id: Option<i64>,
+    #[serde(default)]
+    failed_run_ids: Vec<i64>,
     decision: TaskDecision,
 }
 
@@ -400,10 +402,24 @@ async fn decide_task(
     Json(input): Json<DecideTask>,
 ) -> std::result::Result<Json<Task>, Error> {
     let task = state.with(|connection| match input.review_id {
-        Some(review_id) if review_id != 0 => {
+        Some(review_id) if review_id > 0 => {
+            if !input.failed_run_ids.is_empty() {
+                return Err(Error::invalid(
+                    "a decision cannot bind both a review and failed check runs",
+                ));
+            }
             store::record_decision(connection, id, &input.sha, review_id, input.decision)
         }
-        _ => store::record_check_failure_decision(connection, id, &input.sha, input.decision),
+        _ if input.failed_run_ids.is_empty() => Err(Error::invalid(
+            "a decision requires --review-id or at least one --failed-run-id",
+        )),
+        _ => store::record_check_failure_decision(
+            connection,
+            id,
+            &input.sha,
+            &input.failed_run_ids,
+            input.decision,
+        ),
     })?;
     state.coordinator.wake();
     Ok(Json(task))

@@ -1268,10 +1268,10 @@ pub fn mark_running_notify_jobs_interrupted(connection: &mut Connection) -> Resu
 }
 
 /// The exact fact that owns one recorded decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DecisionTrigger {
     Review(i64),
-    CheckFailure,
+    CheckFailure(Vec<i64>),
 }
 
 /// Record one trigger-bound orchestrator decision.
@@ -1286,7 +1286,7 @@ fn record_decision_for(
     trigger: DecisionTrigger,
     decision: TaskDecision,
 ) -> Result<Task> {
-    if trigger == DecisionTrigger::CheckFailure && decision != TaskDecision::Repair {
+    if matches!(trigger, DecisionTrigger::CheckFailure(_)) && decision != TaskDecision::Repair {
         return Err(Error::conflict(
             "terminal selected-check failures can only be repaired, not merged",
         ));
@@ -1390,7 +1390,7 @@ fn record_decision_for(
                 format!("review {review_id} on {sha}"),
             )
         }
-        DecisionTrigger::CheckFailure => {
+        DecisionTrigger::CheckFailure(submitted_run_ids) => {
             let snapshot = load_delivery_task(&transaction, task)?;
             let crate::reconcile::SelectedCheckOutcome::Failed(failures) =
                 crate::reconcile::selected_check_outcome(&settings, &snapshot, sha)
@@ -1399,9 +1399,14 @@ fn record_decision_for(
                     "task {task_id} has no terminal selected-check failure on {sha}"
                 )));
             };
-            let failed_run_ids = crate::reconcile::failed_run_ids(&failures);
-            let description = format!("the failed checks {failed_run_ids:?} on {sha}");
-            (0, failed_run_ids, description)
+            let current_run_ids = crate::reconcile::failed_run_ids(&failures);
+            if submitted_run_ids != current_run_ids {
+                return Err(Error::conflict(format!(
+                    "decision for the failed checks {submitted_run_ids:?} on {sha} is stale;                      the current failed checks are {current_run_ids:?}"
+                )));
+            }
+            let description = format!("the failed checks {current_run_ids:?} on {sha}");
+            (0, current_run_ids, description)
         }
     };
     let encoded = encode_run_ids(&failed_run_ids)?;
@@ -1466,12 +1471,18 @@ pub fn record_decision(
     review_id: i64,
     decision: TaskDecision,
 ) -> Result<Task> {
-    let trigger = if review_id == 0 {
-        DecisionTrigger::CheckFailure
-    } else {
-        DecisionTrigger::Review(review_id)
-    };
-    record_decision_for(connection, task_id, sha, trigger, decision)
+    if review_id <= 0 {
+        return Err(Error::invalid(
+            "a review decision requires a positive review identifier",
+        ));
+    }
+    record_decision_for(
+        connection,
+        task_id,
+        sha,
+        DecisionTrigger::Review(review_id),
+        decision,
+    )
 }
 
 /// Record a repair decision for the exact terminal selected-check failures.
@@ -1483,13 +1494,22 @@ pub fn record_check_failure_decision(
     connection: &mut Connection,
     task_id: i64,
     sha: &str,
+    failed_run_ids: &[i64],
     decision: TaskDecision,
 ) -> Result<Task> {
+    let mut failed_run_ids = failed_run_ids.to_vec();
+    failed_run_ids.sort_unstable();
+    failed_run_ids.dedup();
+    if failed_run_ids.is_empty() {
+        return Err(Error::invalid(
+            "a check-failure decision requires at least one failed run identifier",
+        ));
+    }
     record_decision_for(
         connection,
         task_id,
         sha,
-        DecisionTrigger::CheckFailure,
+        DecisionTrigger::CheckFailure(failed_run_ids),
         decision,
     )
 }
@@ -2061,6 +2081,7 @@ mod tests {
             &mut connection,
             task_id,
             CANDIDATE,
+            &[10],
             TaskDecision::Repair,
         )
         .expect("repair decision");
@@ -2097,6 +2118,69 @@ mod tests {
             .expect("deduplicated repair")
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_check_failure_decision_rejects_a_replaced_failure_identity() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = check_failure_ready(&mut connection);
+        for run_id in [10, 11] {
+            replace_observations(
+                &mut connection,
+                task_id,
+                CANDIDATE,
+                &[],
+                &[],
+                &[CheckFact {
+                    sha: CANDIDATE.to_owned(),
+                    name: "compte-rendu".to_owned(),
+                    run_id,
+                    check_suite_id: 100,
+                    status: "completed".to_owned(),
+                    conclusion: Some("failure".to_owned()),
+                }],
+            )
+            .expect("failed checks");
+            let job = start_check_failure_notify_job(
+                &mut connection,
+                repository_id,
+                task_id,
+                CANDIDATE,
+                &[run_id],
+            )
+            .expect("notify")
+            .expect("check failure wakeup");
+            finish_notify_job(&mut connection, job.id, CodeJobStatus::Succeeded, None)
+                .expect("notify finished");
+        }
+
+        let stale = record_check_failure_decision(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[10],
+            TaskDecision::Repair,
+        )
+        .expect_err("the replaced failure identity is stale");
+        assert!(stale.to_string().contains("stale"), "{stale}");
+        assert_eq!(
+            get_task(&connection, task_id).expect("task").status,
+            TaskStatus::AwaitingDecision
+        );
+
+        let task = record_check_failure_decision(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &[11],
+            TaskDecision::Repair,
+        )
+        .expect("current failure identity");
+        assert_eq!(task.status, TaskStatus::Checked);
+        let snapshot = load_delivery_task(&connection, task).expect("snapshot");
+        assert_eq!(snapshot.decisions.len(), 1);
+        assert_eq!(snapshot.decisions[0].failed_run_ids, vec![11]);
     }
 
     #[test]

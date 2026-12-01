@@ -347,6 +347,15 @@ pub enum TaskCommand {
         /// selected-check failures.
         #[arg(long)]
         review_id: Option<i64>,
+        /// Failed check run identifier from the check-failure wakeup; repeat
+        /// for every failed run. Use instead of `--review-id`.
+        #[arg(
+            long = "failed-run-id",
+            value_name = "RUN_ID",
+            alias = "failed-run-ids",
+            value_delimiter = ','
+        )]
+        failed_run_ids: Vec<i64>,
         /// What the responsible orchestrator decided.
         #[arg(long, value_enum)]
         decision: DecisionArgument,
@@ -788,6 +797,7 @@ async fn execute(cli: &Cli) -> Result<()> {
                 task_id,
                 sha,
                 review_id,
+                failed_run_ids,
                 decision,
             } => (
                 Method::POST,
@@ -795,6 +805,7 @@ async fn execute(cli: &Cli) -> Result<()> {
                 Some(json!({
                     "sha": sha,
                     "review_id": review_id,
+                    "failed_run_ids": failed_run_ids,
                     "decision": crate::store::TaskDecision::from(*decision),
                 })),
             ),
