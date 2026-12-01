@@ -644,11 +644,8 @@ pub(crate) fn decide_delivery(
                     }
                 }
             }
-            TaskDecision::Merge => match selected_check_outcome(
-                settings,
-                snapshot,
-                &candidate_sha,
-            ) {
+            TaskDecision::Merge => match selected_check_outcome(settings, snapshot, &candidate_sha)
+            {
                 SelectedCheckOutcome::Passed => {
                     if task.authorization.merge {
                         merge_or_sync(snapshot, task_id, &candidate_sha, pr.number, pr)
