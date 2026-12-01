@@ -11,7 +11,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use usine::store::{self, CodeJobStatus};
+use usine::store::{self, CodeJobStatus, PullRequestFact, TaskDecision};
 
 const USINE: &str = env!("CARGO_BIN_EXE_usine");
 
@@ -981,6 +981,355 @@ fn assert_only_implementer_vm(job: &Value, calls: &[String]) {
         &[format!("run {implementer}"), format!("rm {implementer}")],
         "only the implementer VM may be created and removed"
     );
+}
+
+struct AdoptionFixture {
+    state: PathBuf,
+    source_path: PathBuf,
+    remote_path: PathBuf,
+    branch: String,
+    base: String,
+    external: String,
+    task_id: i64,
+}
+
+/// Build one delivered Task whose PR head was independently pushed to a local
+/// bare remote, then record the exact adoption wakeup and decision.
+fn prepare_adoption(
+    temporary: &TempDir,
+    project_check: &str,
+    acceptance_check: &str,
+) -> AdoptionFixture {
+    let state =
+        fs::canonicalize(state_path(temporary, "state")).expect("canonical state directory");
+    let source_path = temporary.path().join("repository");
+    init_repository(&source_path);
+    let base = head_sha(&source_path);
+
+    let remote_path = temporary.path().join("remote.git");
+    fs::create_dir_all(&remote_path).expect("remote directory");
+    git(&remote_path, &["init", "-q", "--bare"]);
+    let remote_text = remote_path.to_str().expect("UTF-8 remote path");
+    git(
+        &source_path,
+        &["push", "-q", remote_text, "HEAD:refs/heads/main"],
+    );
+    git(
+        &source_path,
+        &[
+            "config",
+            &format!("url.{remote_text}.insteadOf"),
+            "https://github.com/usine-test-584/adoption-fixture.git",
+        ],
+    );
+
+    let mut connection = store::open(&state).expect("database");
+    let common_dir = fs::canonicalize(source_path.join(".git"))
+        .expect("canonical common dir")
+        .to_str()
+        .expect("UTF-8 common dir")
+        .to_owned();
+    let repository = store::register_repository(&mut connection, &common_dir).expect("repository");
+    store::set_repository_configuration(
+        &mut connection,
+        repository.id,
+        &store::RepositoryConfiguration {
+            image: "usine-test:latest".to_owned(),
+            max_duration_seconds: 60,
+            project_check: store::ProjectCheck {
+                command: project_check.to_owned(),
+                timeout_ms: 30_000,
+            },
+        },
+    )
+    .expect("configuration");
+    store::update_repository(
+        &mut connection,
+        repository.id,
+        &store::RepositoryUpdate {
+            author_name: Some(Some("Usine Test".to_owned())),
+            author_email: Some(Some("usine@example.invalid".to_owned())),
+            ..store::RepositoryUpdate::default()
+        },
+    )
+    .expect("author");
+    let settings = store::DeliverySettings {
+        owner: "usine-test-584".to_owned(),
+        name: "adoption-fixture".to_owned(),
+        base_branch: "main".to_owned(),
+        trusted_reviewers: vec!["compte-rendu".to_owned()],
+        checks: vec!["compte-rendu".to_owned()],
+        wake_command: None,
+        merge_method: Default::default(),
+    };
+    store::set_delivery_settings(&mut connection, repository.id, &settings)
+        .expect("delivery settings");
+    let task = store::admit_task_with(
+        &mut connection,
+        &store::NewTask {
+            repository_id: repository.id,
+            base_sha: base.clone(),
+            title: None,
+            instructions: None,
+            acceptance: vec!["the external head remains accepted".to_owned()],
+            acceptance_checks: vec![store::AcceptanceCheck {
+                id: "frozen".to_owned(),
+                command: acceptance_check.to_owned(),
+                timeout_ms: 30_000,
+            }],
+            authorization: store::TaskAuthorization { merge: false },
+        },
+    )
+    .expect("task");
+    let branch = store::task_branch(
+        &usine::git::state_namespace(&state).expect("state namespace"),
+        task.id,
+    );
+
+    // The external clone has its own object database. The registered source
+    // repository cannot verify this head until adoption fetches it.
+    let external_path = temporary.path().join("external");
+    let cloned = Command::new("git")
+        .args([
+            "clone",
+            "-q",
+            remote_text,
+            external_path.to_str().expect("UTF-8 external path"),
+        ])
+        .output()
+        .expect("clone remote");
+    assert!(
+        cloned.status.success(),
+        "git clone failed: {}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
+    git(
+        &external_path,
+        &["checkout", "-q", "-b", &branch, "origin/main"],
+    );
+    fs::write(external_path.join("external.txt"), "independently pushed\n").expect("external file");
+    git(&external_path, &["add", "."]);
+    git(
+        &external_path,
+        &[
+            "-c",
+            "user.name=External Human",
+            "-c",
+            "user.email=external@example.invalid",
+            "commit",
+            "-qm",
+            "independent external commit",
+        ],
+    );
+    let external = head_sha(&external_path);
+    git(&external_path, &["push", "-q", "origin", &branch]);
+    assert!(
+        !git_output(&source_path, &["cat-file", "-e", &external])
+            .status
+            .success(),
+        "the registered repository must not already contain the external commit"
+    );
+
+    let delivery = serde_json::to_string(&settings).expect("delivery JSON");
+    connection
+        .execute(
+            "UPDATE tasks SET status = 'checked', candidate_sha = ?1, published_sha = ?1, \
+                 branch = ?2, delivery_pending = 1, delivery = ?3, merge_authorized = 0 \
+             WHERE id = ?4",
+            rusqlite::params![base, branch, delivery, task.id],
+        )
+        .expect("checked delivery task");
+    store::record_pull_request(
+        &mut connection,
+        task.id,
+        &PullRequestFact {
+            number: 12,
+            url: "https://example.invalid/pull/12".to_owned(),
+            state: "open".to_owned(),
+            head_sha: external.clone(),
+            head_ref: branch.clone(),
+            base_branch: "main".to_owned(),
+            base_sha: String::new(),
+            mergeable_state: None,
+            merged: false,
+            merge_commit_sha: None,
+        },
+    )
+    .expect("pull request");
+    let wakeup =
+        store::start_head_change_notify_job(&mut connection, repository.id, task.id, &external)
+            .expect("notify")
+            .expect("external head wakeup");
+    store::finish_notify_job(&mut connection, wakeup.id, CodeJobStatus::Succeeded, None)
+        .expect("wakeup finished");
+    store::record_head_adoption_decision(&mut connection, task.id, &external, TaskDecision::Adopt)
+        .expect("adoption decision");
+
+    AdoptionFixture {
+        state,
+        source_path,
+        remote_path,
+        branch,
+        base,
+        external,
+        task_id: task.id,
+    }
+}
+
+fn adoption_calls(fake: &Fake, job: &Value) -> Vec<String> {
+    let verifier = job["verifier_vm"].as_str().expect("verifier VM");
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.contains("-implementer")),
+        "adoption must not run an implementer VM: {:?}",
+        fake.calls()
+    );
+    vec![format!("run {verifier}"), format!("rm {verifier}")]
+}
+
+#[test]
+fn adoption_fetches_the_external_head_and_runs_only_the_verifier() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let project_check = "test -f external.txt && grep -q 'independently pushed' external.txt";
+    let acceptance_check = "grep -qx 'independently pushed' external.txt";
+    let fixture = prepare_adoption(&temporary, project_check, acceptance_check);
+
+    let daemon = Daemon::start(&fixture.state, &fake);
+    let job = wait_for_job_terminal(&fixture.state, 1, Duration::from_secs(20));
+    assert_eq!(job["status"], "succeeded", "{job}");
+    assert_eq!(job["source_sha"], fixture.external);
+    assert_eq!(job["candidate_sha"], fixture.external);
+    assert!(job["repair_review_id"].is_null());
+    assert!(job["sync_base_sha"].is_null());
+    let checks = job["checks"].as_array().expect("check evidence");
+    assert_eq!(checks.len(), 2, "{job}");
+    assert_eq!(checks[0]["id"], "project");
+    assert_eq!(checks[0]["status"], "passed");
+    assert_eq!(checks[1]["id"], "frozen");
+    assert_eq!(checks[1]["kind"], "acceptance");
+    assert_eq!(checks[1]["status"], "passed");
+    assert_eq!(
+        checks[1]["command"], acceptance_check,
+        "the exact admitted acceptance must be frozen into verification"
+    );
+
+    let calls = fake.calls();
+    assert_eq!(
+        calls,
+        adoption_calls(&fake, &job),
+        "adoption runs only its verifier VM"
+    );
+    let task = run_json(
+        &fixture.state,
+        &["task", "get", &fixture.task_id.to_string()],
+    );
+    assert_eq!(task["status"], "checked", "{task}");
+    assert_eq!(task["candidate_sha"], fixture.external);
+    assert_eq!(task["published_sha"], fixture.external);
+    assert_eq!(task["pr_number"], 12);
+    assert_eq!(task["branch"], fixture.branch);
+
+    let namespace = usine::git::state_namespace(&fixture.state).expect("state namespace");
+    let fetched_ref = format!("refs/usine/{namespace}/adopt/{}/head", fixture.task_id);
+    assert_eq!(
+        git_stdout(&fixture.source_path, &["rev-parse", &fetched_ref]),
+        fixture.external,
+        "adoption must fetch the exact externally pushed head"
+    );
+    assert_eq!(
+        git_stdout(
+            &fixture.remote_path,
+            &["rev-parse", &format!("refs/heads/{}", fixture.branch)]
+        ),
+        fixture.external,
+        "adoption verifies the existing head without pushing"
+    );
+
+    daemon.stop();
+    let connection = store::open(&fixture.state).expect("database");
+    let delivery_jobs: i64 = connection
+        .query_row("SELECT COUNT(*) FROM delivery_jobs", [], |row| row.get(0))
+        .expect("delivery jobs");
+    assert_eq!(delivery_jobs, 0, "adoption must not publish or merge");
+    let merged: i64 = connection
+        .query_row(
+            "SELECT merged FROM pull_requests WHERE task_id = ?1",
+            [fixture.task_id],
+            |row| row.get(0),
+        )
+        .expect("pull request");
+    assert_eq!(merged, 0);
+}
+
+#[test]
+fn a_failed_adoption_verification_never_promotes_the_external_head() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let acceptance_check = "test -f never-present.txt";
+    let fixture = prepare_adoption(&temporary, "true", acceptance_check);
+
+    let daemon = Daemon::start(&fixture.state, &fake);
+    let job = wait_for_job_terminal(&fixture.state, 1, Duration::from_secs(20));
+    assert_eq!(job["status"], "failed", "{job}");
+    assert_eq!(job["source_sha"], fixture.external);
+    let checks = job["checks"].as_array().expect("check evidence");
+    assert_eq!(checks.len(), 2, "{job}");
+    assert_eq!(checks[0]["status"], "passed");
+    assert_eq!(checks[1]["id"], "frozen");
+    assert_eq!(checks[1]["status"], "failed");
+    assert_eq!(checks[1]["command"], acceptance_check);
+    assert_eq!(
+        fake.calls(),
+        adoption_calls(&fake, &job),
+        "the verifier must run even when acceptance fails"
+    );
+
+    let task = run_json(
+        &fixture.state,
+        &["task", "get", &fixture.task_id.to_string()],
+    );
+    assert_eq!(task["status"], "failed", "{task}");
+    assert_eq!(
+        task["candidate_sha"], fixture.base,
+        "a failed verifier cannot promote the external SHA"
+    );
+    assert_eq!(
+        task["published_sha"], fixture.base,
+        "a failed verifier leaves the published head untouched"
+    );
+    assert_eq!(task["delivery_pending"], false);
+    assert!(
+        task["failure"].as_str().is_some_and(
+            |failure| failure.contains(&fixture.external) && failure.contains("verification")
+        ),
+        "the failed external head and verifier outcome must remain durable: {task}"
+    );
+    assert_eq!(
+        git_stdout(
+            &fixture.remote_path,
+            &["rev-parse", &format!("refs/heads/{}", fixture.branch)]
+        ),
+        fixture.external,
+        "a failed verification must not rewrite the external branch"
+    );
+
+    daemon.stop();
+    let connection = store::open(&fixture.state).expect("database");
+    let delivery_jobs: i64 = connection
+        .query_row("SELECT COUNT(*) FROM delivery_jobs", [], |row| row.get(0))
+        .expect("delivery jobs");
+    assert_eq!(delivery_jobs, 0, "a failed adoption cannot permit a merge");
+    let merged: i64 = connection
+        .query_row(
+            "SELECT merged FROM pull_requests WHERE task_id = ?1",
+            [fixture.task_id],
+            |row| row.get(0),
+        )
+        .expect("pull request");
+    assert_eq!(merged, 0);
 }
 
 #[test]
