@@ -208,6 +208,19 @@ case "${1:-}" in
           ;;
       esac
     fi
+    if [ "$scenario" = "verbose_msb_timeout" ]; then
+      case "$name" in
+        *-implementer)
+          i=0
+          while [ "$i" -lt 8 ]; do
+            printf 'msb stdout %s\n' "$i"
+            printf 'msb stderr %s\n' "$i" >&2
+            i=$((i + 1))
+          done
+          while :; do sleep 0.05; done
+          ;;
+      esac
+    fi
     "$bash_path" "$script_path"
     status=$?
     scenario="commit"
@@ -244,6 +257,14 @@ case "${1:-}" in
               i=$((i + 1))
             done
             status=7
+            ;;
+        esac
+        ;;
+      verbose_msb_check_failure)
+        case "$name" in
+          *-verifier)
+            printf 'verifier stdout marker\n'
+            printf 'verifier stderr marker\n' >&2
             ;;
         esac
         ;;
@@ -299,6 +320,8 @@ case "${1:-}" in
             *-verifier)
               rm -rf "$USINE_EXCHANGE/results"
               ln -s "$USINE_BRIEF" "$USINE_EXCHANGE/results"
+              printf 'results symlink stdout marker\n'
+              printf 'results symlink stderr marker\n' >&2
               ;;
           esac
           ;;
@@ -1700,6 +1723,15 @@ fn rejects_a_linked_results_directory() {
         "results_symlink",
         "verification results must be a regular directory",
     );
+    let failure = job["failure"].as_str().expect("failure");
+    assert!(
+        failure.contains("results symlink stdout marker"),
+        "{failure}"
+    );
+    assert!(
+        failure.contains("results symlink stderr marker"),
+        "{failure}"
+    );
     let implementer = job["implementer_vm"].as_str().expect("implementer VM");
     let verifier = job["verifier_vm"].as_str().expect("verifier VM");
     assert_eq!(
@@ -1857,13 +1889,9 @@ fn bounds_verbose_vm_capture_and_preserves_exit_status() {
         failing_stdout["job"]["status"], "failed",
         "{failing_stdout}"
     );
-    assert!(
-        failing_stdout["job"]["failure"]
-            .as_str()
-            .expect("failure")
-            .contains("exit code 7"),
-        "{failing_stdout}"
-    );
+    let failure = failing_stdout["job"]["failure"].as_str().expect("failure");
+    assert!(failure.contains("exit code 7"), "{failing_stdout}");
+    assert!(failure.contains("msb stdout 0"), "{failing_stdout}");
 
     let failing_stderr = run_scenario("verbose_msb_fail_stderr");
     assert_eq!(
@@ -1878,6 +1906,21 @@ fn bounds_verbose_vm_capture_and_preserves_exit_status() {
     assert!(
         failure.len() <= 8192 + 64,
         "diagnostic capture was not bounded: {} bytes",
+        failure.len()
+    );
+    assert!(failure.contains("msb stderr 0"), "{failing_stderr}");
+
+    configure(&state, repository_id, "true", 1);
+    let timed_out = run_scenario("verbose_msb_timeout");
+    assert_eq!(timed_out["task"]["status"], "failed", "{timed_out}");
+    assert_eq!(timed_out["job"]["status"], "failed", "{timed_out}");
+    let failure = timed_out["job"]["failure"].as_str().expect("failure");
+    assert!(failure.contains("exceeded 1 seconds"), "{timed_out}");
+    assert!(failure.contains("msb stdout 0"), "{timed_out}");
+    assert!(failure.contains("msb stderr 0"), "{timed_out}");
+    assert!(
+        failure.len() <= 8192 + 64,
+        "timed-out diagnostic capture was not bounded: {} bytes",
         failure.len()
     );
 
@@ -2356,7 +2399,7 @@ fn requires_configuration_source_and_runtime_before_recording_a_job() {
 fn records_check_failure_evidence_durably() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
-    fake.scenario("commit");
+    fake.scenario("verbose_msb_check_failure");
     let state = state_path(&temporary, "state");
     let daemon = Daemon::start(&state, &fake);
 
@@ -2396,6 +2439,18 @@ fn records_check_failure_evidence_durably() {
         "{failure}"
     );
     assert!(!failure.contains("verification VM failed"), "{failure}");
+    assert!(failure.contains("verifier stdout marker"), "{failure}");
+    assert!(failure.contains("verifier stderr marker"), "{failure}");
+    assert_eq!(
+        failure.matches("verifier stdout marker").count(),
+        1,
+        "{failure}"
+    );
+    assert_eq!(
+        failure.matches("verifier stderr marker").count(),
+        1,
+        "{failure}"
+    );
 
     let second_path = temporary.path().join("second");
     init_repository(&second_path);
@@ -2425,6 +2480,8 @@ fn records_check_failure_evidence_durably() {
         "{failure}"
     );
     assert!(!failure.contains("verification VM failed"), "{failure}");
+    assert!(failure.contains("verifier stdout marker"), "{failure}");
+    assert!(failure.contains("verifier stderr marker"), "{failure}");
 
     daemon.stop();
     let daemon = Daemon::start(&state, &fake);

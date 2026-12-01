@@ -1,9 +1,11 @@
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -15,6 +17,7 @@ const EXCHANGE_GUEST_DIR: &str = "/usine/exchange";
 const WORK_GUEST_DIR: &str = "/usine/work";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOVAL_TIMEOUT: Duration = Duration::from_secs(60);
+const CAPTURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 8192;
 
 /// Resolve the `msb` executable, allowing an explicit local override.
@@ -72,6 +75,7 @@ pub struct SandboxRun {
     pub interruption: Option<RunInterruption>,
     pub success: bool,
     pub exit_code: Option<i32>,
+    pub stdout: String,
     pub stderr: String,
 }
 
@@ -146,7 +150,7 @@ pub async fn run(
         .arg("/bin/bash")
         .arg(script_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
@@ -159,62 +163,96 @@ pub async fn run(
             )));
         }
     };
+    let Some(stdout) = child.stdout.take() else {
+        return Err(Error::internal(format!(
+            "microsandbox {} has no captured stdout",
+            request.name
+        )));
+    };
     let Some(stderr) = child.stderr.take() else {
         return Err(Error::internal(format!(
             "microsandbox {} has no captured stderr",
             request.name
         )));
     };
+    let stdout_capture = capture_handle();
+    let stderr_capture = capture_handle();
+    let stdout_reader = tokio::spawn(capture_progressive(
+        stdout,
+        MAX_DIAGNOSTIC_BYTES,
+        Arc::clone(&stdout_capture),
+    ));
+    let stderr_reader = tokio::spawn(capture_progressive(
+        stderr,
+        MAX_DIAGNOSTIC_BYTES,
+        Arc::clone(&stderr_capture),
+    ));
 
-    let captured = async move {
-        let (stderr, status) =
-            tokio::join!(capture_bounded(stderr, MAX_DIAGNOSTIC_BYTES), child.wait(),);
-        let (stderr, truncated) = stderr?;
-        let status = status?;
-        let mut stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
-        if truncated {
-            stderr.push('…');
+    enum SandboxEnd {
+        Finished(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Interrupted(RunInterruption),
+    }
+    let end = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => SandboxEnd::Interrupted(RunInterruption::Cancelled),
+        _ = shutdown.cancelled() => SandboxEnd::Interrupted(RunInterruption::Shutdown),
+        status = child.wait() => SandboxEnd::Finished(status),
+        _ = tokio::time::sleep(Duration::from_secs(request.max_duration_seconds)) => {
+            SandboxEnd::TimedOut
         }
-        Ok::<SandboxRun, std::io::Error>(SandboxRun {
+    };
+
+    if matches!(end, SandboxEnd::TimedOut | SandboxEnd::Interrupted(_)) {
+        let _ = child.start_kill();
+        let _ = timeout(REMOVAL_TIMEOUT, child.wait()).await;
+    }
+    let (stdout, stderr) = tokio::join!(
+        finish_capture(stdout_reader, &stdout_capture),
+        finish_capture(stderr_reader, &stderr_capture),
+    );
+    let stdout = stdout.map_err(|error| {
+        Error::internal(format!(
+            "microsandbox {} failed to capture stdout: {error}",
+            request.name
+        ))
+    })?;
+    let stderr = stderr.map_err(|error| {
+        Error::internal(format!(
+            "microsandbox {} failed to capture stderr: {error}",
+            request.name
+        ))
+    })?;
+
+    match end {
+        SandboxEnd::Finished(Ok(status)) => Ok(SandboxRun {
             timed_out: false,
             interruption: None,
             success: status.success(),
             exit_code: status.code(),
+            stdout,
             stderr,
-        })
-    };
-    let run = timeout(Duration::from_secs(request.max_duration_seconds), captured);
-    tokio::pin!(run);
-
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Ok(interrupted(
-            RunInterruption::Cancelled,
-            request.name,
-            "the Task was cancelled",
-        )),
-        _ = shutdown.cancelled() => Ok(interrupted(
-            RunInterruption::Shutdown,
-            request.name,
-            "the daemon is shutting down",
-        )),
-        result = &mut run => match result {
-            Ok(Ok(run)) => Ok(run),
-            Ok(Err(error)) => Err(Error::internal(format!(
-                "microsandbox {} failed to run: {error}",
-                request.name
-            ))),
-            Err(_) => Ok(SandboxRun {
-                timed_out: true,
-                interruption: None,
-                success: false,
-                exit_code: None,
-                stderr: format!(
-                    "microsandbox {} exceeded its maximum duration",
-                    request.name
-                ),
-            }),
-        },
+        }),
+        SandboxEnd::Finished(Err(error)) => Err(Error::internal(format!(
+            "microsandbox {} failed to run: {error}",
+            request.name
+        ))),
+        SandboxEnd::TimedOut => Ok(SandboxRun {
+            timed_out: true,
+            interruption: None,
+            success: false,
+            exit_code: None,
+            stdout,
+            stderr,
+        }),
+        SandboxEnd::Interrupted(reason) => Ok(SandboxRun {
+            timed_out: false,
+            interruption: Some(reason),
+            success: false,
+            exit_code: None,
+            stdout,
+            stderr,
+        }),
     }
 }
 
@@ -224,8 +262,77 @@ fn interrupted(reason: RunInterruption, name: &str, message: &str) -> SandboxRun
         interruption: Some(reason),
         success: false,
         exit_code: None,
+        stdout: String::new(),
         stderr: format!("microsandbox {name} stopped: {message}"),
     }
+}
+
+#[derive(Debug, Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+fn capture_handle() -> Arc<Mutex<Capture>> {
+    Arc::new(Mutex::new(Capture::default()))
+}
+
+fn capture_text(capture: &Arc<Mutex<Capture>>) -> String {
+    let capture = capture
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut text = String::from_utf8_lossy(&capture.bytes).trim().to_owned();
+    if capture.truncated {
+        text.push('…');
+    }
+    text
+}
+
+/// Keep the first bounded bytes while continuing to drain the stream.
+///
+/// Draining prevents a verbose VM from blocking on a full pipe after the
+/// diagnostic limit is reached, including when the run is later stopped.
+async fn capture_progressive<R>(
+    mut reader: R,
+    limit: usize,
+    capture: Arc<Mutex<Capture>>,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        let mut capture = capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let remaining = limit.saturating_sub(capture.bytes.len());
+        let stored = read.min(remaining);
+        capture.bytes.extend_from_slice(&chunk[..stored]);
+        if stored < read {
+            capture.truncated = true;
+        }
+    }
+}
+
+async fn finish_capture(
+    mut reader: JoinHandle<std::io::Result<()>>,
+    capture: &Arc<Mutex<Capture>>,
+) -> std::io::Result<String> {
+    match timeout(CAPTURE_DRAIN_TIMEOUT, &mut reader).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => return Err(error),
+        Ok(Err(error)) => {
+            return Err(std::io::Error::other(format!(
+                "captured stream task failed: {error}"
+            )));
+        }
+        Err(_) => reader.abort(),
+    }
+    Ok(capture_text(capture))
 }
 
 pub(crate) async fn capture_bounded<R>(reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)>
