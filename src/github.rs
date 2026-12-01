@@ -422,6 +422,10 @@ impl GitHubClient {
             StatusCode::NOT_FOUND => Error::not_found(message),
             StatusCode::CONFLICT | StatusCode::METHOD_NOT_ALLOWED => Error::conflict(message),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Error::unavailable(message),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => {
+                Error::transient(message)
+            }
+            _ if status.is_server_error() => Error::transient(message),
             _ => Error::internal(message),
         }
     }

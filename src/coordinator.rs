@@ -570,6 +570,13 @@ impl Coordinator {
             if let Err(error) = result {
                 if matches!(&error, Error::Busy(_)) {
                     wake = false;
+                } else if error.is_transient()
+                    && !run.cancel.is_cancelled()
+                    && !coordinator.shutdown.is_cancelled()
+                {
+                    eprintln!("usine: delivery for task {task_id} will retry: {error}");
+                    coordinator.retry_later();
+                    wake = false;
                 } else if !run.cancel.is_cancelled() && !coordinator.shutdown.is_cancelled() {
                     let failure = error.to_string();
                     if let Err(error) = coordinator
