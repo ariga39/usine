@@ -1745,7 +1745,7 @@ mod tests {
         comments: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
         fail_reviews: Arc<AtomicBool>,
-        pull_search_failures: Arc<AtomicUsize>,
+        pull_search_failure: Arc<AtomicBool>,
         merge_5xx: Arc<AtomicBool>,
         merge_5xx_after_success: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
@@ -1763,13 +1763,7 @@ mod tests {
     }
 
     async fn list_pulls(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
-        if state
-            .pull_search_failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-        {
+        if state.pull_search_failure.swap(false, Ordering::SeqCst) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "message": "pull requests unavailable" })),
@@ -1985,7 +1979,7 @@ mod tests {
         comments: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
         fail_reviews: Arc<AtomicBool>,
-        pull_search_failures: Arc<AtomicUsize>,
+        pull_search_failure: Arc<AtomicBool>,
         merge_5xx: Arc<AtomicBool>,
         merge_5xx_after_success: Arc<AtomicBool>,
         creates: Arc<AtomicUsize>,
@@ -2105,7 +2099,7 @@ mod tests {
                 comments: Arc::new(Mutex::new(Vec::new())),
                 checks: Arc::new(Mutex::new(Vec::new())),
                 fail_reviews: Arc::new(AtomicBool::new(false)),
-                pull_search_failures: Arc::new(AtomicUsize::new(0)),
+                pull_search_failure: Arc::new(AtomicBool::new(false)),
                 merge_5xx: Arc::new(AtomicBool::new(false)),
                 merge_5xx_after_success: Arc::new(AtomicBool::new(false)),
                 creates: Arc::new(AtomicUsize::new(0)),
@@ -2154,7 +2148,7 @@ mod tests {
                 comments: fake.comments,
                 checks: fake.checks,
                 fail_reviews: fake.fail_reviews,
-                pull_search_failures: fake.pull_search_failures,
+                pull_search_failure: fake.pull_search_failure,
                 merge_5xx: fake.merge_5xx,
                 merge_5xx_after_success: fake.merge_5xx_after_success,
                 creates: fake.creates,
@@ -2547,7 +2541,7 @@ mod tests {
             })
             .expect("verified repair candidate");
 
-        fixture.pull_search_failures.store(1, Ordering::SeqCst);
+        fixture.pull_search_failure.store(true, Ordering::SeqCst);
         let error = fixture
             .runtime
             .publish(fixture.task_id, &repaired, &control)
