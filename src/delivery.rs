@@ -39,6 +39,11 @@ pub enum MergeOutcome {
     SyncRequired(String),
 }
 
+enum RefreshPurpose {
+    DeliveryGate,
+    Observation,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct TaskObservation {
     pub task: Task,
@@ -352,7 +357,9 @@ impl DeliveryRuntime {
             task_id,
             expected_sha: expected_sha.to_owned(),
         };
-        let (pull, reviews, checks) = self.refresh(&task, &settings).await?;
+        let (pull, reviews, checks) = self
+            .refresh(&task, &settings, RefreshPurpose::DeliveryGate)
+            .await?;
         self.require_refreshed_decision(&task, &settings, &pull, &reviews, &checks, &expected)?;
         let branch = task
             .branch
@@ -376,7 +383,9 @@ impl DeliveryRuntime {
     ) -> Result<()> {
         let (task, _common_dir, settings) = self.delivery_context(task_id, expected_sha)?;
         let expected = Decision::ConfirmMerged { task_id };
-        let (pull, reviews, checks) = self.refresh(&task, &settings).await?;
+        let (pull, reviews, checks) = self
+            .refresh(&task, &settings, RefreshPurpose::DeliveryGate)
+            .await?;
         self.require_refreshed_decision(&task, &settings, &pull, &reviews, &checks, &expected)?;
         let branch = task
             .branch
@@ -414,7 +423,9 @@ impl DeliveryRuntime {
             expected_sha: expected_sha.to_owned(),
             pr_number,
         };
-        let (pull, reviews, checks) = self.refresh(&task, &settings).await?;
+        let (pull, reviews, checks) = self
+            .refresh(&task, &settings, RefreshPurpose::DeliveryGate)
+            .await?;
         self.require_refreshed_decision(&task, &settings, &pull, &reviews, &checks, &expected)?;
         let branch = task
             .branch
@@ -627,59 +638,34 @@ impl DeliveryRuntime {
         &self,
         task: &Task,
         settings: &DeliverySettings,
+        purpose: RefreshPurpose,
     ) -> Result<(PullRequestObservation, Vec<ReviewFact>, Vec<CheckFact>)> {
         let client = self.client()?;
         let number = task
             .pr_number
             .ok_or_else(|| Error::internal(format!("task {} has no pull request", task.id)))?;
-        let pull = match client
+        let read_error = |fact, error| match purpose {
+            RefreshPurpose::DeliveryGate => {
+                Error::busy(format!("cannot refresh task {} {fact}: {error}", task.id))
+            }
+            RefreshPurpose::Observation => error,
+        };
+        let pull = client
             .get_pull_request(&settings.owner, &settings.name, number)
             .await
-        {
-            Ok(pull) => pull,
-            Err(error) => {
-                return Err(Error::busy(format!(
-                    "cannot refresh task {} pull request: {error}",
-                    task.id
-                )));
-            }
-        };
-        let reviews = match client
+            .map_err(|error| read_error("pull request", error))?;
+        let reviews = client
             .list_reviews(&settings.owner, &settings.name, number)
             .await
-        {
-            Ok(reviews) => reviews,
-            Err(error) => {
-                return Err(Error::busy(format!(
-                    "cannot refresh task {} reviews: {error}",
-                    task.id
-                )));
-            }
-        };
-        let comments = match client
+            .map_err(|error| read_error("reviews", error))?;
+        let comments = client
             .list_review_comments(&settings.owner, &settings.name, number)
             .await
-        {
-            Ok(comments) => comments,
-            Err(error) => {
-                return Err(Error::busy(format!(
-                    "cannot refresh task {} review comments: {error}",
-                    task.id
-                )));
-            }
-        };
-        let runs = match client
+            .map_err(|error| read_error("review comments", error))?;
+        let runs = client
             .list_check_runs(&settings.owner, &settings.name, &pull.head_sha)
             .await
-        {
-            Ok(runs) => runs,
-            Err(error) => {
-                return Err(Error::busy(format!(
-                    "cannot refresh task {} checks: {error}",
-                    task.id
-                )));
-            }
-        };
+            .map_err(|error| read_error("checks", error))?;
         let reviews = reviews
             .into_iter()
             .map(|review| ReviewFact {
@@ -1017,7 +1003,9 @@ impl DeliveryRuntime {
         if !task.delivery_pending || task.status.is_terminal() {
             return Ok(());
         }
-        let (pull, _, _) = self.refresh(task, settings).await?;
+        let (pull, _, _) = self
+            .refresh(task, settings, RefreshPurpose::Observation)
+            .await?;
         if pull.merged || pull.state == "closed" {
             let jobs = self
                 .engine
@@ -2181,7 +2169,7 @@ exit 0
         reviews: Arc<Mutex<Vec<Value>>>,
         comments: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
-        fail_reviews: Arc<AtomicBool>,
+        review_error: Arc<Mutex<Option<StatusCode>>>,
         pull_search_failure: Arc<AtomicBool>,
         merge_5xx: Arc<AtomicBool>,
         merge_5xx_after_success: Arc<AtomicBool>,
@@ -2221,11 +2209,8 @@ exit 0
     }
 
     async fn list_reviews(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
-        if state.fail_reviews.load(Ordering::SeqCst) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "message": "reviews unavailable" })),
-            );
+        if let Some(status) = *state.review_error.lock().expect("review error") {
+            return (status, Json(json!({ "message": "reviews unavailable" })));
         }
         (
             StatusCode::OK,
@@ -2447,7 +2432,7 @@ exit 0
         reviews: Arc<Mutex<Vec<Value>>>,
         comments: Arc<Mutex<Vec<Value>>>,
         checks: Arc<Mutex<Vec<Value>>>,
-        fail_reviews: Arc<AtomicBool>,
+        review_error: Arc<Mutex<Option<StatusCode>>>,
         pull_search_failure: Arc<AtomicBool>,
         merge_5xx: Arc<AtomicBool>,
         merge_5xx_after_success: Arc<AtomicBool>,
@@ -2572,7 +2557,7 @@ exit 0
                 reviews: Arc::new(Mutex::new(Vec::new())),
                 comments: Arc::new(Mutex::new(Vec::new())),
                 checks: Arc::new(Mutex::new(Vec::new())),
-                fail_reviews: Arc::new(AtomicBool::new(false)),
+                review_error: Arc::new(Mutex::new(None)),
                 pull_search_failure: Arc::new(AtomicBool::new(false)),
                 merge_5xx: Arc::new(AtomicBool::new(false)),
                 merge_5xx_after_success: Arc::new(AtomicBool::new(false)),
@@ -2627,7 +2612,7 @@ exit 0
                 reviews: fake.reviews,
                 comments: fake.comments,
                 checks: fake.checks,
-                fail_reviews: fake.fail_reviews,
+                review_error: fake.review_error,
                 pull_search_failure: fake.pull_search_failure,
                 merge_5xx: fake.merge_5xx,
                 merge_5xx_after_success: fake.merge_5xx_after_success,
@@ -3792,6 +3777,67 @@ exit 0
             tokio::spawn(async move { axum::serve(listener, router).await.expect("serve daemon") });
             address
         }
+    }
+
+    #[tokio::test]
+    async fn manual_delivery_observe_wait_returns_permanent_github_read_errors() {
+        use tokio::time::{Duration, timeout};
+
+        let fixture = Fixture::new(false).await;
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &RunControl::detached())
+            .await
+            .expect("publish");
+        let address = fixture.serve_manual_daemon().await;
+        let url = format!("http://{address}/tasks/{}/observe", fixture.task_id);
+        let client = reqwest::Client::new();
+        for (status, options) in [
+            (StatusCode::UNAUTHORIZED, json!({ "wait": true })),
+            (
+                StatusCode::FORBIDDEN,
+                json!({ "wait": true, "timeout": 30 }),
+            ),
+        ] {
+            *fixture.review_error.lock().unwrap() = Some(status);
+            let reply = timeout(
+                Duration::from_secs(3),
+                client.post(&url).json(&options).send(),
+            )
+            .await
+            .expect("permanent error should end the wait promptly")
+            .expect("daemon response");
+            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body: Value = reply.json().await.expect("JSON error");
+            assert_eq!(body["error"]["code"], "unavailable");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&status.to_string())
+            );
+        }
+
+        *fixture.review_error.lock().unwrap() = Some(StatusCode::INTERNAL_SERVER_ERROR);
+        let reply = client.post(&url).send().await.expect("one-shot response");
+        let body: Value = reply.json().await.expect("transient JSON error");
+        assert_eq!(body["error"]["code"], "transient");
+        let reply = timeout(
+            Duration::from_secs(3),
+            client
+                .post(&url)
+                .json(&json!({ "wait": true, "timeout": 1 }))
+                .send(),
+        )
+        .await
+        .expect("bounded wait")
+        .expect("daemon response");
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body: Value = reply
+            .json()
+            .await
+            .expect("observation after transient error");
+        assert_eq!(body["timed_out"], true);
     }
 
     #[tokio::test]
@@ -6306,13 +6352,15 @@ exit 0
             .await
             .expect("publish");
         fixture.approve();
-        fixture.fail_reviews.store(true, Ordering::SeqCst);
-        let error = fixture
-            .runtime
-            .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
-            .await
-            .expect_err("incomplete refresh must fail closed");
-        assert!(matches!(error, crate::error::Error::Busy(_)));
+        for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::FORBIDDEN] {
+            *fixture.review_error.lock().unwrap() = Some(status);
+            let error = fixture
+                .runtime
+                .finish_reviewed(fixture.task_id, &fixture.candidate, &control)
+                .await
+                .expect_err("incomplete refresh must fail closed");
+            assert!(matches!(error, crate::error::Error::Busy(_)));
+        }
         let task = fixture
             .runtime
             .engine
