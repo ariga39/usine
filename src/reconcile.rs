@@ -1,3 +1,4 @@
+use serde::Serialize;
 use sha2::Digest;
 
 use crate::store::{
@@ -6,7 +7,8 @@ use crate::store::{
 };
 
 /// The single next action for one repository.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Decision {
     /// Nothing can start until a durable fact changes.
     Idle,
@@ -944,7 +946,7 @@ pub fn latest_commented<'a>(
 }
 
 /// One failed attempt among the latest selected checks on a candidate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FailedCheck {
     pub name: String,
     pub run_id: i64,
@@ -953,7 +955,8 @@ pub struct FailedCheck {
 }
 
 /// The current outcome of every selected check on one exact SHA.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", content = "failures", rename_all = "snake_case")]
 pub enum SelectedCheckOutcome {
     /// No selected check has reported yet, or a latest attempt is unfinished.
     Pending,

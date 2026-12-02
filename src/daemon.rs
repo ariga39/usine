@@ -18,12 +18,14 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::campaign;
 use crate::codejob::{Engine, RunOutcome};
 use crate::coordinator::Coordinator;
+use crate::delivery::TaskObservation;
 use crate::error::{Error, Result};
 use crate::git;
 use crate::sandbox;
 use crate::store::{
-    self, AcceptanceCheck, Campaign, CampaignVerdict, CodeJob, DeliverySettings, NewTask,
-    Repository, RepositoryConfiguration, RepositoryUpdate, Task, TaskAuthorization, TaskDecision,
+    self, AcceptanceCheck, Campaign, CampaignVerdict, CodeJob, DeliveryJobKind, DeliverySettings,
+    NewTask, Repository, RepositoryConfiguration, RepositoryUpdate, Task, TaskAuthorization,
+    TaskDecision,
 };
 
 pub const LOCK_FILE: &str = "usine.lock";
@@ -250,6 +252,9 @@ fn router(state: AppState) -> Router {
         .route("/tasks/{id}/cancel", post(cancel_task))
         .route("/tasks/{id}/run", post(run_task))
         .route("/tasks/{id}/decide", post(decide_task))
+        .route("/tasks/{id}/publish", post(publish_task))
+        .route("/tasks/{id}/observe", post(observe_task))
+        .route("/tasks/{id}/merge", post(merge_task))
         .route("/tasks/{id}/job", get(get_task_code_job))
         .route("/jobs/{id}", get(get_code_job))
         .route("/campaigns", get(list_campaigns).post(publish_campaign))
@@ -259,6 +264,20 @@ fn router(state: AppState) -> Router {
         .route("/campaigns/{id}/proposals", post(propose_campaign))
         .route("/campaigns/{id}/abandon", post(abandon_campaign))
         .with_state(state)
+}
+
+#[cfg(test)]
+pub(crate) fn manual_test_router(
+    engine: Arc<Engine>,
+    coordinator: Arc<Coordinator>,
+    state_dir: PathBuf,
+) -> Router {
+    router(AppState {
+        engine,
+        coordinator,
+        state_dir,
+        mode: DaemonMode::Manual,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -515,6 +534,64 @@ async fn run_task(
         Ok(result) => Ok(Json(result?)),
         Err(error) => Err(Error::internal(format!("code job task failed: {error}"))),
     }
+}
+
+#[derive(Deserialize)]
+struct DeliverTask {
+    sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ObserveTask {
+    #[serde(default)]
+    wait_seconds: u64,
+}
+
+async fn observe_task(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    input: Option<Json<ObserveTask>>,
+) -> Result<Json<TaskObservation>> {
+    if state.mode != DaemonMode::Manual {
+        return Err(Error::conflict(
+            "explicit task observation requires a manual daemon",
+        ));
+    }
+    let wait_seconds = input.map_or(0, |Json(input)| input.wait_seconds);
+    Ok(Json(
+        state.coordinator.observe_task(id, wait_seconds).await?,
+    ))
+}
+
+async fn publish_task(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    input: Option<Json<DeliverTask>>,
+) -> Result<Json<Task>> {
+    deliver_task(state, id, input, DeliveryJobKind::Publish).await
+}
+
+async fn merge_task(
+    State(state): State<AppState>,
+    RoutePath(id): RoutePath<i64>,
+    input: Option<Json<DeliverTask>>,
+) -> Result<Json<Task>> {
+    deliver_task(state, id, input, DeliveryJobKind::Merge).await
+}
+
+async fn deliver_task(
+    state: AppState,
+    id: i64,
+    input: Option<Json<DeliverTask>>,
+    kind: DeliveryJobKind,
+) -> Result<Json<Task>> {
+    if state.mode != DaemonMode::Manual {
+        return Err(Error::conflict(
+            "explicit task delivery requires a manual daemon",
+        ));
+    }
+    let sha = input.and_then(|Json(input)| input.sha);
+    Ok(Json(state.coordinator.deliver_task(id, sha, kind).await?))
 }
 
 async fn get_code_job(
