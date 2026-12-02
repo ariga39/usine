@@ -13,8 +13,8 @@ use crate::github::{GitHubClient, PullRequestObservation};
 use crate::reconcile::{self, Decision, SelectedCheckOutcome};
 use crate::store::{
     self, CheckEvidence, CheckFact, CheckStatus, CodeJobStatus, DeliveryJobKind,
-    DeliveryObservation, DeliverySettings, PullRequestFact, ReviewCommentFact, ReviewFact, Task,
-    TaskStatus,
+    DeliveryObservation, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact,
+    ReviewCommentFact, ReviewFact, Task, TaskDecision, TaskStatus,
 };
 
 const MAX_FAILURE_LENGTH: usize = 8192;
@@ -45,11 +45,7 @@ enum RefreshPurpose {
     Observation,
 }
 
-struct RefreshedDelivery {
-    pull: PullRequestObservation,
-    reviews: Vec<ReviewFact>,
-    checks: Vec<CheckFact>,
-}
+type RefreshedDelivery = (PullRequestObservation, Vec<ReviewFact>, Vec<CheckFact>);
 
 #[derive(Debug, Serialize)]
 pub(crate) struct TaskObservation {
@@ -372,7 +368,7 @@ impl DeliveryRuntime {
             .branch
             .as_deref()
             .ok_or_else(|| Error::internal(format!("task {task_id} has no stable branch")))?;
-        verify_open_pull(&refreshed.pull, expected_sha, &settings.base_branch, branch)?;
+        verify_open_pull(&refreshed.0, expected_sha, &settings.base_branch, branch)?;
         if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
             return Err(interrupted_error(control));
         }
@@ -394,7 +390,7 @@ impl DeliveryRuntime {
             .refresh(&task, &settings, RefreshPurpose::DeliveryGate)
             .await?;
         self.require_refreshed_decision(&task, &settings, &refreshed, &expected, false)?;
-        let pull = refreshed.pull;
+        let (pull, _, _) = refreshed;
         let branch = task
             .branch
             .as_deref()
@@ -469,7 +465,7 @@ impl DeliveryRuntime {
         let manual_merge = matches!(purpose, RefreshPurpose::ManualMerge);
         let refreshed = self.refresh(&task, &settings, purpose).await?;
         self.require_refreshed_decision(&task, &settings, &refreshed, &expected, manual_merge)?;
-        let pull = refreshed.pull;
+        let (pull, _, _) = refreshed;
         let branch = task
             .branch
             .as_deref()
@@ -740,11 +736,7 @@ impl DeliveryRuntime {
                 task.id
             )));
         }
-        Ok(RefreshedDelivery {
-            pull,
-            reviews,
-            checks,
-        })
+        Ok((pull, reviews, checks))
     }
 
     fn require_refreshed_decision(
@@ -755,11 +747,7 @@ impl DeliveryRuntime {
         expected: &Decision,
         manual_merge: bool,
     ) -> Result<()> {
-        let RefreshedDelivery {
-            pull,
-            reviews,
-            checks,
-        } = refreshed;
+        let (pull, reviews, checks) = refreshed;
         let (decisions, notifications) = self
             .engine
             .with(|connection| store::delivery_control_facts(connection, task.id))?;
@@ -789,14 +777,15 @@ impl DeliveryRuntime {
                 .with(|connection| store::fail_delivery_task(connection, task.id, &failure))?;
             return Err(Error::conflict(failure));
         }
-        if let Decision::StartSyncCodeJob { base_sha, .. } = decision {
-            if manual_merge {
-                let state = pull.mergeable_state.as_deref().unwrap_or("unknown");
-                return Err(Error::conflict(format!(
-                    "pull request #{} requires synchronization with base {base_sha} before merge (mergeability {state})",
-                    pull.number
-                )));
-            }
+        if let (true, Decision::StartMergeJob { expected_sha, .. }) = (manual_merge, expected) {
+            return Err(explain_merge_refusal(
+                settings,
+                &snapshot,
+                expected_sha,
+                &decision,
+            ));
+        }
+        if matches!(decision, Decision::StartSyncCodeJob { .. }) {
             return Err(Error::busy(format!(
                 "task {} candidate requires synchronization before merge",
                 task.id
@@ -1061,7 +1050,7 @@ impl DeliveryRuntime {
         if !task.delivery_pending || task.status.is_terminal() {
             return Ok(());
         }
-        let RefreshedDelivery { pull, .. } = self
+        let (pull, _, _) = self
             .refresh(task, settings, RefreshPurpose::Observation)
             .await?;
         if pull.merged || pull.state == "closed" {
@@ -2036,6 +2025,163 @@ fn verify_open_pull(
         )));
     }
     verify_pull_identity(pull, expected_sha, base_branch, branch)
+}
+
+// Render a manual refusal after reconciliation has declined the requested merge.
+fn explain_merge_refusal(
+    settings: &DeliverySettings,
+    snapshot: &DeliveryTaskSnapshot,
+    candidate: &str,
+    decision: &Decision,
+) -> Error {
+    let task_id = snapshot.task.id;
+    let Some(pr) = &snapshot.pr else {
+        return Error::conflict(format!("task {task_id} has no observed pull request"));
+    };
+    let number = pr.number;
+    let reason = match decision {
+        Decision::StartSyncCodeJob { base_sha, .. } => {
+            let state = pr.mergeable_state.as_deref().unwrap_or("unknown");
+            format!(
+                "pull request #{number} requires synchronization with base {base_sha} before merge (mergeability {state})"
+            )
+        }
+        Decision::StartPublishJob { .. } => {
+            format!("publish verified candidate {candidate} for task {task_id} before merging")
+        }
+        Decision::ConfirmMerged { .. } => {
+            format!("pull request #{number} is already merged at the verified candidate")
+        }
+        Decision::FinishReviewedPr { .. } => format!("task {task_id} is not authorized to merge"),
+        Decision::StartNotifyJob { review_id, .. } => {
+            format!("trusted review #{review_id} on pull request #{number} awaits a decision")
+        }
+        Decision::StartRepairCodeJob { review_id, .. } => {
+            if snapshot
+                .reviews_for(candidate)
+                .any(|review| review.review_id == *review_id && review.state == "CHANGES_REQUESTED")
+            {
+                format!("trusted review #{review_id} requests changes to pull request #{number}")
+            } else {
+                format!("trusted review #{review_id} has a repair decision")
+            }
+        }
+        Decision::StartMergeJob { .. } => {
+            format!(
+                "observed pull request #{number} does not match the requested merge for task {task_id}"
+            )
+        }
+        Decision::Idle if pr.merged => {
+            return Error::busy(format!(
+                "pull request #{number} merged and is awaiting an integrated commit"
+            ));
+        }
+        Decision::Idle if snapshot.merge_dispatched => {
+            return Error::busy(format!(
+                "a dispatched merge for task {task_id} is awaiting its outcome"
+            ));
+        }
+        _ if pr.head_sha != candidate => {
+            format!(
+                "pull request #{number} head {} does not match verified candidate {candidate}",
+                pr.head_sha
+            )
+        }
+        Decision::Idle if snapshot.campaign_abandoned => {
+            format!("task {task_id} belongs to an abandoned campaign")
+        }
+        Decision::Idle
+            if snapshot
+                .sync_attempt(candidate, &pr.base_sha)
+                .is_some_and(|attempt| attempt.status == CodeJobStatus::Running) =>
+        {
+            return Error::busy(format!(
+                "synchronization with base {} is running for pull request #{number}",
+                pr.base_sha
+            ));
+        }
+        Decision::Idle
+            if (pr.mergeable_state.as_deref() == Some("dirty")
+                || snapshot.sync_requested(candidate, &pr.base_sha))
+                && snapshot
+                    .sync_attempt(candidate, &pr.base_sha)
+                    .is_some_and(|attempt| attempt.status == CodeJobStatus::Succeeded) =>
+        {
+            format!(
+                "pull request #{number} remains blocked after synchronizing {candidate} with base {}",
+                pr.base_sha
+            )
+        }
+        _ => return explain_review_or_check_refusal(settings, snapshot, candidate, number),
+    };
+    Error::conflict(reason)
+}
+
+fn explain_review_or_check_refusal(
+    settings: &DeliverySettings,
+    snapshot: &DeliveryTaskSnapshot,
+    candidate: &str,
+    number: i64,
+) -> Error {
+    let reviews = snapshot.reviews_for(candidate);
+    if let Some(review) =
+        reconcile::latest_unresolved_changes_requested(reviews, &settings.trusted_reviewers)
+    {
+        return Error::conflict(format!(
+            "trusted review #{} requests changes to pull request #{number}",
+            review.review_id
+        ));
+    }
+    match reconcile::selected_check_outcome(settings, snapshot, candidate) {
+        SelectedCheckOutcome::Failed(failures) => {
+            if let Some(check) = failures.first() {
+                let conclusion = check.conclusion.as_deref().unwrap_or("no conclusion");
+                return Error::conflict(format!(
+                    "selected check {} (run #{}) completed with {conclusion}",
+                    check.name, check.run_id
+                ));
+            }
+        }
+        SelectedCheckOutcome::Pending => {
+            let groups = reconcile::selected_checks_by_name(settings, snapshot, candidate);
+            for (name, mut latest) in settings.checks.iter().zip(groups) {
+                if latest.len() == 0 {
+                    return Error::conflict(format!(
+                        "selected check {name} has not reported for {candidate}"
+                    ));
+                }
+                if let Some(check) =
+                    latest.find(|check| !check.status.eq_ignore_ascii_case("completed"))
+                {
+                    return Error::conflict(format!(
+                        "selected check {name} (run #{}) is {}",
+                        check.run_id, check.status
+                    ));
+                }
+            }
+        }
+        SelectedCheckOutcome::Passed => {}
+    }
+    let comment =
+        reconcile::latest_commented(snapshot.reviews_for(candidate), &settings.trusted_reviewers);
+    Error::conflict(match comment {
+        Some(review)
+            if snapshot.decisions.iter().any(|decision| {
+                decision.sha == candidate
+                    && decision.review_id == review.review_id
+                    && decision.decision == TaskDecision::Repair
+            }) =>
+        {
+            format!("trusted review #{} has a repair decision", review.review_id)
+        }
+        Some(review) => format!(
+            "trusted review #{} does not authorize merge for pull request #{number}",
+            review.review_id
+        ),
+        None => format!(
+            "pull request #{number} has no trusted approval or merge decision at {candidate}"
+        ),
+    })
 }
 
 fn verify_merged_pull(
@@ -3668,6 +3814,16 @@ exit 0
             )
         };
 
+        let merge_refusal = async || {
+            let (status, response) = post("merge", json!({})).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{response}");
+            assert_eq!(response["error"]["code"], "conflict", "{response}");
+            response["error"]["message"]
+                .as_str()
+                .expect("refusal message")
+                .to_owned()
+        };
+
         let (status, observed) = post("observe", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{observed}");
         assert_eq!(observed["verdict"]["kind"], "start_publish_job");
@@ -3710,8 +3866,10 @@ exit 0
         assert_eq!(observed["review_comments"][0]["comment_id"], 8);
         assert_eq!(observed["verdict"]["kind"], "start_notify_job");
         assert_eq!(observed["timed_out"], false);
-        let (status, _) = post("merge", json!({})).await;
-        assert_eq!(status, StatusCode::CONFLICT, "review decision is missing");
+        assert_eq!(
+            merge_refusal().await,
+            "trusted review #5 on pull request #1 awaits a decision"
+        );
         assert!(fixture.merges.lock().unwrap().is_empty());
 
         let (status, decision) = post(
@@ -3732,12 +3890,28 @@ exit 0
                 .unwrap()
                 .is_empty()
         );
-        fixture.checks.lock().unwrap().clear();
-        let (status, _) = post("merge", json!({})).await;
+        fixture.comment(6, "CHANGES_REQUESTED", "revise the boundary");
         assert_eq!(
-            status,
-            StatusCode::CONFLICT,
-            "merge must refresh missing CI"
+            merge_refusal().await,
+            "trusted review #6 requests changes to pull request #1"
+        );
+        fixture.comment(5, "COMMENTED", "check the boundary");
+
+        fixture.checks.lock().unwrap().clear();
+        assert_eq!(
+            merge_refusal().await,
+            format!(
+                "selected check compte-rendu has not reported for {}",
+                fixture.candidate
+            )
+        );
+
+        *fixture.checks.lock().unwrap() = vec![json!({
+            "id": 10, "name": "compte-rendu", "status": "in_progress",
+        })];
+        assert_eq!(
+            merge_refusal().await,
+            "selected check compte-rendu (run #10) is in_progress"
         );
         assert!(fixture.merges.lock().unwrap().is_empty());
         fixture.comment(5, "COMMENTED", "check the boundary");
@@ -3747,11 +3921,12 @@ exit 0
             let mut pulls = fixture.remote.lock().unwrap();
             pulls[0]["head"]["sha"] = json!(base_sha);
         }
-        let (status, _) = post("merge", json!({})).await;
         assert_eq!(
-            status,
-            StatusCode::CONFLICT,
-            "merge must refresh the exact head"
+            merge_refusal().await,
+            format!(
+                "pull request #1 head {base_sha} does not match verified candidate {}",
+                fixture.candidate
+            )
         );
         assert!(fixture.merges.lock().unwrap().is_empty());
         {
@@ -3760,11 +3935,8 @@ exit 0
             pulls[0]["base"]["sha"] = json!(base_sha);
             pulls[0]["mergeable_state"] = json!("dirty");
         }
-        let (status, dirty) = post("merge", json!({})).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{dirty}");
-        assert_eq!(dirty["error"]["code"], "conflict");
         assert_eq!(
-            dirty["error"]["message"],
+            merge_refusal().await,
             format!(
                 "pull request #1 requires synchronization with base {base_sha} before merge (mergeability dirty)"
             )
@@ -3773,15 +3945,14 @@ exit 0
         fixture.remote.lock().unwrap()[0]["mergeable_state"] = json!("behind");
 
         fixture.merge_not_mergeable.store(true, Ordering::SeqCst);
-        let (status, rejected) = post("merge", json!({})).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
-        assert_eq!(rejected["error"]["code"], "conflict");
-        assert!(
-            rejected["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("requires synchronization")
+        assert!(merge_refusal().await.contains("requires synchronization"));
+        assert_eq!(
+            merge_refusal().await,
+            format!(
+                "pull request #1 requires synchronization with base {base_sha} before merge (mergeability behind)"
+            )
         );
+        assert_eq!(fixture.merges.lock().unwrap().len(), 1);
         let (status, observed) = post("observe", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{observed}");
         assert_eq!(observed["verdict"]["kind"], "start_sync_code_job");
@@ -3810,8 +3981,10 @@ exit 0
             pulls[0]["head"]["sha"] = json!(candidate);
             pulls[0]["mergeable_state"] = json!("clean");
         }
-        let (status, _) = post("merge", json!({})).await;
-        assert_eq!(status, StatusCode::CONFLICT, "the previous review is stale");
+        assert_eq!(
+            merge_refusal().await,
+            format!("pull request #1 has no trusted approval or merge decision at {candidate}")
+        );
         fixture.approve();
         fixture.reviews.lock().unwrap()[0]["commit_id"] = json!(candidate);
         let (status, merged) = post("merge", json!({})).await;
@@ -4774,6 +4947,22 @@ exit 0
             .await
             .expect_err("another merge must wait for observation");
         assert!(matches!(error, crate::error::Error::Busy(_)));
+        let address = fixture.serve_manual_daemon().await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/tasks/{}/merge", fixture.task_id))
+            .send()
+            .await
+            .expect("merge response");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let refusal = response.json::<Value>().await.expect("pending merge");
+        assert_eq!(refusal["error"]["code"], "busy");
+        assert_eq!(
+            refusal["error"]["message"],
+            format!(
+                "a dispatched merge for task {} is awaiting its outcome",
+                fixture.task_id
+            )
+        );
         assert_eq!(fixture.merges.lock().expect("merges").len(), 1);
 
         fixture.merge_5xx.store(false, Ordering::SeqCst);
@@ -6196,6 +6385,20 @@ exit 0
             "start_check_failure_notify_job"
         );
         assert_eq!(observed["verdict"]["failed_run_ids"], json!([11]));
+
+        let refused = client
+            .post(format!("http://{address}/tasks/{}/merge", fixture.task_id))
+            .send()
+            .await
+            .expect("merge response");
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        let refused = refused.json::<Value>().await.expect("merge refusal");
+        assert_eq!(refused["error"]["code"], "conflict");
+        assert_eq!(
+            refused["error"]["message"],
+            "selected check compte-rendu (run #11) completed with failure"
+        );
+        assert!(fixture.merges.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
