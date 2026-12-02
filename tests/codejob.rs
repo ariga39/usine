@@ -11,9 +11,10 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use usine::store::{self, CodeJobStatus, PullRequestFact, TaskDecision};
+use usine::store::{self, CodeJobStatus, DeliveryJobKind, PullRequestFact, TaskDecision};
 
 const USINE: &str = env!("CARGO_BIN_EXE_usine");
+const MANUAL_DAEMON: &[&str] = &["--mode", "manual"];
 
 const MSB_SCRIPT: &str = r#"#!/bin/sh
 set -u
@@ -600,10 +601,10 @@ struct Daemon {
 
 impl Daemon {
     fn start(state: &Path, fake: &Fake) -> Self {
-        Self::start_with_limit(state, fake, None)
+        Self::start_with(state, fake, &[], &[])
     }
 
-    fn start_with_limit(state: &Path, fake: &Fake, limit: Option<usize>) -> Self {
+    fn start_with(state: &Path, fake: &Fake, args: &[&str], environment: &[(&str, &str)]) -> Self {
         fs::create_dir_all(state).expect("state directory");
         let log = state.with_extension("daemon.log");
         let log_file = File::create(&log).expect("daemon log");
@@ -612,14 +613,11 @@ impl Daemon {
             .arg("--state-dir")
             .arg(state)
             .arg("daemon")
+            .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::from(log_file));
-        if let Some(limit) = limit {
-            command
-                .arg("--max-concurrent-code-jobs")
-                .arg(limit.to_string());
-        }
         fake.apply(&mut command);
+        command.envs(environment.iter().copied());
         let child = command.spawn().expect("start daemon");
         let mut daemon = Self {
             child,
@@ -2725,7 +2723,7 @@ fn same_repository_tasks_use_both_code_job_slots_and_wait_at_the_cap() {
     init_repository(&repository_path);
     let base_sha = head_sha(&repository_path);
 
-    let daemon = Daemon::start_with_limit(&state, &fake, Some(2));
+    let daemon = Daemon::start_with(&state, &fake, &["--max-concurrent-code-jobs", "2"], &[]);
     let repository = register(&state, &repository_path);
     let repository_id = repository["id"].as_i64().expect("repository id");
     configure(&state, repository_id, "true", 60);
@@ -2775,6 +2773,195 @@ fn same_repository_tasks_use_both_code_job_slots_and_wait_at_the_cap() {
         wait_for_task_status(&state, task, "checked", Duration::from_secs(20));
     }
     daemon.stop();
+}
+
+#[test]
+fn manual_daemon_runs_on_request_and_recovers_interrupted_work() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    fake.scenario("hold");
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+    let start = || {
+        Daemon::start_with(
+            &state,
+            &fake,
+            &["--mode", "manual", "--max-concurrent-code-jobs", "1"],
+            &[],
+        )
+    };
+    let hold_started = fake.data.join("hold-started");
+
+    let daemon = start();
+    assert_eq!(run_json(&state, &["daemon", "status"])["mode"], "manual");
+    let repository_id = register(&state, &repository_path)["id"]
+        .as_i64()
+        .expect("repository id");
+    configure(&state, repository_id, "true", 60);
+    let first = admit(&state, repository_id, &base_sha, &["cancel active work"]);
+    let second = admit(
+        &state,
+        repository_id,
+        &base_sha,
+        &["resume interrupted work"],
+    );
+    thread::sleep(Duration::from_millis(300));
+    for task in [&first, &second] {
+        assert_eq!(task_get(&state, task)["status"], "admitted");
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+
+    let first_run = spawn_task_run(&state, &first);
+    wait_for_file(&hold_started, Duration::from_secs(10));
+    let second_id = second["id"].as_i64().expect("task id").to_string();
+    let conflict = failure(&state, &["task", "run", &second_id]);
+    assert!(
+        conflict.contains("local CodeJob limit is reached"),
+        "{conflict}"
+    );
+    let first_id = first["id"].as_i64().expect("task id").to_string();
+    let cancelled = run_json(&state, &["task", "cancel", &first_id]);
+    assert_eq!(cancelled["status"], "cancelled");
+    let job = child_json(first_run)["job"].clone();
+    assert_eq!(job["status"], "cancelled");
+    assert_eq!(job["cleanup_pending"], false);
+    assert_only_implementer_vm(&job, &fake.calls());
+    assert_eq!(task_get(&state, &second)["status"], "admitted");
+    assert!(failure(&state, &["job", "get", "--task", &second_id]).contains("has no CodeJob"));
+
+    fs::remove_file(&hold_started).expect("clear hold marker");
+    let prior_calls = fake.calls().len();
+    let second_run = spawn_task_run(&state, &second);
+    wait_for_file(&hold_started, Duration::from_secs(10));
+    assert!(daemon.shutdown().success());
+    let job = child_json(second_run)["job"].clone();
+    assert_eq!(job["status"], "interrupted");
+    assert_eq!(job["cleanup_pending"], false);
+    assert_only_implementer_vm(&job, &fake.calls()[prior_calls..]);
+
+    let daemon = start();
+    fs::remove_file(&hold_started).expect("clear hold marker");
+    let interrupted_run = spawn_task_run(&state, &second);
+    wait_for_file(&hold_started, Duration::from_secs(10));
+    let job = job_get_for_task(&state, &second);
+    assert_eq!(job["status"], "running");
+    daemon.stop();
+    failure_output(
+        interrupted_run
+            .wait_with_output()
+            .expect("wait for task run"),
+    );
+    fs::write(fake.data.join("release"), b"").expect("release the interrupted run");
+    fake.scenario("commit");
+
+    let prior_calls = fake.calls().len();
+    let daemon = start();
+    let recovered = job_get_for_task(&state, &second);
+    assert_eq!(recovered["id"], job["id"]);
+    assert_eq!(recovered["status"], "interrupted");
+    assert_eq!(recovered["cleanup_pending"], false);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(task_get(&state, &second)["status"], "admitted");
+    assert_eq!(
+        fake.calls()[prior_calls..],
+        ["implementer_vm", "verifier_vm"]
+            .map(|key| { format!("rm {}", job[key].as_str().expect("recorded VM name")) })
+    );
+
+    let completed = run_task(&state, &second);
+    assert_ne!(completed["job"]["id"], recovered["id"]);
+    assert_eq!(completed["job"]["status"], "succeeded");
+    assert_eq!(completed["task"]["status"], "checked");
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn manual_daemon_leaves_github_observation_to_auto_mode() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let base_sha = head_sha(&repository_path);
+    let environment = [
+        ("HTTPS_PROXY", "http://127.0.0.1:0"),
+        ("https_proxy", "http://127.0.0.1:0"),
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+        ("USINE_GITHUB_POLL_SECONDS", "1"),
+    ];
+    let daemon = Daemon::start_with(&state, &fake, MANUAL_DAEMON, &environment);
+    let repository_id = register(&state, &repository_path)["id"]
+        .as_i64()
+        .expect("repository id");
+    configure(&state, repository_id, "true", 60);
+    configure_delivery(&state, repository_id, "acme", "widgets", "main");
+    let task = admit(
+        &state,
+        repository_id,
+        &base_sha,
+        &["observe the pull request"],
+    );
+    let checked = run_task(&state, &task)["task"].clone();
+    let task_id = checked["id"].as_i64().expect("task id");
+    let candidate = checked["candidate_sha"].as_str().expect("candidate SHA");
+    let branch = checked["branch"].as_str().expect("task branch");
+    assert!(daemon.shutdown().success());
+
+    let mut connection = store::open(&state).expect("database");
+    store::record_published_pull_request(
+        &mut connection,
+        task_id,
+        candidate,
+        &PullRequestFact {
+            number: 12,
+            url: "https://example.invalid/pull/12".to_owned(),
+            state: "open".to_owned(),
+            head_sha: candidate.to_owned(),
+            head_ref: branch.to_owned(),
+            base_branch: "main".to_owned(),
+            base_sha,
+            mergeable_state: None,
+            merged: false,
+            merge_commit_sha: None,
+        },
+    )
+    .expect("record pull request");
+    let merge = store::start_delivery_job(
+        &mut connection,
+        repository_id,
+        task_id,
+        DeliveryJobKind::Merge,
+        candidate,
+        Some(12),
+    )
+    .expect("start merge job");
+    store::dispatch_delivery_job(&mut connection, merge.id).expect("record merge dispatch");
+    drop(connection);
+
+    let poll = format!("cannot observe task {task_id} pull request #12");
+    let recover = format!("merge outcome for task {task_id} remains unknown");
+    let daemon = Daemon::start_with(&state, &fake, MANUAL_DAEMON, &environment);
+    thread::sleep(Duration::from_millis(1200));
+    let log = daemon.log_text();
+    assert!(!log.contains(&recover), "{log}");
+    assert!(!log.contains(&poll), "{log}");
+    assert!(daemon.shutdown().success());
+
+    let daemon = Daemon::start_with(&state, &fake, &[], &environment);
+    assert_eq!(run_json(&state, &["daemon", "status"])["mode"], "auto");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = daemon.log_text();
+        if log.contains(&recover) && log.contains(&poll) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{log}");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(daemon.shutdown().success());
 }
 
 #[test]

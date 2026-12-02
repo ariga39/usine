@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
 
-use crate::daemon::{self, SOCKET_FILE};
+use crate::daemon::{self, DaemonMode, SOCKET_FILE};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Parser)]
@@ -30,6 +30,9 @@ pub enum Command {
     Daemon {
         #[command(subcommand)]
         command: Option<DaemonCommand>,
+        /// Select automatic dispatch or on-demand Task runs.
+        #[arg(long, value_enum, default_value = "auto")]
+        mode: DaemonMode,
         /// Maximum local implementer/verifier CodeJobs running at once.
         #[arg(
             long,
@@ -62,7 +65,7 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum DaemonCommand {
-    /// Show the selected daemon's liveness and identity.
+    /// Show the selected daemon's liveness, identity, and mode.
     Status,
 }
 
@@ -512,6 +515,7 @@ async fn execute(cli: &Cli) -> Result<()> {
     let (method, path, body) = match &cli.command {
         Command::Daemon {
             command,
+            mode,
             max_concurrent_code_jobs,
         } => match command {
             None => {
@@ -520,7 +524,8 @@ async fn execute(cli: &Cli) -> Result<()> {
                         "max_concurrent_code_jobs must be a positive integer",
                     ));
                 }
-                return daemon::run(state_dir.to_path_buf(), *max_concurrent_code_jobs).await;
+                return daemon::run(state_dir.to_path_buf(), *max_concurrent_code_jobs, *mode)
+                    .await;
             }
             Some(DaemonCommand::Status) => (Method::GET, "/status".to_owned(), None),
         },

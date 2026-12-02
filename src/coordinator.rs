@@ -54,7 +54,7 @@ struct CoordinatorState {
     campaign_notifications: std::collections::HashSet<i64>,
 }
 
-/// Owns automatic per-repository execution and its cancellation lifecycle.
+/// Coordinates automatic and on-demand execution, capacity, and cancellation.
 pub struct Coordinator {
     engine: Arc<Engine>,
     delivery: Arc<DeliveryRuntime>,
@@ -94,9 +94,11 @@ impl Coordinator {
     }
 
     /// Mark jobs from a prior daemon instance interrupted and clean their VMs.
-    pub async fn recover(&self) -> Result<()> {
+    pub async fn recover(&self, observe_merges: bool) -> Result<()> {
         self.engine.recover_interrupted_jobs().await?;
-        self.delivery.recover_interrupted_jobs().await?;
+        self.delivery
+            .recover_interrupted_jobs(observe_merges)
+            .await?;
         self.engine
             .with(store::mark_running_campaign_notify_jobs_interrupted)?;
         self.wake();
