@@ -77,10 +77,11 @@ persisted facts with `timed_out: true`.
 - **Review or CI repair.** Turn current review findings or failed check
   evidence into scoped `FEEDBACK`. For `start_notify_job`, decide on the
   trusted `COMMENTED` review using `verdict.sha` for `SHA` and
-  `verdict.review_id` for `REVIEW`. Choose
-  `repair` when changes are needed or `merge` when the comment is resolved
-  and integration is authorized. The decision records your judgment. For
-  `CHANGES_REQUESTED` or a CI failure that needs code changes, run with
+  `verdict.review_id` for `REVIEW`. Choose `repair` when changes are needed
+  or `merge` when the comment is resolved, including on review-only Tasks.
+  With passing selected checks, that decision yields `finish_reviewed_pr`
+  for a review-only Task. Integration still requires Task merge authorization.
+  For `CHANGES_REQUESTED` or a CI failure that needs code changes, run with
   feedback directly. If CI needs a rerun, obtain the rerun through the
   authorized CI workflow and observe again.
 - **Target branch moved.** For `start_sync_code_job` or a merge rejection that
