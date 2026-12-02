@@ -694,6 +694,7 @@ fn parses_every_normal_cli_invocation() {
         &["task", "get", "--help"][..],
         &["task", "cancel", "--help"][..],
         &["task", "run", "--help"][..],
+        &["task", "verify", "--help"][..],
         &["task", "decide", "--help"][..],
         &["job", "--help"][..],
         &["job", "get", "--help"][..],
@@ -741,6 +742,9 @@ fn parses_every_normal_cli_invocation() {
         &["task", "get", "1"][..],
         &["task", "cancel", "1"][..],
         &["task", "run", "1"][..],
+        &["task", "run", "1", "--feedback", "address feedback"][..],
+        &["task", "run", "1", "--sync-base"][..],
+        &["task", "verify", "1", "--sha", SHA][..],
         &[
             "task",
             "decide",
@@ -774,6 +778,32 @@ fn parses_every_normal_cli_invocation() {
             "{arguments:?}: {stderr}"
         );
     }
+
+    for arguments in [
+        &["task", "run", "1", "--sync"][..],
+        &["task", "run", "1", "--verify", SHA][..],
+    ] {
+        let stderr = failure(usine(&state, arguments).output().expect("run usine"));
+        assert!(
+            stderr.contains("unexpected argument"),
+            "{arguments:?}: {stderr}"
+        );
+    }
+    let stderr = failure(
+        usine(&state, &["task", "verify", "1"])
+            .output()
+            .expect("run usine"),
+    );
+    assert!(stderr.contains("--sha <SHA>"), "{stderr}");
+    let stderr = failure(
+        usine(
+            &state,
+            &["task", "run", "1", "--sync-base", "--feedback", "fix"],
+        )
+        .output()
+        .expect("run usine"),
+    );
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
 
     let stderr = failure(
         Command::new(USINE)

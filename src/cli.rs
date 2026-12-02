@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::daemon::{self, DaemonMode, SOCKET_FILE};
 use crate::error::{Error, Result};
+use crate::store::ManualRun;
 
 #[derive(Debug, Parser)]
 #[command(name = "usine", version, about = "Usine local delivery coordinator")]
@@ -357,14 +358,19 @@ pub enum TaskCommand {
         /// Durable Task identifier.
         task_id: i64,
         /// Apply feedback to the verified candidate in manual mode.
-        #[arg(long, conflicts_with_all = ["sync", "verify"])]
+        #[arg(long, conflicts_with = "sync_base", value_name = "TEXT")]
         feedback: Option<String>,
         /// Incorporate the registered target branch in manual mode.
-        #[arg(long, conflicts_with = "verify")]
-        sync: bool,
-        /// Verify the exact observed external pull request head in manual mode.
+        #[arg(long)]
+        sync_base: bool,
+    },
+    /// Verify and adopt the observed external head of a Task's open pull request.
+    Verify {
+        /// Durable Task identifier.
+        task_id: i64,
+        /// Exact observed external head SHA.
         #[arg(long, value_name = "SHA")]
-        verify: Option<String>,
+        sha: String,
     },
     /// Record a review, failed-check, or external-head decision for one head.
     Decide {
@@ -853,19 +859,14 @@ async fn execute(cli: &Cli) -> Result<()> {
             TaskCommand::Run {
                 task_id,
                 feedback,
-                sync,
-                verify,
+                sync_base,
             } => {
-                use crate::store::ManualRun;
-                let run = match (feedback, sync, verify) {
-                    (Some(feedback), _, _) => Some(ManualRun::Feedback {
+                let run = match (feedback, sync_base) {
+                    (Some(feedback), _) => Some(ManualRun::Feedback {
                         feedback: feedback.clone(),
                     }),
-                    (_, true, _) => Some(ManualRun::Sync),
-                    (_, _, Some(head_sha)) => Some(ManualRun::Verify {
-                        head_sha: head_sha.clone(),
-                    }),
-                    _ => None,
+                    (None, true) => Some(ManualRun::Sync),
+                    (None, false) => None,
                 };
                 (
                     Method::POST,
@@ -873,6 +874,13 @@ async fn execute(cli: &Cli) -> Result<()> {
                     run.map(serde_json::to_value).transpose()?,
                 )
             }
+            TaskCommand::Verify { task_id, sha } => (
+                Method::POST,
+                format!("/tasks/{task_id}/run"),
+                Some(serde_json::to_value(ManualRun::Verify {
+                    head_sha: sha.clone(),
+                })?),
+            ),
             TaskCommand::Decide {
                 task_id,
                 sha,
