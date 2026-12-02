@@ -430,7 +430,7 @@ impl Coordinator {
             .ok_or_else(|| Error::conflict(format!("publish task {} before merging", task.id)))?;
         match self
             .delivery
-            .merge(task.id, expected_sha, pr_number, control)
+            .merge_manual(task.id, expected_sha, pr_number, control)
             .await?
         {
             MergeOutcome::Merged => Ok(()),
