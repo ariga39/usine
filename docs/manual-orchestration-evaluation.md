@@ -23,7 +23,7 @@ additional host-injected push in the external-head case.
 | Dependent delivery | Auto A | 2 | 4 | 2 | 335 s | Last successful merge |
 | Dependent delivery | Manual B | 2 | 4 | 2 | 483 s | Last successful merge |
 | Target-branch conflict | Auto A | 3 | 5 | 2 | 661 s | Corrective PR merged |
-| Target-branch conflict | Manual B | 4 | 6 | 2 | 1,093 s | PR closed unmerged at trial cutoff |
+| Target-branch conflict | Manual B | 4 | 6 | 2 | 1,093 s | Trial case closed with PR open and unmerged |
 | CI disturbance | Auto A | 1 | 2 | 1 | 449 s | Inconclusive Campaign assessment |
 | CI disturbance | Manual B | 2 | 4 | 2 | 529 s | Blocker recorded in Goal journal |
 | External PR head change | Auto A | 2 | 3 | 1 | 180 s | Last successful merge |
@@ -46,21 +46,23 @@ The host applied the identical commit `e8e663e` to both target branches
 after the original PRs received native approval on their exact heads. Both
 arms encountered the conflict.
 
-- Auto A's original PR #9 was at `1129940`. The sync implementer hit a
-  transient connection refusal after an add/add conflict. Auto's
-  orchestration lead assessed gaps and submitted a scoped corrective Campaign
-  proposal. PR #18 merged from `b5343f3` to `2382af0`, preserving both lines.
-  The merge response, durable merge row, and fetched target agreed on the
-  integrated SHA. The final Campaign assessment recorded the goal as satisfied. [PR #9](https://github.com/ariga39/orihsus-test/pull/9) · [PR #18](https://github.com/ariga39/orihsus-test/pull/18)
-- In Manual B, the first implementation exited under the model's secret policy
-  before producing a candidate. The Goal agent readmitted the same contract
+- Auto A's original PR #9 was at `1129940` and remained open and unmerged.
+  The sync implementer hit a transient connection refusal after an add/add
+  conflict. Auto's orchestration lead assessed gaps and submitted a scoped
+  corrective Campaign proposal. PR #18 merged from `b5343f3` to `2382af0`,
+  preserving both lines. The merge response, durable merge row, and fetched
+  target agreed on the integrated SHA. The final Campaign assessment recorded
+  the goal as satisfied. [PR #9](https://github.com/ariga39/orihsus-test/pull/9) · [PR #18](https://github.com/ariga39/orihsus-test/pull/18)
+- In Manual B, the first guest exited with a secret-policy error before
+  producing a candidate. The Goal agent readmitted the same contract
   and published the verified result. After the conflict injection, sync
   produced the merge commit `89f6255` containing both lines. The agent
   republished it on PR #16 and obtained native approval for that exact head.
   GitHub rejected the configured rebase merge with HTTP 405, “This branch
   can't be rebased”. A new Task on the updated base timed out at 360 seconds.
   The AI trial host stopped further recovery. Another admitted Task was
-  cancelled before any CodeJob started, and PR #16 was closed unmerged. [PR #16](https://github.com/ariga39/orihsus-test/pull/16)
+  cancelled before any CodeJob started. At trial closure, PR #16 remained
+  open and unmerged. [PR #16](https://github.com/ariga39/orihsus-test/pull/16)
 
 Both arms detected the shared conflict and produced a resolution containing
 both lines. The connection refusal during sync and the secret-policy exit
@@ -86,10 +88,10 @@ and leaves same-run retry behavior unmeasured.
   approval and had a failing fixture check. The Goal agent recorded the
   blocker in its journal. [PR #13](https://github.com/ariga39/orihsus-test/pull/13)
 
-Both PRs remained open and unmerged. The bounded times end at different agent
-decisions and are incomparable as merge times. Manual B's second publication
-exposed a dependence on how this CI fixture reads the PR body, even when the
-candidate's tree is identical.
+The final GitHub REST check showed both PRs open and unmerged. The bounded
+times end at different agent decisions and are incomparable as merge times.
+Manual B's second publication exposed a dependence on how this CI fixture
+reads the PR body, even when the candidate's tree is identical.
 
 ### External PR head change
 
@@ -119,11 +121,11 @@ after the trial. There were zero running jobs and zero pending VM cleanups
 at closure. The dedicated repository's default branch remained at
 `b5d95b4`.
 
-The host daemon alone received the delivery token. It stripped the token
-from the VM launcher's environment before starting it, and the Goal-agent
-CLI ran without the delivery token. The host used separate scoped
-credentials for fixture pushes and PR-body edits. The inspected paths
-showed no credential leakage.
+For task delivery, the token was supplied to the host daemon. The host trial
+launcher stripped the delivery token before invoking Microsandbox (`msb`).
+The Goal-agent CLI ran independently without the delivery token. The host used
+separate scoped credentials for fixture pushes and PR-body edits. The
+inspected paths showed no credential leakage.
 
 ## Scope of the comparison
 
