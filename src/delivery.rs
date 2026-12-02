@@ -1048,12 +1048,24 @@ impl DeliveryRuntime {
             _ => Decision::Idle,
         };
         let head = snapshot.pr.as_ref().map(|pr| pr.head_sha.as_str());
-        let check_outcome = settings
-            .zip(head)
-            .map(|(settings, sha)| reconcile::selected_check_outcome(settings, &snapshot, sha));
-        snapshot
-            .checks
-            .retain(|check| Some(check.sha.as_str()) == head);
+        let (checks, check_outcome) = match settings.zip(head) {
+            Some((settings, sha)) => {
+                let mut checks: Vec<_> =
+                    reconcile::selected_checks_by_name(settings, &snapshot, sha)
+                        .flatten()
+                        .cloned()
+                        .collect();
+                checks.sort_by(|left, right| {
+                    left.name
+                        .cmp(&right.name)
+                        .then(left.run_id.cmp(&right.run_id))
+                });
+                checks.dedup();
+                let outcome = reconcile::selected_check_outcome(settings, &snapshot, sha);
+                (checks, Some(outcome))
+            }
+            None => (Vec::new(), None),
+        };
         snapshot.reviews.retain(|review| {
             Some(review.sha.as_str()) == head
                 && settings.is_some_and(|settings| {
@@ -1077,7 +1089,7 @@ impl DeliveryRuntime {
         Ok(TaskObservation {
             task: snapshot.task,
             pr: snapshot.pr,
-            checks: snapshot.checks,
+            checks,
             check_outcome,
             reviews: snapshot.reviews,
             review_comments: snapshot.review_comments,
@@ -5987,6 +5999,87 @@ exit 0
             .expect("task");
         assert_eq!(task.status, TaskStatus::Checked);
         assert!(task.delivery_pending);
+    }
+
+    #[tokio::test]
+    async fn manual_delivery_observes_the_latest_selected_check_from_each_source() {
+        let fixture = Fixture::new(true).await;
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &RunControl::detached())
+            .await
+            .expect("publish");
+        fixture.approve();
+        let address = fixture.serve_manual_daemon().await;
+        let client = reqwest::Client::new();
+        let observe = async || {
+            let response = client
+                .post(format!(
+                    "http://{address}/tasks/{}/observe",
+                    fixture.task_id
+                ))
+                .send()
+                .await
+                .expect("observe");
+            assert_eq!(response.status(), StatusCode::OK);
+            response.json::<Value>().await.expect("observation")
+        };
+        let check = |run_id, suite_id, name, conclusion| {
+            json!({
+                "id": run_id,
+                "check_suite": { "id": suite_id },
+                "name": name,
+                "status": "completed",
+                "conclusion": conclusion,
+            })
+        };
+        let fact = |run_id, suite_id, conclusion| {
+            json!({
+                "sha": fixture.candidate,
+                "name": "compte-rendu",
+                "run_id": run_id,
+                "check_suite_id": suite_id,
+                "status": "completed",
+                "conclusion": conclusion,
+            })
+        };
+        *fixture.checks.lock().unwrap() = vec![
+            check(10, 100, "compte-rendu", "failure"),
+            check(12, 100, "compte-rendu", "success"),
+            check(30, 100, "unselected", "failure"),
+        ];
+        let observed = observe().await;
+        assert_eq!(observed["checks"], json!([fact(12, 100, "success")]));
+        assert_eq!(observed["check_outcome"]["status"], "passed");
+        assert_eq!(observed["verdict"]["kind"], "start_merge_job");
+
+        fixture
+            .checks
+            .lock()
+            .unwrap()
+            .push(check(11, 200, "compte-rendu", "failure"));
+        let observed = observe().await;
+        assert_eq!(
+            observed["checks"],
+            json!([fact(11, 200, "failure"), fact(12, 100, "success")])
+        );
+        assert_eq!(
+            observed["check_outcome"],
+            json!({
+                "status": "failed",
+                "failures": [{
+                    "name": "compte-rendu",
+                    "run_id": 11,
+                    "check_suite_id": 200,
+                    "conclusion": "failure",
+                }],
+            })
+        );
+        assert_eq!(
+            observed["verdict"]["kind"],
+            "start_check_failure_notify_job"
+        );
+        assert_eq!(observed["verdict"]["failed_run_ids"], json!([11]));
     }
 
     #[tokio::test]
