@@ -372,6 +372,27 @@ pub enum TaskCommand {
         #[arg(long, value_name = "SHA")]
         sha: String,
     },
+    /// Publish the task's verified candidate in manual mode.
+    Publish {
+        task_id: i64,
+        /// Require this exact candidate commit.
+        #[arg(long)]
+        sha: Option<String>,
+    },
+    /// Refresh a task's pull request, checks, and trusted reviews in manual mode.
+    Observe {
+        task_id: i64,
+        /// Maximum seconds to wait for actionable delivery evidence.
+        #[arg(long, alias = "wait", default_value_t = 0)]
+        wait_seconds: u64,
+    },
+    /// Merge the task's verified candidate after refreshing delivery evidence.
+    Merge {
+        task_id: i64,
+        /// Require this exact candidate commit.
+        #[arg(long)]
+        sha: Option<String>,
+    },
     /// Record a review, failed-check, or external-head decision for one head.
     Decide {
         /// Durable Task identifier.
@@ -880,6 +901,24 @@ async fn execute(cli: &Cli) -> Result<()> {
                 Some(serde_json::to_value(ManualRun::Verify {
                     head_sha: sha.clone(),
                 })?),
+            ),
+            TaskCommand::Publish { task_id, sha } => (
+                Method::POST,
+                format!("/tasks/{task_id}/publish"),
+                sha.as_ref().map(|sha| json!({ "sha": sha })),
+            ),
+            TaskCommand::Observe {
+                task_id,
+                wait_seconds,
+            } => (
+                Method::POST,
+                format!("/tasks/{task_id}/observe"),
+                Some(json!({ "wait_seconds": wait_seconds })),
+            ),
+            TaskCommand::Merge { task_id, sha } => (
+                Method::POST,
+                format!("/tasks/{task_id}/merge"),
+                sha.as_ref().map(|sha| json!({ "sha": sha })),
             ),
             TaskCommand::Decide {
                 task_id,

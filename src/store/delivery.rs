@@ -51,7 +51,7 @@ pub struct DeliveryJob {
 }
 
 /// Durable observed state of the Task's pull request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PullRequestFact {
     pub number: i64,
     pub url: String,
@@ -97,6 +97,11 @@ pub fn start_delivery_job(
     if task_in_abandoned_campaign(&transaction, task_id)? {
         return Err(Error::busy(format!(
             "task {task_id} belongs to an abandoned campaign and cannot start new delivery work"
+        )));
+    }
+    if kind == DeliveryJobKind::Publish && delivery_merge_dispatched(&transaction, task_id)? {
+        return Err(Error::conflict(format!(
+            "task {task_id} has a dispatched merge awaiting an outcome"
         )));
     }
     if kind == DeliveryJobKind::Merge {

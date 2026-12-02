@@ -2,16 +2,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::campaign;
 use crate::codejob::{CodeJobRequest, Engine, PreparedRun, RunControl, RunOutcome};
-use crate::delivery::{DeliveryRuntime, NotifyOutcome};
+use crate::delivery::{DeliveryRuntime, MergeOutcome, NotifyOutcome, TaskObservation};
 use crate::error::{Error, Result};
 use crate::reconcile::{self, Decision};
-use crate::store::{self, CodeJobStatus, Task, TaskStatus};
+use crate::store::{self, CodeJobStatus, DeliveryJobKind, Task, TaskStatus};
 
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_POLL_SECONDS: u64 = 10;
@@ -63,6 +63,7 @@ pub struct Coordinator {
     state: Mutex<CoordinatorState>,
     max_concurrent_code_jobs: usize,
     wake: Arc<Notify>,
+    task_changes: watch::Sender<()>,
     shutdown: CancellationToken,
     tracker: TaskTracker,
 }
@@ -73,11 +74,19 @@ impl Coordinator {
     }
 
     pub fn with_max_concurrent_code_jobs(engine: Arc<Engine>, limit: usize) -> Self {
-        assert!(limit > 0, "max_concurrent_code_jobs must be positive");
         let delivery = Arc::new(
             DeliveryRuntime::new(Arc::clone(&engine))
                 .unwrap_or_else(|_| DeliveryRuntime::with_disabled(Arc::clone(&engine))),
         );
+        Self::with_delivery(engine, limit, delivery)
+    }
+
+    pub(crate) fn with_delivery(
+        engine: Arc<Engine>,
+        limit: usize,
+        delivery: Arc<DeliveryRuntime>,
+    ) -> Self {
+        assert!(limit > 0, "max_concurrent_code_jobs must be positive");
         Self {
             engine,
             delivery,
@@ -90,6 +99,7 @@ impl Coordinator {
             }),
             max_concurrent_code_jobs: limit,
             wake: Arc::new(Notify::new()),
+            task_changes: watch::Sender::new(()),
             shutdown: CancellationToken::new(),
             tracker: TaskTracker::new(),
         }
@@ -148,6 +158,7 @@ impl Coordinator {
     }
 
     pub fn wake(&self) {
+        self.task_changes.send_replace(());
         self.wake.notify_one();
     }
 
@@ -354,6 +365,165 @@ impl Coordinator {
                 None => coordinator.run_task(task_id).await,
             }
         })
+    }
+
+    /// Run one explicit delivery action using the same claims as auto mode.
+    pub(crate) async fn deliver_task(
+        self: &Arc<Self>,
+        task_id: i64,
+        sha: Option<String>,
+        kind: DeliveryJobKind,
+    ) -> Result<Task> {
+        let coordinator = Arc::clone(self);
+        self.tracker
+            .spawn(async move {
+                let task = coordinator
+                    .engine
+                    .with(|connection| store::get_task(connection, task_id))?;
+                let expected_sha = sha.as_deref().or(task.candidate_sha.as_deref())
+                    .ok_or_else(|| Error::conflict(format!("task {task_id} has no verified candidate")))?;
+                if task.candidate_sha.as_deref() != Some(expected_sha) {
+                    return Err(Error::conflict(format!(
+                        "task {task_id} candidate no longer matches the expected head"
+                    )));
+                }
+                let run_kind = match kind {
+                    DeliveryJobKind::Publish => RunKind::Delivery,
+                    DeliveryJobKind::Merge => RunKind::Merge,
+                };
+                let Claim::Claimed(run) =
+                    coordinator.claim(task_id, task.repository_id, run_kind, true)
+                else {
+                    return Err(Error::busy(format!(
+                        "task {task_id} cannot start {kind}; work is already active or the daemon is shutting down",
+                        kind = kind.as_str()
+                    )));
+                };
+                let control = RunControl {
+                    cancel: run.cancel,
+                    shutdown: coordinator.shutdown.clone(),
+                };
+                let result = match kind {
+                    DeliveryJobKind::Publish => {
+                        coordinator.delivery.publish(task_id, expected_sha, &control).await
+                    }
+                    DeliveryJobKind::Merge => {
+                        coordinator.merge_task(&task, expected_sha, &control).await
+                    }
+                };
+                coordinator.finish_run(task_id, true);
+                result?;
+                coordinator.engine.with(|connection| store::get_task(connection, task_id))
+            })
+            .await
+            .map_err(|error| Error::internal(format!("task delivery failed: {error}")))?
+    }
+
+    async fn merge_task(
+        &self,
+        task: &Task,
+        expected_sha: &str,
+        control: &RunControl,
+    ) -> Result<()> {
+        if !task.authorization.merge {
+            return Err(Error::conflict(format!(
+                "task {} is not authorized to merge",
+                task.id
+            )));
+        }
+        let pr_number = task
+            .pr_number
+            .ok_or_else(|| Error::conflict(format!("publish task {} before merging", task.id)))?;
+        match self
+            .delivery
+            .merge(task.id, expected_sha, pr_number, control)
+            .await?
+        {
+            MergeOutcome::Merged => Ok(()),
+            MergeOutcome::SyncRequired(failure) => Err(Error::conflict(format!(
+                "pull request #{pr_number} requires synchronization before merge: {failure}"
+            ))),
+        }
+    }
+
+    /// Poll one Task until its facts are actionable or the request ends.
+    pub(crate) async fn observe_task(
+        &self,
+        task_id: i64,
+        wait_seconds: u64,
+    ) -> Result<TaskObservation> {
+        let deadline = if wait_seconds == 0 {
+            None
+        } else {
+            Some(
+                tokio::time::Instant::now()
+                    .checked_add(Duration::from_secs(wait_seconds))
+                    .ok_or_else(|| Error::invalid("observe wait is too long"))?,
+            )
+        };
+        let observe = async {
+            if deadline.is_none() {
+                self.refresh_task(task_id).await?;
+                return self.delivery.task_observation(task_id, false);
+            }
+            let mut changes = self.task_changes.subscribe();
+            let mut ticker = tokio::time::interval(Duration::from_secs(poll_seconds()));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        match self.refresh_task(task_id).await {
+                            Ok(()) => {}
+                            Err(Error::Busy(_) | Error::Transient(_)) => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    _ = changes.changed() => {}
+                }
+                let observation = self.delivery.task_observation(task_id, false)?;
+                if observation.actionable() {
+                    return Ok(observation);
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => Err(Error::unavailable("daemon is shutting down")),
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => self.delivery.task_observation(task_id, true),
+            result = observe => result,
+        }
+    }
+
+    async fn refresh_task(&self, task_id: i64) -> Result<()> {
+        let task = self
+            .engine
+            .with(|connection| store::get_task(connection, task_id))?;
+        if task.pr_number.is_none()
+            || (!task.delivery_pending && task.status != TaskStatus::ReviewedPr)
+        {
+            return Ok(());
+        }
+        let Claim::Claimed(run) = self.claim(task_id, task.repository_id, RunKind::Delivery, true)
+        else {
+            return Err(Error::busy(format!(
+                "task {task_id} already has active work"
+            )));
+        };
+        // The request owns this read-only claim. Dropping the request also stops the poll.
+        let _claim = ObservationClaim {
+            coordinator: self,
+            task_id,
+        };
+        tokio::select! {
+            biased;
+            _ = run.cancel.cancelled() => Ok(()),
+            result = self.delivery.refresh_task(&task) => result,
+        }
     }
 
     /// Stop every active run and wait for its exact VM cleanup to finish.
@@ -755,12 +925,11 @@ impl Coordinator {
                 DeliveryAction::Merge {
                     expected_sha,
                     pr_number,
-                } => {
-                    coordinator
-                        .delivery
-                        .merge(task_id, expected_sha, *pr_number, &control)
-                        .await
-                }
+                } => coordinator
+                    .delivery
+                    .merge(task_id, expected_sha, *pr_number, &control)
+                    .await
+                    .map(|_| ()),
             };
             let mut wake = true;
             if let Err(error) = result {
@@ -927,6 +1096,17 @@ impl Coordinator {
         if wake {
             self.wake();
         }
+    }
+}
+
+struct ObservationClaim<'a> {
+    coordinator: &'a Coordinator,
+    task_id: i64,
+}
+
+impl Drop for ObservationClaim<'_> {
+    fn drop(&mut self) {
+        self.coordinator.finish_run(self.task_id, false);
     }
 }
 

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::*;
 
 /// Durable GitHub observation for one native review.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewFact {
     pub review_id: i64,
     pub sha: String,
@@ -17,7 +17,7 @@ pub struct ReviewFact {
 }
 
 /// Durable GitHub observation for one inline review comment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewCommentFact {
     pub comment_id: i64,
     pub review_id: i64,
@@ -196,7 +196,7 @@ pub struct NotifyJob {
 }
 
 /// Durable GitHub observation for one selected CI check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckFact {
     pub sha: String,
     pub name: String,
