@@ -3019,7 +3019,7 @@ fn manual_follow_up_sync_uses_the_bound_pr_base_after_repository_defaults_change
         if conflict {
             let verified = task_get(&state, &task);
             fake.scenario("fail");
-            let failed = run_json(&state, &["task", "run", &id, "--sync"]);
+            let failed = run_json(&state, &["task", "run", &id, "--sync-base"]);
             assert_eq!(failed["task"], verified);
             assert_eq!(failed["job"]["status"], "failed");
             assert_eq!(failed["job"]["sync_base_sha"], upstream);
@@ -3033,7 +3033,7 @@ fn manual_follow_up_sync_uses_the_bound_pr_base_after_repository_defaults_change
         }
         fake.scenario("resolve_sync");
         let before = fake.calls().len();
-        let synced = run_json(&state, &["task", "run", &id, "--sync"]);
+        let synced = run_json(&state, &["task", "run", &id, "--sync-base"]);
         assert_eq!(synced["job"]["status"], "succeeded", "{}", synced["job"]);
         assert_eq!(synced["job"]["source_sha"], prior["task"]["candidate_sha"]);
         assert_eq!(synced["job"]["sync_base_sha"], upstream);
@@ -3083,10 +3083,10 @@ fn manual_follow_up_verify_rejects_a_moving_head_and_adopts_on_explicit_retry() 
     let daemon = Daemon::start_with(&fixture.state, &fake, MANUAL_DAEMON, &[]);
     let id = fixture.task_id.to_string();
     let verified = run_json(&fixture.state, &["task", "get", &id]);
-    let args = ["task", "run", &id, "--verify", &fixture.external];
+    let args = ["task", "verify", &id, "--sha", &fixture.external];
     let rejected = failure(
         &fixture.state,
-        &["task", "run", &id, "--verify", &fixture.base],
+        &["task", "verify", &id, "--sha", &fixture.base],
     );
     assert!(rejected.contains("observed external head"), "{rejected}");
     assert!(fake.calls().is_empty());
