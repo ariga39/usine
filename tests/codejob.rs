@@ -377,6 +377,10 @@ case "$scenario" in
   commit)
     commit_changes
     ;;
+  resolve_sync)
+    git checkout --ours -- implementation.txt || exit 9
+    commit_changes
+    ;;
   empty)
     ;;
   dirty)
@@ -1029,11 +1033,12 @@ struct AdoptionFixture {
 }
 
 /// Build one delivered Task whose PR head was independently pushed to a local
-/// bare remote, then record the exact adoption wakeup and decision.
+/// bare remote. Auto mode also needs a delivered wakeup and decision.
 fn prepare_adoption(
     temporary: &TempDir,
     project_check: &str,
     acceptance_check: &str,
+    mode: usine::daemon::DaemonMode,
 ) -> AdoptionFixture {
     let state =
         fs::canonicalize(state_path(temporary, "state")).expect("canonical state directory");
@@ -1165,6 +1170,20 @@ fn prepare_adoption(
         "the registered repository must not already contain the external commit"
     );
 
+    if mode == usine::daemon::DaemonMode::Manual {
+        let initial = store::start_code_job(&mut connection, repository.id, task.id, &base, "test")
+            .expect("initial job");
+        store::finish_code_job(
+            &mut connection,
+            initial.id,
+            CodeJobStatus::Succeeded,
+            Some(&base),
+            &[],
+            None,
+            false,
+        )
+        .expect("initial verification");
+    }
     let delivery = serde_json::to_string(&settings).expect("delivery JSON");
     connection
         .execute(
@@ -1191,14 +1210,21 @@ fn prepare_adoption(
         },
     )
     .expect("pull request");
-    let wakeup =
-        store::start_head_change_notify_job(&mut connection, repository.id, task.id, &external)
-            .expect("notify")
-            .expect("external head wakeup");
-    store::finish_notify_job(&mut connection, wakeup.id, CodeJobStatus::Succeeded, None)
-        .expect("wakeup finished");
-    store::record_head_adoption_decision(&mut connection, task.id, &external, TaskDecision::Adopt)
+    if mode == usine::daemon::DaemonMode::Auto {
+        let wakeup =
+            store::start_head_change_notify_job(&mut connection, repository.id, task.id, &external)
+                .expect("notify")
+                .expect("external head wakeup");
+        store::finish_notify_job(&mut connection, wakeup.id, CodeJobStatus::Succeeded, None)
+            .expect("wakeup finished");
+        store::record_head_adoption_decision(
+            &mut connection,
+            task.id,
+            &external,
+            TaskDecision::Adopt,
+        )
         .expect("adoption decision");
+    }
 
     AdoptionFixture {
         state,
@@ -1230,7 +1256,12 @@ fn adoption_fetches_the_external_head_and_runs_only_the_verifier() {
     let fake = Fake::new(temporary.path());
     let project_check = "test -f external.txt && grep -q 'independently pushed' external.txt";
     let acceptance_check = "grep -qx 'independently pushed' external.txt";
-    let fixture = prepare_adoption(&temporary, project_check, acceptance_check);
+    let fixture = prepare_adoption(
+        &temporary,
+        project_check,
+        acceptance_check,
+        usine::daemon::DaemonMode::Auto,
+    );
 
     let daemon = Daemon::start(&fixture.state, &fake);
     let job = wait_for_job_terminal(&fixture.state, 1, Duration::from_secs(20));
@@ -1304,7 +1335,12 @@ fn a_failed_adoption_verification_never_promotes_the_external_head() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
     let acceptance_check = "test -f never-present.txt";
-    let fixture = prepare_adoption(&temporary, "true", acceptance_check);
+    let fixture = prepare_adoption(
+        &temporary,
+        "true",
+        acceptance_check,
+        usine::daemon::DaemonMode::Auto,
+    );
 
     let daemon = Daemon::start(&fixture.state, &fake);
     let job = wait_for_job_terminal(&fixture.state, 1, Duration::from_secs(20));
@@ -2773,6 +2809,341 @@ fn same_repository_tasks_use_both_code_job_slots_and_wait_at_the_cap() {
         wait_for_task_status(&state, task, "checked", Duration::from_secs(20));
     }
     daemon.stop();
+}
+
+#[test]
+fn manual_follow_up_feedback_keeps_the_task_contract_and_job_history() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let state = state_path(&temporary, "state");
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let daemon = Daemon::start_with(&state, &fake, MANUAL_DAEMON, &[]);
+    let repository = register(&state, &repository_path)["id"]
+        .as_i64()
+        .expect("repository id");
+    configure(&state, repository, "true", 60);
+    let task = admit_with_checks(
+        &state,
+        repository,
+        &head_sha(&repository_path),
+        &["keep the implementation"],
+        &["implementation=test -s implementation.txt".to_owned()],
+    );
+    let initial = run_task(&state, &task);
+    let verified = &initial["task"];
+    let id = task["id"].as_i64().expect("task id").to_string();
+    let args = ["task", "run", &id, "--feedback", "Make a second change"];
+
+    let before = fake.calls().len();
+    let oversized = format!("{}é", "x".repeat(32 * 1024 - 1));
+    let rejected = failure(&state, &["task", "run", &id, "--feedback", &oversized]);
+    assert!(
+        rejected.contains("feedback must be at most 32768 bytes"),
+        "{rejected}"
+    );
+    assert_eq!(job_get_for_task(&state, &task), initial["job"]);
+    assert_eq!(fake.calls().len(), before);
+
+    fake.scenario("fail");
+    let failure = run_json(&state, &args);
+    assert_eq!(failure["task"], *verified);
+    assert_eq!(failure["job"]["source_sha"], verified["candidate_sha"]);
+    assert_eq!(failure["job"]["status"], "failed");
+    assert!(
+        failure["job"]["failure"]
+            .as_str()
+            .expect("failure")
+            .contains("implementer failed")
+    );
+    assert_eq!(
+        run_task(&state, &task),
+        initial,
+        "bare run returns verified evidence"
+    );
+
+    fake.scenario("hold_verify");
+    let attempt = usine(&state, &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run feedback");
+    wait_for_file(
+        &fake.data.join("verify-hold-started"),
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        task_get(&state, &task),
+        *verified,
+        "a frozen candidate still awaits verification"
+    );
+    assert_eq!(run_json(&state, &["task", "cancel", &id]), *verified);
+    let cancelled = child_json(attempt);
+    assert_eq!(cancelled["job"]["status"], "cancelled");
+    assert_eq!(cancelled["job"]["cleanup_pending"], false);
+
+    fake.scenario("commit");
+    let retried = run_json(&state, &args);
+    assert_eq!(retried["job"]["status"], "succeeded", "{}", retried["job"]);
+    assert_eq!(retried["job"]["source_sha"], verified["candidate_sha"]);
+    assert_ne!(retried["task"]["candidate_sha"], verified["candidate_sha"]);
+    assert_eq!(
+        retried["task"]["candidate_sha"],
+        retried["job"]["candidate_sha"]
+    );
+    assert_eq!(retried["job"]["checks"], initial["job"]["checks"]);
+    let mut expected = verified.clone();
+    expected["candidate_sha"] = retried["job"]["candidate_sha"].clone();
+    assert_eq!(retried["task"], expected);
+    for completed in [&initial, &failure, &cancelled, &retried] {
+        assert_eq!(job_get(&state, &completed["job"]), completed["job"]);
+    }
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn manual_follow_up_sync_uses_the_bound_pr_base_after_repository_defaults_change() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let state = state_path(&temporary, "state");
+    let source = temporary.path().join("repository");
+    init_repository(&source);
+    let base = head_sha(&source);
+    let remote = temporary.path().join("remote.git");
+    git(
+        &source,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            remote.to_str().expect("remote path"),
+        ],
+    );
+    git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote.to_str().expect("remote path"),
+        ],
+    );
+    git(&source, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git(
+        &source,
+        &["push", "-q", "origin", "HEAD:refs/heads/alternate"],
+    );
+    let alias = format!("url.{}.insteadOf", remote.to_str().expect("remote path"));
+    for url in [
+        "https://github.com/acme/widgets.git",
+        "https://github.com/acme/other.git",
+    ] {
+        git(&source, &["config", "--add", &alias, url]);
+    }
+    let daemon = Daemon::start_with(&state, &fake, MANUAL_DAEMON, &[]);
+    let repository_id = register(&state, &source)["id"]
+        .as_i64()
+        .expect("repository id");
+    configure(
+        &state,
+        repository_id,
+        "test -s implementation.txt && ! grep -q '^<<<<<<<' implementation.txt",
+        60,
+    );
+    configure_delivery(&state, repository_id, "acme", "widgets", "main");
+    let task = admit(&state, repository_id, &base, &["keep the implementation"]);
+    let initial = run_task(&state, &task);
+    let task_id = task["id"].as_i64().expect("task id");
+    let id = task_id.to_string();
+    let published = initial["task"]["candidate_sha"]
+        .as_str()
+        .expect("published SHA")
+        .to_owned();
+    let branch = initial["task"]["branch"]
+        .as_str()
+        .expect("task branch")
+        .to_owned();
+    git(
+        &source,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{published}:refs/heads/{branch}"),
+        ],
+    );
+    let mut connection = store::open(&state).expect("fixture database");
+    let mut pr = PullRequestFact {
+        number: 12,
+        url: "https://example.invalid/pull/12".to_owned(),
+        state: "open".to_owned(),
+        head_sha: published.clone(),
+        head_ref: branch,
+        base_branch: "main".to_owned(),
+        base_sha: base.clone(),
+        mergeable_state: None,
+        merged: false,
+        merge_commit_sha: None,
+    };
+    store::record_published_pull_request(&mut connection, task_id, &published, &pr)
+        .expect("record the existing PR");
+    configure_delivery(&state, repository_id, "acme", "other", "alternate");
+
+    let mut prior = initial;
+    for (file, expected_vm_calls) in [("upstream.txt", 2), ("implementation.txt", 4)] {
+        fs::write(source.join(file), "upstream\n").expect("upstream change");
+        git(&source, &["add", file]);
+        git(
+            &source,
+            &[
+                "-c",
+                "user.name=Upstream Test",
+                "-c",
+                "user.email=upstream@example.invalid",
+                "commit",
+                "-qm",
+                "advance registered target",
+            ],
+        );
+        git(&source, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        let upstream = head_sha(&source);
+        let conflict = file == "implementation.txt";
+        let merge = git_output(
+            &source,
+            &["merge-tree", "--write-tree", &published, &upstream],
+        );
+        assert_eq!(merge.status.code(), Some(i32::from(conflict)));
+        pr.base_sha = upstream.clone();
+        pr.mergeable_state = conflict.then(|| "dirty".to_owned());
+        store::record_pull_request(&mut connection, task_id, &pr).expect("record PR mergeability");
+        if conflict {
+            let verified = task_get(&state, &task);
+            fake.scenario("fail");
+            let failed = run_json(&state, &["task", "run", &id, "--sync"]);
+            assert_eq!(failed["task"], verified);
+            assert_eq!(failed["job"]["status"], "failed");
+            assert_eq!(failed["job"]["sync_base_sha"], upstream);
+            assert!(
+                failed["job"]["failure"]
+                    .as_str()
+                    .expect("failure")
+                    .contains("implementer failed")
+            );
+            assert_eq!(job_get(&state, &failed["job"]), failed["job"]);
+        }
+        fake.scenario("resolve_sync");
+        let before = fake.calls().len();
+        let synced = run_json(&state, &["task", "run", &id, "--sync"]);
+        assert_eq!(synced["job"]["status"], "succeeded", "{}", synced["job"]);
+        assert_eq!(synced["job"]["source_sha"], prior["task"]["candidate_sha"]);
+        assert_eq!(synced["job"]["sync_base_sha"], upstream);
+        assert_eq!(synced["task"]["base_sha"], base);
+        assert_eq!(synced["task"]["pr_number"], 12);
+        assert_eq!(synced["task"]["published_sha"], published);
+        assert_eq!(synced["task"]["delivery"]["base_branch"], "main");
+        assert_eq!(
+            synced["task"]["candidate_sha"],
+            synced["job"]["candidate_sha"]
+        );
+        let checked = synced["task"]["candidate_sha"]
+            .as_str()
+            .expect("candidate SHA");
+        git(
+            &source,
+            &["merge-base", "--is-ancestor", &upstream, checked],
+        );
+        git(&source, &["merge-tree", "--write-tree", checked, &upstream]);
+        git(
+            &source,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                prior["task"]["candidate_sha"]
+                    .as_str()
+                    .expect("prior candidate SHA"),
+                checked,
+            ],
+        );
+        assert_eq!(fake.calls().len() - before, expected_vm_calls);
+        prior = synced;
+    }
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
+fn manual_follow_up_verify_rejects_a_moving_head_and_adopts_on_explicit_retry() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let fixture = prepare_adoption(
+        &temporary,
+        "test -f external.txt",
+        "grep -qx 'independently pushed' external.txt",
+        usine::daemon::DaemonMode::Manual,
+    );
+    let daemon = Daemon::start_with(&fixture.state, &fake, MANUAL_DAEMON, &[]);
+    let id = fixture.task_id.to_string();
+    let verified = run_json(&fixture.state, &["task", "get", &id]);
+    let args = ["task", "run", &id, "--verify", &fixture.external];
+    let rejected = failure(
+        &fixture.state,
+        &["task", "run", &id, "--verify", &fixture.base],
+    );
+    assert!(rejected.contains("observed external head"), "{rejected}");
+    assert!(fake.calls().is_empty());
+
+    fake.scenario("hold_verify");
+    let attempt = usine(&fixture.state, &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("verify external head");
+    wait_for_file(
+        &fake.data.join("verify-hold-started"),
+        Duration::from_secs(10),
+    );
+    assert_eq!(task_get(&fixture.state, &verified), verified);
+    let branch = format!("refs/heads/{}", fixture.branch);
+    git(
+        &fixture.remote_path,
+        &["update-ref", &branch, &fixture.base, &fixture.external],
+    );
+    fs::write(fake.data.join("release"), "").expect("release verifier");
+    let failed = child_json(attempt);
+    assert_eq!(failed["job"]["status"], "failed", "{}", failed["job"]);
+    assert_eq!(failed["job"]["checks"][1]["status"], "passed");
+    assert!(
+        failed["job"]["failure"]
+            .as_str()
+            .expect("failure")
+            .contains("stale")
+    );
+    assert_eq!(failed["task"], verified);
+
+    let stale = failure(&fixture.state, &args);
+    assert!(stale.contains("stale"), "{stale}");
+    assert_eq!(job_get_for_task(&fixture.state, &verified), failed["job"]);
+    git(
+        &fixture.remote_path,
+        &["update-ref", &branch, &fixture.external, &fixture.base],
+    );
+    fake.scenario("commit");
+    let adopted = run_json(&fixture.state, &args);
+    assert_eq!(adopted["job"]["status"], "succeeded", "{}", adopted["job"]);
+    assert_eq!(adopted["job"]["candidate_sha"], fixture.external);
+    assert_eq!(adopted["job"]["checks"][1]["status"], "passed");
+    assert_eq!(adopted["task"]["candidate_sha"], fixture.external);
+    assert_eq!(adopted["task"]["published_sha"], fixture.external);
+    assert_eq!(adopted["task"]["pr_number"], verified["pr_number"]);
+    assert_eq!(adopted["task"]["branch"], verified["branch"]);
+    assert_eq!(
+        fake.calls(),
+        [
+            adoption_calls(&fake, &failed["job"]),
+            adoption_calls(&fake, &adopted["job"])
+        ]
+        .concat()
+    );
+    assert!(daemon.shutdown().success());
 }
 
 #[test]

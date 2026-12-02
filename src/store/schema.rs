@@ -1029,6 +1029,7 @@ mod tests {
             ("code_jobs", "repair_feedback"),
             ("code_jobs", "sync_base_sha"),
             ("code_jobs", "verify_only"),
+            ("code_jobs", "manual_run"),
             ("delivery_jobs", "sync_base_sha"),
             ("pull_requests", "merge_commit_sha"),
             ("pull_requests", "base_sha"),
@@ -1774,6 +1775,7 @@ mod tests {
             .expect("current table shapes");
         old.execute_batch(
             "ALTER TABLE code_jobs DROP COLUMN verify_only;
+             ALTER TABLE code_jobs DROP COLUMN manual_run;
              INSERT INTO repositories (id, common_dir) VALUES (1, '/tmp/legacy-repository');
              INSERT INTO tasks (id, repository_id, base_sha, acceptance, status)
              VALUES (1, 1, '0123456789abcdef0123456789abcdef01234567', '[]', 'checked');
@@ -1801,6 +1803,8 @@ mod tests {
             verify_only, 0,
             "ordinary CodeJobs must never become adoption evidence"
         );
+        let job = crate::store::get_code_job(&connection, 1).expect("retained CodeJob");
+        assert!(job.manual_run.is_none());
     }
 
     #[test]

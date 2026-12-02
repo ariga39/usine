@@ -21,15 +21,46 @@ pub async fn resolve_target(
     label: &str,
     shutdown: &CancellationToken,
 ) -> Result<String> {
+    let destination = format!(
+        "refs/usine/{}/remotes/{repository_id}/target",
+        engine.namespace()
+    );
+    fetch_target(engine, repository_id, label, &destination, shutdown).await
+}
+
+/// Fetch the registered target into the Task's private synchronization ref.
+pub(crate) async fn resolve_sync_target(
+    engine: &Engine,
+    repository_id: i64,
+    task_id: i64,
+) -> Result<String> {
+    let destination = format!("refs/usine/{}/sync/{task_id}/base", engine.namespace());
+    fetch_target(
+        engine,
+        repository_id,
+        "sync base",
+        &destination,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+async fn fetch_target(
+    engine: &Engine,
+    repository_id: i64,
+    label: &str,
+    destination: &str,
+    shutdown: &CancellationToken,
+) -> Result<String> {
     let repository = engine.with(|connection| store::get_repository(connection, repository_id))?;
     let branch = repository.base_branch.clone().ok_or_else(|| {
         Error::invalid(format!(
-            "repository {repository_id} has no base_branch; configure one before omitting {label}"
+            "repository {repository_id} has no base_branch to resolve {label}"
         ))
     })?;
     let remote_url = origin_url(&repository.common_dir).await?.ok_or_else(|| {
         Error::invalid(format!(
-            "repository {repository_id} has no origin remote; supply {label} explicitly"
+            "repository {repository_id} has no origin remote to resolve {label}"
         ))
     })?;
     // The delivery token belongs only to the authorized GitHub destination.
@@ -37,16 +68,12 @@ pub async fn resolve_target(
     let token = authorized_github_origin(&repository, &remote_url)
         .then(github_token)
         .flatten();
-    let destination = format!(
-        "refs/usine/{}/remotes/{repository_id}/target",
-        engine.namespace()
-    );
     let cancel = CancellationToken::new();
     let fetched = git::fetch_branch(
         &repository.common_dir,
         &remote_url,
         &branch,
-        &destination,
+        destination,
         token.as_deref(),
         &cancel,
         shutdown,
@@ -57,7 +84,7 @@ pub async fn resolve_target(
             "{label} could not be resolved because the remote fetch was interrupted"
         )));
     }
-    let sha = git::rev_parse(&repository.common_dir, &destination).await?;
+    let sha = git::rev_parse(&repository.common_dir, destination).await?;
     if !git::is_commit(&repository.common_dir, &sha).await? {
         return Err(Error::invalid(format!(
             "{label} resolved to {sha}, which is not a commit in repository {repository_id}"
