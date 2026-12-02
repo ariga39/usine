@@ -373,26 +373,19 @@ pub enum TaskCommand {
         sha: String,
     },
     /// Publish the task's verified candidate in manual mode.
-    Publish {
-        task_id: i64,
-        /// Require this exact candidate commit.
-        #[arg(long)]
-        sha: Option<String>,
-    },
+    Publish { task_id: i64 },
     /// Refresh a task's pull request, checks, and trusted reviews in manual mode.
     Observe {
         task_id: i64,
-        /// Maximum seconds to wait for actionable delivery evidence.
-        #[arg(long, alias = "wait", default_value_t = 0)]
-        wait_seconds: u64,
+        /// Wait for actionable delivery evidence.
+        #[arg(long)]
+        wait: bool,
+        /// Limit the wait to this many seconds.
+        #[arg(long, requires = "wait", value_name = "SECONDS")]
+        timeout: Option<u64>,
     },
     /// Merge the task's verified candidate after refreshing delivery evidence.
-    Merge {
-        task_id: i64,
-        /// Require this exact candidate commit.
-        #[arg(long)]
-        sha: Option<String>,
-    },
+    Merge { task_id: i64 },
     /// Record a review, failed-check, or external-head decision for one head.
     Decide {
         /// Durable Task identifier.
@@ -902,24 +895,21 @@ async fn execute(cli: &Cli) -> Result<()> {
                     head_sha: sha.clone(),
                 })?),
             ),
-            TaskCommand::Publish { task_id, sha } => (
-                Method::POST,
-                format!("/tasks/{task_id}/publish"),
-                sha.as_ref().map(|sha| json!({ "sha": sha })),
-            ),
+            TaskCommand::Publish { task_id } => {
+                (Method::POST, format!("/tasks/{task_id}/publish"), None)
+            }
             TaskCommand::Observe {
                 task_id,
-                wait_seconds,
+                wait,
+                timeout,
             } => (
                 Method::POST,
                 format!("/tasks/{task_id}/observe"),
-                Some(json!({ "wait_seconds": wait_seconds })),
+                Some(json!({ "wait": wait, "timeout": timeout })),
             ),
-            TaskCommand::Merge { task_id, sha } => (
-                Method::POST,
-                format!("/tasks/{task_id}/merge"),
-                sha.as_ref().map(|sha| json!({ "sha": sha })),
-            ),
+            TaskCommand::Merge { task_id } => {
+                (Method::POST, format!("/tasks/{task_id}/merge"), None)
+            }
             TaskCommand::Decide {
                 task_id,
                 sha,
