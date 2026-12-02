@@ -495,8 +495,15 @@ async fn decide_task(
 async fn run_task(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
+    input: Option<Json<store::ManualRun>>,
 ) -> std::result::Result<Json<RunOutcome>, Error> {
-    let handle = state.coordinator.spawn_run_task(id);
+    let manual_run = input.map(|Json(input)| input);
+    if manual_run.is_some() && state.mode != DaemonMode::Manual {
+        return Err(Error::conflict(
+            "task follow-up runs require a manual daemon",
+        ));
+    }
+    let handle = state.coordinator.spawn_run_task(id, manual_run);
     match handle.await {
         Ok(result) => Ok(Json(result?)),
         Err(error) => Err(Error::internal(format!("code job task failed: {error}"))),

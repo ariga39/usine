@@ -352,10 +352,13 @@ pub enum TaskCommand {
         /// Durable Task identifier.
         task_id: i64,
     },
-    /// Run one CodeJob for an admitted Task and wait for its outcome.
+    /// Run one CodeJob and wait for its outcome.
     Run {
         /// Durable Task identifier.
         task_id: i64,
+        /// Apply feedback to the verified candidate in manual mode.
+        #[arg(long)]
+        feedback: Option<String>,
     },
     /// Record a review, failed-check, or external-head decision for one head.
     Decide {
@@ -841,7 +844,16 @@ async fn execute(cli: &Cli) -> Result<()> {
             TaskCommand::Cancel { task_id } => {
                 (Method::POST, format!("/tasks/{task_id}/cancel"), None)
             }
-            TaskCommand::Run { task_id } => (Method::POST, format!("/tasks/{task_id}/run"), None),
+            TaskCommand::Run { task_id, feedback } => (
+                Method::POST,
+                format!("/tasks/{task_id}/run"),
+                feedback.as_ref().map(|feedback| {
+                    json!({
+                        "kind": "feedback",
+                        "feedback": feedback,
+                    })
+                }),
+            ),
             TaskCommand::Decide {
                 task_id,
                 sha,

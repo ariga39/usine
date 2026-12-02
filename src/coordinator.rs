@@ -222,14 +222,28 @@ impl Coordinator {
     /// Run one Task for `usine task run`, waiting for an active automatic run
     /// or executing it immediately when the reconciler has not claimed it.
     pub async fn run_task(&self, task_id: i64) -> Result<RunOutcome> {
+        self.run_requested_task(task_id, CodeJobRequest::Initial)
+            .await
+    }
+
+    async fn run_requested_task(
+        &self,
+        task_id: i64,
+        request: CodeJobRequest,
+    ) -> Result<RunOutcome> {
         let _manual = ManualRequest::new(self, task_id);
         loop {
             let task = self
                 .engine
                 .with(|connection| store::get_task(connection, task_id))?;
             match task.status {
-                TaskStatus::Admitted => {
+                status if status == TaskStatus::Admitted || request != CodeJobRequest::Initial => {
                     match self.claim(task_id, task.repository_id, RunKind::CodeJob, true) {
+                        Claim::AlreadyActive(_) if request != CodeJobRequest::Initial => {
+                            return Err(Error::conflict(format!(
+                                "task {task_id} already has active work"
+                            )));
+                        }
                         Claim::AlreadyActive(run) => {
                             run.finished.cancelled().await;
                         }
@@ -245,7 +259,7 @@ impl Coordinator {
                                 biased;
                                 _ = run.cancel.cancelled() => None,
                                 _ = self.shutdown.cancelled() => None,
-                                result = self.engine.prepare(task_id) => Some(result),
+                                result = self.engine.prepare_request(task_id, &request) => Some(result),
                             };
                             let result = match prepared {
                                 None => Err(Error::conflict(format!(
@@ -297,7 +311,7 @@ impl Coordinator {
                         "task {task_id} is awaiting a COMMENTED-review decision"
                     )));
                 }
-                TaskStatus::ReviewedPr | TaskStatus::Merged => {
+                TaskStatus::Admitted | TaskStatus::ReviewedPr | TaskStatus::Merged => {
                     return Err(Error::conflict(format!(
                         "task {task_id} is {} and has no runnable CodeJob",
                         task.status.as_str()
@@ -311,10 +325,13 @@ impl Coordinator {
     pub fn spawn_run_task(
         self: &Arc<Self>,
         task_id: i64,
+        manual_run: Option<store::ManualRun>,
     ) -> tokio::task::JoinHandle<Result<RunOutcome>> {
         let coordinator = Arc::clone(self);
-        self.tracker
-            .spawn(async move { coordinator.run_task(task_id).await })
+        self.tracker.spawn(async move {
+            let request = manual_run.map_or(CodeJobRequest::Initial, CodeJobRequest::Manual);
+            coordinator.run_requested_task(task_id, request).await
+        })
     }
 
     /// Stop every active run and wait for its exact VM cleanup to finish.

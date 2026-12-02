@@ -22,7 +22,7 @@ pub const DATABASE_FILE: &str = "usine-v3.sqlite";
 /// Current durable schema version stored in `PRAGMA user_version`.
 ///
 /// Bump this only together with the matching step in the migration ladder.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repositories (
@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS code_jobs (
     repair_feedback  TEXT,
     sync_base_sha    TEXT,
     verify_only      INTEGER NOT NULL DEFAULT 0,
+    manual_run       TEXT,
     created_at_ms  INTEGER NOT NULL,
     finished_at_ms INTEGER
 );
@@ -417,6 +418,10 @@ fn migrate(connection: &Connection, version: i64, path: &Path) -> Result<()> {
         // serialized by their own scopes.
         migrate_to_v10(&transaction, path)?;
         version = 10;
+    }
+    if version < 11 {
+        ensure_column(&transaction, "code_jobs", "manual_run", "TEXT")?;
+        version = 11;
     }
     if version != SCHEMA_VERSION {
         return Err(Error::internal(format!(
