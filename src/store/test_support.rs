@@ -270,10 +270,46 @@ pub(crate) fn local_check_evidence(connection: &rusqlite::Connection, task_id: i
             "INSERT INTO code_jobs \
                      (repository_id, task_id, status, source_sha, candidate_sha, \
                       implementer_vm, verifier_vm, checks, created_at_ms) \
-                 VALUES (?1, ?2, 'succeeded', ?3, ?3, 'implementer', 'verifier', ?4, 1)",
-            rusqlite::params![repository_id, task_id, SHA, checks],
+                 VALUES (?1, ?2, 'succeeded', ?3, ?4, 'implementer', 'verifier', ?5, 1)",
+            rusqlite::params![repository_id, task_id, SHA, CANDIDATE, checks],
         )
         .expect("code job evidence");
+}
+
+pub(crate) fn failed_project_check() -> CheckEvidence {
+    CheckEvidence {
+        id: "project".to_owned(),
+        kind: CheckKind::Project,
+        command: "false".to_owned(),
+        status: CheckStatus::Failed,
+        exit_code: Some(1),
+        output: "project check failed".to_owned(),
+    }
+}
+
+pub(crate) fn fail_manual_follow_up(connection: &mut Connection, task_id: i64) -> CodeJob {
+    let follow_up = start_manual_code_job(
+        connection,
+        task_id,
+        CANDIDATE,
+        &ManualRun::Feedback {
+            feedback: "follow up on the candidate".to_owned(),
+        },
+        None,
+        "test",
+    )
+    .expect("manual follow-up");
+    record_code_job_candidate(connection, follow_up.id, REPAIRED).expect("freeze follow-up");
+    finish_code_job(
+        connection,
+        follow_up.id,
+        CodeJobStatus::Failed,
+        Some(REPAIRED),
+        &[failed_project_check()],
+        Some("verification failed"),
+        false,
+    )
+    .expect("failed follow-up")
 }
 
 pub(crate) fn wake(connection: &mut rusqlite::Connection, task_id: i64, repository_id: i64) {

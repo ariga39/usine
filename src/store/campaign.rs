@@ -128,6 +128,7 @@ pub struct CampaignTask {
     pub delivery_base_branch: Option<String>,
     pub required_checks: Vec<String>,
     pub delivery: Option<CampaignDeliveryEvidence>,
+    /// Local verification of the candidate, or the latest attempt's diagnostics before verification.
     pub checks: Vec<CheckEvidence>,
     pub head_checks: Vec<NotifyHeadCheck>,
 }
@@ -441,6 +442,7 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
         task_delivery,
     ) in rows
     {
+        let task_status = task_status.as_deref().map(TaskStatus::parse).transpose()?;
         // Requirements are bound to the Task when its CodeJob finishes. A
         // later repository-delivery change never rewrites an existing Task.
         let delivery_settings = match task_delivery {
@@ -482,7 +484,23 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
             {
                 delivery = Some(pr);
             }
-            if let Some(job) = latest_code_job_for_task(connection, task_id)? {
+            let claims_verified_candidate = task_candidate_sha.is_some()
+                && matches!(
+                    task_status,
+                    Some(
+                        TaskStatus::Checked
+                            | TaskStatus::AwaitingDecision
+                            | TaskStatus::ReviewedPr
+                            | TaskStatus::Merged
+                    )
+                );
+            let job = match verified_code_job(connection, task_id, task_candidate_sha.as_deref())? {
+                None if !claims_verified_candidate => {
+                    latest_code_job_for_task(connection, task_id)?
+                }
+                verified => verified,
+            };
+            if let Some(job) = job {
                 checks = job.checks;
             }
             let mut statement = connection.prepare(
@@ -533,9 +551,7 @@ fn load_campaign(connection: &Connection, id: i64) -> Result<Campaign> {
             resolves,
             assessment_trigger,
             task_id,
-            task_status: task_status
-                .map(|status| TaskStatus::parse(&status))
-                .transpose()?,
+            task_status,
             task_candidate_sha,
             task_failure,
             delivery_configured,
@@ -2573,6 +2589,31 @@ mod tests {
     }
 
     #[test]
+    fn campaign_evidence_uses_the_retained_candidate_after_a_failed_manual_follow_up() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (_, campaign, task) =
+            settled_local_campaign(&mut connection, "/tmp/usine-campaign-follow-up");
+        local_check_evidence(&connection, task.id);
+        let failed = fail_manual_follow_up(&mut connection, task.id);
+
+        let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        let proposal = &campaign.proposals[0];
+        assert_eq!(proposal.task_candidate_sha.as_deref(), Some(CANDIDATE));
+        assert_eq!(proposal.checks.len(), 1);
+        assert_eq!(proposal.checks[0].id, "acceptance");
+        assert_eq!(proposal.checks[0].status, CheckStatus::Passed);
+        assert!(crate::reconcile::campaign_evidence_satisfied(&campaign));
+
+        let latest = latest_code_job_for_task(&connection, task.id)
+            .expect("latest job")
+            .expect("failed follow-up remains in history");
+        assert_eq!(latest.id, failed.id);
+        assert_eq!(latest.checks, [failed_project_check()]);
+        assert_eq!(latest.failure.as_deref(), Some("verification failed"));
+    }
+
+    #[test]
     fn verified_corrective_work_resolves_only_its_assessed_failed_gap() {
         let temporary = TempDir::new().expect("temp");
         let mut connection = open(temporary.path()).expect("database");
@@ -2594,13 +2635,18 @@ mod tests {
             &mut connection,
             job.id,
             CodeJobStatus::Failed,
-            None,
-            &[],
-            Some("implementer failed"),
+            Some(STALE),
+            &[failed_project_check()],
+            Some("verification failed"),
             false,
         )
         .expect("failed code job");
         let campaign = get_campaign(&connection, campaign.id).expect("campaign");
+        assert_eq!(
+            campaign.proposals[0].task_candidate_sha.as_deref(),
+            Some(STALE)
+        );
+        assert_eq!(campaign.proposals[0].checks, [failed_project_check()]);
         let mut premature = proposal("premature", first.id, Vec::new());
         premature.resolves = Some("root".to_owned());
         assert!(matches!(

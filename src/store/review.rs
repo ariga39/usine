@@ -161,6 +161,7 @@ pub struct NotifyPayload {
     pub acceptance: Vec<String>,
     pub review_state: String,
     pub review: RepairFeedback,
+    /// Local verification of `sha`, or of `published_sha` for an adoption wakeup.
     pub local_checks: Vec<CheckEvidence>,
     pub head_checks: Vec<NotifyHeadCheck>,
     /// Empty for a review wakeup; the exact failed run IDs otherwise.
@@ -1200,7 +1201,7 @@ fn check_failure_notify_payload(
             "the selected check failures on {sha} changed before the wakeup was recorded"
         ))
     })?;
-    let local_checks = bounded_local_checks(connection, snapshot.task.id)?;
+    let local_checks = bounded_local_checks(connection, snapshot.task.id, Some(sha))?;
     let head_checks = snapshot
         .checks_for(sha)
         .map(notify_head_check)
@@ -1245,8 +1246,12 @@ fn check_failure_notify_payload(
     })
 }
 
-fn bounded_local_checks(connection: &Connection, task_id: i64) -> Result<Vec<CheckEvidence>> {
-    let mut local_checks = match latest_code_job_for_task(connection, task_id)? {
+fn bounded_local_checks(
+    connection: &Connection,
+    task_id: i64,
+    verified_sha: Option<&str>,
+) -> Result<Vec<CheckEvidence>> {
+    let mut local_checks = match verified_code_job(connection, task_id, verified_sha)? {
         Some(job) => job.checks,
         None => Vec::new(),
     };
@@ -1273,7 +1278,8 @@ fn notify_payload(
     settings: &DeliverySettings,
     review: RepairFeedback,
 ) -> Result<NotifyPayload> {
-    let local_checks = bounded_local_checks(connection, snapshot.task.id)?;
+    let local_checks =
+        bounded_local_checks(connection, snapshot.task.id, Some(&review.reviewed_sha))?;
     let head_checks = snapshot
         .checks_for(&review.reviewed_sha)
         .map(notify_head_check)
@@ -1309,13 +1315,14 @@ fn head_change_notify_payload(
     settings: &DeliverySettings,
     sha: &str,
 ) -> Result<NotifyPayload> {
-    let local_checks = bounded_local_checks(connection, snapshot.task.id)?;
+    let published_sha = snapshot.task.published_sha.clone();
+    let local_checks =
+        bounded_local_checks(connection, snapshot.task.id, published_sha.as_deref())?;
     let head_checks = snapshot
         .checks_for(sha)
         .map(notify_head_check)
         .take(MAX_NOTIFY_LOCAL_CHECKS)
         .collect();
-    let published_sha = snapshot.task.published_sha.clone();
     let review = RepairFeedback {
         review_id: 0,
         reviewed_sha: sha.to_owned(),
@@ -2104,6 +2111,7 @@ mod tests {
         let mut connection = open(temporary.path()).expect("database");
         let (task_id, repository_id) = commented_ready(&mut connection);
         local_check_evidence(&connection, task_id);
+        fail_manual_follow_up(&mut connection, task_id);
 
         let job = start_notify_job(&mut connection, repository_id, task_id, CANDIDATE, 5)
             .expect("notify")
@@ -2114,6 +2122,7 @@ mod tests {
         assert_eq!(job.payload.head_sha.as_deref(), Some(CANDIDATE));
         assert_eq!(job.payload.local_checks.len(), 1);
         assert_eq!(job.payload.local_checks[0].id, "acceptance");
+        assert_eq!(job.payload.local_checks[0].status, CheckStatus::Passed);
         assert_eq!(
             get_task(&connection, task_id).expect("task").status,
             TaskStatus::AwaitingDecision
@@ -2234,6 +2243,7 @@ mod tests {
         let mut connection = open(temporary.path()).expect("database");
         let (task_id, repository_id) = check_failure_ready(&mut connection);
         local_check_evidence(&connection, task_id);
+        fail_manual_follow_up(&mut connection, task_id);
 
         let job = start_check_failure_notify_job(
             &mut connection,
@@ -2250,6 +2260,8 @@ mod tests {
         assert_eq!(job.payload.failed_checks.len(), 1);
         assert_eq!(job.payload.failed_checks[0].run_id, 10);
         assert_eq!(job.payload.review_state, "CHECKS_FAILED");
+        assert_eq!(job.payload.local_checks.len(), 1);
+        assert_eq!(job.payload.local_checks[0].id, "acceptance");
         assert_eq!(
             get_task(&connection, task_id).expect("task").status,
             TaskStatus::AwaitingDecision
@@ -2823,6 +2835,29 @@ mod tests {
         let temporary = TempDir::new().expect("temp");
         let mut connection = open(temporary.path()).expect("database");
         let (task_id, repository_id) = adoption_ready(&mut connection);
+        local_check_evidence(&connection, task_id);
+        let follow_up = start_manual_code_job(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            &ManualRun::Feedback {
+                feedback: "prepare the next candidate".to_owned(),
+            },
+            None,
+            "test",
+        )
+        .expect("follow-up");
+        let follow_up = finish_code_job(
+            &mut connection,
+            follow_up.id,
+            CodeJobStatus::Succeeded,
+            Some(REPAIRED),
+            &[],
+            None,
+            false,
+        )
+        .expect("verified unpublished candidate");
+        assert_eq!(follow_up.status, CodeJobStatus::Succeeded);
 
         let job = start_head_change_notify_job(&mut connection, repository_id, task_id, STALE)
             .expect("notify")
@@ -2834,6 +2869,8 @@ mod tests {
         assert_eq!(job.payload.review_state, "HEAD_CHANGED");
         assert_eq!(job.payload.published_sha.as_deref(), Some(CANDIDATE));
         assert_eq!(job.payload.head_sha.as_deref(), Some(STALE));
+        assert_eq!(job.payload.local_checks.len(), 1);
+        assert_eq!(job.payload.local_checks[0].id, "acceptance");
         assert_eq!(
             get_task(&connection, task_id).expect("task").status,
             TaskStatus::AwaitingDecision
