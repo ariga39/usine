@@ -41,7 +41,14 @@ pub enum MergeOutcome {
 
 enum RefreshPurpose {
     DeliveryGate,
+    ManualMerge,
     Observation,
+}
+
+struct RefreshedDelivery {
+    pull: PullRequestObservation,
+    reviews: Vec<ReviewFact>,
+    checks: Vec<CheckFact>,
 }
 
 #[derive(Debug, Serialize)]
@@ -357,15 +364,15 @@ impl DeliveryRuntime {
             task_id,
             expected_sha: expected_sha.to_owned(),
         };
-        let (pull, reviews, checks) = self
+        let refreshed = self
             .refresh(&task, &settings, RefreshPurpose::DeliveryGate)
             .await?;
-        self.require_refreshed_decision(&task, &settings, &pull, &reviews, &checks, &expected)?;
+        self.require_refreshed_decision(&task, &settings, &refreshed, &expected, false)?;
         let branch = task
             .branch
             .as_deref()
             .ok_or_else(|| Error::internal(format!("task {task_id} has no stable branch")))?;
-        verify_open_pull(&pull, expected_sha, &settings.base_branch, branch)?;
+        verify_open_pull(&refreshed.pull, expected_sha, &settings.base_branch, branch)?;
         if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
             return Err(interrupted_error(control));
         }
@@ -383,10 +390,11 @@ impl DeliveryRuntime {
     ) -> Result<()> {
         let (task, _common_dir, settings) = self.delivery_context(task_id, expected_sha)?;
         let expected = Decision::ConfirmMerged { task_id };
-        let (pull, reviews, checks) = self
+        let refreshed = self
             .refresh(&task, &settings, RefreshPurpose::DeliveryGate)
             .await?;
-        self.require_refreshed_decision(&task, &settings, &pull, &reviews, &checks, &expected)?;
+        self.require_refreshed_decision(&task, &settings, &refreshed, &expected, false)?;
+        let pull = refreshed.pull;
         let branch = task
             .branch
             .as_deref()
@@ -417,16 +425,51 @@ impl DeliveryRuntime {
         pr_number: i64,
         control: &RunControl,
     ) -> Result<MergeOutcome> {
+        self.merge_with_refresh(
+            task_id,
+            expected_sha,
+            pr_number,
+            control,
+            RefreshPurpose::DeliveryGate,
+        )
+        .await
+    }
+
+    pub(crate) async fn merge_manual(
+        &self,
+        task_id: i64,
+        expected_sha: &str,
+        pr_number: i64,
+        control: &RunControl,
+    ) -> Result<MergeOutcome> {
+        self.merge_with_refresh(
+            task_id,
+            expected_sha,
+            pr_number,
+            control,
+            RefreshPurpose::ManualMerge,
+        )
+        .await
+    }
+
+    async fn merge_with_refresh(
+        &self,
+        task_id: i64,
+        expected_sha: &str,
+        pr_number: i64,
+        control: &RunControl,
+        purpose: RefreshPurpose,
+    ) -> Result<MergeOutcome> {
         let (task, _common_dir, settings) = self.delivery_context(task_id, expected_sha)?;
         let expected = Decision::StartMergeJob {
             task_id,
             expected_sha: expected_sha.to_owned(),
             pr_number,
         };
-        let (pull, reviews, checks) = self
-            .refresh(&task, &settings, RefreshPurpose::DeliveryGate)
-            .await?;
-        self.require_refreshed_decision(&task, &settings, &pull, &reviews, &checks, &expected)?;
+        let manual_merge = matches!(purpose, RefreshPurpose::ManualMerge);
+        let refreshed = self.refresh(&task, &settings, purpose).await?;
+        self.require_refreshed_decision(&task, &settings, &refreshed, &expected, manual_merge)?;
+        let pull = refreshed.pull;
         let branch = task
             .branch
             .as_deref()
@@ -639,7 +682,7 @@ impl DeliveryRuntime {
         task: &Task,
         settings: &DeliverySettings,
         purpose: RefreshPurpose,
-    ) -> Result<(PullRequestObservation, Vec<ReviewFact>, Vec<CheckFact>)> {
+    ) -> Result<RefreshedDelivery> {
         let client = self.client()?;
         let number = task
             .pr_number
@@ -648,7 +691,7 @@ impl DeliveryRuntime {
             RefreshPurpose::DeliveryGate => {
                 Error::busy(format!("cannot refresh task {} {fact}: {error}", task.id))
             }
-            RefreshPurpose::Observation => error,
+            RefreshPurpose::ManualMerge | RefreshPurpose::Observation => error,
         };
         let pull = client
             .get_pull_request(&settings.owner, &settings.name, number)
@@ -697,18 +740,26 @@ impl DeliveryRuntime {
                 task.id
             )));
         }
-        Ok((pull, reviews, checks))
+        Ok(RefreshedDelivery {
+            pull,
+            reviews,
+            checks,
+        })
     }
 
     fn require_refreshed_decision(
         &self,
         task: &Task,
         settings: &DeliverySettings,
-        pull: &PullRequestObservation,
-        reviews: &[ReviewFact],
-        checks: &[CheckFact],
+        refreshed: &RefreshedDelivery,
         expected: &Decision,
+        manual_merge: bool,
     ) -> Result<()> {
+        let RefreshedDelivery {
+            pull,
+            reviews,
+            checks,
+        } = refreshed;
         let (decisions, notifications) = self
             .engine
             .with(|connection| store::delivery_control_facts(connection, task.id))?;
@@ -738,7 +789,14 @@ impl DeliveryRuntime {
                 .with(|connection| store::fail_delivery_task(connection, task.id, &failure))?;
             return Err(Error::conflict(failure));
         }
-        if matches!(decision, Decision::StartSyncCodeJob { .. }) {
+        if let Decision::StartSyncCodeJob { base_sha, .. } = decision {
+            if manual_merge {
+                let state = pull.mergeable_state.as_deref().unwrap_or("unknown");
+                return Err(Error::conflict(format!(
+                    "pull request #{} requires synchronization with base {base_sha} before merge (mergeability {state})",
+                    pull.number
+                )));
+            }
             return Err(Error::busy(format!(
                 "task {} candidate requires synchronization before merge",
                 task.id
@@ -1003,7 +1061,7 @@ impl DeliveryRuntime {
         if !task.delivery_pending || task.status.is_terminal() {
             return Ok(());
         }
-        let (pull, _, _) = self
+        let RefreshedDelivery { pull, .. } = self
             .refresh(task, settings, RefreshPurpose::Observation)
             .await?;
         if pull.merged || pull.state == "closed" {
@@ -3700,12 +3758,24 @@ exit 0
             let mut pulls = fixture.remote.lock().unwrap();
             pulls[0]["head"]["sha"] = json!(fixture.candidate);
             pulls[0]["base"]["sha"] = json!(base_sha);
-            pulls[0]["mergeable_state"] = json!("behind");
+            pulls[0]["mergeable_state"] = json!("dirty");
         }
+        let (status, dirty) = post("merge", json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{dirty}");
+        assert_eq!(dirty["error"]["code"], "conflict");
+        assert_eq!(
+            dirty["error"]["message"],
+            format!(
+                "pull request #1 requires synchronization with base {base_sha} before merge (mergeability dirty)"
+            )
+        );
+        assert!(fixture.merges.lock().unwrap().is_empty());
+        fixture.remote.lock().unwrap()[0]["mergeable_state"] = json!("behind");
 
         fixture.merge_not_mergeable.store(true, Ordering::SeqCst);
         let (status, rejected) = post("merge", json!({})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+        assert_eq!(rejected["error"]["code"], "conflict");
         assert!(
             rejected["error"]["message"]
                 .as_str()
