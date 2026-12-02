@@ -136,7 +136,7 @@ impl DeliveryRuntime {
         let (task, common_dir, settings) = self.delivery_context(task_id, expected_sha)?;
         let verified = self
             .engine
-            .with(|connection| store::verified_code_job(connection, &task))?
+            .with(|connection| store::verified_code_job(connection, task_id, Some(expected_sha)))?
             .ok_or_else(|| Error::conflict(format!("task {task_id} has no verified candidate")))?;
         let job = self.engine.with(|connection| {
             store::start_delivery_job(

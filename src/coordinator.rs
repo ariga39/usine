@@ -308,9 +308,9 @@ impl Coordinator {
                     )));
                 }
                 TaskStatus::Checked => {
-                    let job = self
-                        .engine
-                        .with(|connection| store::verified_code_job(connection, &task))?;
+                    let job = self.engine.with(|connection| {
+                        store::verified_code_job(connection, task_id, task.candidate_sha.as_deref())
+                    })?;
                     return match job {
                         Some(job) => Ok(RunOutcome { task, job }),
                         _ => Err(Error::conflict(format!(

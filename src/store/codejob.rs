@@ -479,11 +479,15 @@ fn verified_job_id(connection: &Connection, task_id: i64, sha: &str) -> Result<O
         .optional()?)
 }
 
-pub(crate) fn verified_code_job(connection: &Connection, task: &Task) -> Result<Option<CodeJob>> {
-    let Some(candidate) = task.candidate_sha.as_deref() else {
+pub(crate) fn verified_code_job(
+    connection: &Connection,
+    task_id: i64,
+    candidate_sha: Option<&str>,
+) -> Result<Option<CodeJob>> {
+    let Some(candidate_sha) = candidate_sha else {
         return Ok(None);
     };
-    verified_job_id(connection, task.id, candidate)?
+    verified_job_id(connection, task_id, candidate_sha)?
         .map(|id| get_code_job(connection, id))
         .transpose()
 }
@@ -1402,7 +1406,7 @@ mod tests {
             }
         );
         assert_eq!(
-            verified_code_job(&connection, &task)
+            verified_code_job(&connection, task.id, task.candidate_sha.as_deref())
                 .expect("verified job")
                 .expect("evidence")
                 .id,
