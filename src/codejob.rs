@@ -278,14 +278,53 @@ impl Engine {
                     .await
             }
             CodeJobRequest::Manual(manual_run) => {
-                let ManualRun::Feedback { feedback } = manual_run;
-                if feedback.trim().is_empty() {
-                    return Err(Error::invalid("feedback must contain instructions"));
-                }
-                let source_sha =
+                let candidate =
                     self.with(|connection| store::manual_run_source(connection, &task))?;
+                let mut sync = None;
+                let mut verify_only = false;
+                let source_sha = match manual_run {
+                    ManualRun::Feedback { feedback } => {
+                        if feedback.trim().is_empty() {
+                            return Err(Error::invalid("feedback must contain instructions"));
+                        }
+                        if feedback.len() > store::MAX_REPAIR_FEEDBACK_LENGTH {
+                            return Err(Error::invalid(format!(
+                                "feedback must be at most {} bytes",
+                                store::MAX_REPAIR_FEEDBACK_LENGTH
+                            )));
+                        }
+                        candidate
+                    }
+                    ManualRun::Sync => {
+                        let latest_sha = match &task.delivery {
+                            Some(settings) => self.fetch_latest_base(&task, settings, None).await?,
+                            None => {
+                                crate::remote::resolve_sync_target(
+                                    self,
+                                    task.repository_id,
+                                    task.id,
+                                )
+                                .await?
+                            }
+                        };
+                        sync = Some(SyncSeed {
+                            base_sha: latest_sha.clone(),
+                            latest_sha,
+                        });
+                        candidate
+                    }
+                    ManualRun::Verify { head_sha } => {
+                        self.with(|connection| {
+                            store::require_manual_head(connection, &task, head_sha)
+                        })?;
+                        self.fetch_pull_request_head(&task, head_sha, &RunControl::detached())
+                            .await?;
+                        verify_only = true;
+                        head_sha.clone()
+                    }
+                };
                 let mut prepared = self
-                    .prepare_for(task, source_sha, None, None, None, false)
+                    .prepare_for(task, source_sha, None, None, sync, verify_only)
                     .await?;
                 prepared.manual_run = Some(manual_run.clone());
                 Ok(prepared)
@@ -389,7 +428,9 @@ impl Engine {
                         "task {task_id} has no bound GitHub delivery settings"
                     ))
                 })?;
-                let latest_sha = self.fetch_latest_base(&task, &settings, base_sha).await?;
+                let latest_sha = self
+                    .fetch_latest_base(&task, &settings, Some(base_sha))
+                    .await?;
                 self.prepare_for(
                     task,
                     candidate_sha.clone(),
@@ -421,12 +462,7 @@ impl Engine {
                         "task {task_id} already verified external head {head_sha}"
                     )));
                 }
-                let settings = task.delivery.clone().ok_or_else(|| {
-                    Error::invalid(format!(
-                        "task {task_id} has no bound GitHub delivery settings"
-                    ))
-                })?;
-                self.fetch_pull_request_head(&task, &settings, head_sha)
+                self.fetch_pull_request_head(&task, head_sha, &RunControl::detached())
                     .await?;
                 self.prepare_for(task, head_sha.clone(), None, None, None, true)
                     .await
@@ -439,8 +475,8 @@ impl Engine {
     async fn fetch_pull_request_head(
         &self,
         task: &Task,
-        settings: &crate::store::DeliverySettings,
         observed_head: &str,
+        control: &RunControl,
     ) -> Result<()> {
         if observed_head.len() != 40
             || !observed_head
@@ -457,17 +493,22 @@ impl Engine {
             .ok_or_else(|| Error::invalid(format!("task {} has no stable branch", task.id)))?;
         let repository =
             self.with(|connection| store::get_repository(connection, task.repository_id))?;
+        let settings = task.delivery.as_ref().ok_or_else(|| {
+            Error::invalid(format!(
+                "task {} has no bound GitHub delivery settings",
+                task.id
+            ))
+        })?;
         let remote_url = crate::delivery::github_remote_url(settings);
         let destination = format!("refs/usine/{}/adopt/{}/head", self.namespace, task.id);
-        let cancel = CancellationToken::new();
         let fetched = git::fetch_branch(
             &repository.common_dir,
             &remote_url,
             branch,
             &destination,
             crate::delivery::github_token().as_deref(),
-            &cancel,
-            &cancel,
+            &control.cancel,
+            &control.shutdown,
         )
         .await?
         .is_some();
@@ -492,13 +533,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Fetch the registered base branch and require the observed base to be
-    /// part of the fetched history.
+    /// Fetch the bound delivery base and check any observed base against its history.
     async fn fetch_latest_base(
         &self,
         task: &Task,
         settings: &crate::store::DeliverySettings,
-        observed_base_sha: &str,
+        observed_base_sha: Option<&str>,
     ) -> Result<String> {
         let repository =
             self.with(|connection| store::get_repository(connection, task.repository_id))?;
@@ -529,6 +569,9 @@ impl Engine {
                 settings.base_branch
             )));
         }
+        let Some(observed_base_sha) = observed_base_sha else {
+            return Ok(latest);
+        };
         if !git::is_ancestor(
             &repository.common_dir,
             observed_base_sha,
@@ -567,7 +610,9 @@ impl Engine {
                     repository.id
                 ))
             })?;
-        require_commit_author(&repository)?;
+        if !verify_only {
+            require_commit_author(&repository)?;
+        }
         if source_sha.is_empty() {
             return Err(Error::invalid(format!("task {task_id} has no source_sha")));
         }
@@ -610,12 +655,18 @@ impl Engine {
         }
         let task_id = prepared.task.id;
         let job = if let Some(manual_run) = &prepared.manual_run {
+            let expected_candidate = prepared.task.candidate_sha.as_deref().ok_or_else(|| {
+                Error::internal(format!(
+                    "task {task_id} follow-up has no verified candidate"
+                ))
+            })?;
             self.with(|connection| {
                 store::start_manual_code_job(
                     connection,
                     task_id,
-                    &prepared.source_sha,
+                    expected_candidate,
                     manual_run,
+                    prepared.sync.as_ref().map(|sync| sync.latest_sha.as_str()),
                     &self.namespace,
                 )
             })?
@@ -717,11 +768,28 @@ impl Engine {
                 }
             }
         };
-        let completion = match self.execute_job(&prepared, &job, control).await {
+        let mut completion = match self.execute_job(&prepared, &job, control).await {
             Ok(completion) => completion,
             Err(error) => Completion::failed(format!("code job could not finish: {error}")),
         };
+        if let (CodeJobStatus::Succeeded, Some(ManualRun::Verify { head_sha })) =
+            (completion.status, &prepared.manual_run)
+        {
+            if let Err(error) = self
+                .fetch_pull_request_head(&prepared.task, head_sha, control)
+                .await
+            {
+                completion.status = CodeJobStatus::Failed;
+                completion.failure = Some(truncate(
+                    format!("cannot confirm the external head after verification: {error}"),
+                    MAX_FAILURE_LENGTH,
+                ));
+            }
+        }
         let job = self.with(|connection| {
+            if let (Some(_), Some(status)) = (&prepared.manual_run, interrupted_status(control)) {
+                completion.status = status;
+            }
             store::finish_code_job(
                 connection,
                 job.id,
@@ -1002,6 +1070,16 @@ impl Engine {
             Some(contained) => contained,
             None => return Ok(SyncMerge::Interrupted(stopped_status(control)?)),
         };
+        if already_contained && prepared.manual_run.is_some() {
+            let candidate = prepared.source_sha.clone();
+            git::set_ref(
+                &repository.common_dir,
+                &git::candidate_ref(&self.namespace, job.id),
+                &candidate,
+            )
+            .await?;
+            return Ok(SyncMerge::Clean(candidate));
+        }
         if already_contained {
             return Err(Error::conflict(format!(
                 "candidate {} already contains base {}{}",

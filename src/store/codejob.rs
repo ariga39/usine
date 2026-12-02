@@ -79,6 +79,8 @@ impl CheckEvidence {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManualRun {
     Feedback { feedback: String },
+    Sync,
+    Verify { head_sha: String },
 }
 
 /// One single-shot `CodeJob` attempt.
@@ -99,6 +101,7 @@ pub struct CodeJob {
     pub repair_feedback: Option<RepairFeedback>,
     /// The exact base commit whose synchronization this CodeJob repairs.
     pub sync_base_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub manual_run: Option<ManualRun>,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
@@ -437,11 +440,7 @@ pub fn start_adopt_code_job(
 
 /// Return the candidate supported by a successful job on this Task.
 pub(crate) fn manual_run_source(connection: &Connection, task: &Task) -> Result<String> {
-    if !matches!(
-        task.status,
-        TaskStatus::Checked | TaskStatus::AwaitingDecision
-    ) || task_in_abandoned_campaign(connection, task.id)?
-    {
+    if !manual_task_can_continue(connection, task)? {
         return Err(Error::conflict(format!(
             "task {} is {} and cannot run a follow-up",
             task.id,
@@ -452,13 +451,7 @@ pub(crate) fn manual_run_source(connection: &Connection, task: &Task) -> Result<
         .candidate_sha
         .as_deref()
         .ok_or_else(|| Error::conflict(format!("task {} has no verified candidate", task.id)))?;
-    let verified = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM code_jobs \
-         WHERE task_id = ?1 AND candidate_sha = ?2 AND status = ?3)",
-        params![task.id, candidate, SUCCEEDED],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !verified {
+    if verified_job_id(connection, task.id, candidate)?.is_none() {
         return Err(Error::conflict(format!(
             "task {} has no verified candidate",
             task.id
@@ -467,11 +460,74 @@ pub(crate) fn manual_run_source(connection: &Connection, task: &Task) -> Result<
     Ok(candidate.to_owned())
 }
 
+fn manual_task_can_continue(connection: &Connection, task: &Task) -> Result<bool> {
+    Ok(matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) && !task_in_abandoned_campaign(connection, task.id)?
+        && !delivery_merge_dispatched(connection, task.id)?)
+}
+
+fn verified_job_id(connection: &Connection, task_id: i64, sha: &str) -> Result<Option<i64>> {
+    Ok(connection
+        .query_row(
+            "SELECT id FROM code_jobs WHERE task_id = ?1 AND candidate_sha = ?2 AND status = ?3
+         ORDER BY id DESC LIMIT 1",
+            params![task_id, sha, SUCCEEDED],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn verified_code_job(connection: &Connection, task: &Task) -> Result<Option<CodeJob>> {
+    let Some(candidate) = task.candidate_sha.as_deref() else {
+        return Ok(None);
+    };
+    verified_job_id(connection, task.id, candidate)?
+        .map(|id| get_code_job(connection, id))
+        .transpose()
+}
+
+fn manual_head_is_current(connection: &Connection, task: &Task, head_sha: &str) -> Result<bool> {
+    let (Some(settings), Some(branch), Some(pr_number)) =
+        (&task.delivery, &task.branch, task.pr_number)
+    else {
+        return Ok(false);
+    };
+    if task.candidate_sha.as_deref() == Some(head_sha)
+        || task.published_sha.as_deref() == Some(head_sha)
+    {
+        return Ok(false);
+    }
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pull_requests
+         WHERE task_id = ?1 AND number = ?2 AND state = 'open' AND merged = 0
+           AND head_sha = ?3 AND head_ref = ?4 AND base_branch = ?5)",
+        params![task.id, pr_number, head_sha, branch, settings.base_branch],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn require_manual_head(
+    connection: &Connection,
+    task: &Task,
+    head_sha: &str,
+) -> Result<()> {
+    if !manual_head_is_current(connection, task, head_sha)? {
+        return Err(Error::conflict(format!(
+            "{head_sha} is no longer the observed external head of task {}'s open pull request",
+            task.id
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn start_manual_code_job(
     connection: &mut Connection,
     task_id: i64,
     expected_candidate: &str,
     manual_run: &ManualRun,
+    sync_base_sha: Option<&str>,
     vm_namespace: &str,
 ) -> Result<CodeJob> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -482,15 +538,21 @@ pub(crate) fn start_manual_code_job(
             "task {task_id} candidate moved from {expected_candidate} to {source}"
         )));
     }
+    let adoption = if let ManualRun::Verify { head_sha } = manual_run {
+        require_manual_head(&transaction, &task, head_sha)?;
+        Some(head_sha.as_str())
+    } else {
+        None
+    };
     let job = insert_code_job(
         &transaction,
         task.repository_id,
         task_id,
-        &source,
+        adoption.unwrap_or(&source),
         vm_namespace,
         None,
-        None,
-        false,
+        sync_base_sha,
+        adoption.is_some(),
         Some(manual_run),
     )?;
     transaction.commit()?;
@@ -535,7 +597,7 @@ fn insert_code_job(
         return Err(map_code_job_error(
             error,
             repository_id,
-            repair.is_some() || sync_base_sha.is_some(),
+            repair.is_some() || (sync_base_sha.is_some() && manual_run.is_none()),
         ));
     }
     let job_id = connection.last_insert_rowid();
@@ -627,11 +689,46 @@ pub fn finish_code_job(
     }
     let task = get_task(&transaction, job.task_id)?;
     let cancelled = task.status == TaskStatus::Cancelled;
-    let status = if cancelled && status != CodeJobStatus::Interrupted {
+    let mut status = if cancelled && status != CodeJobStatus::Interrupted {
         CodeJobStatus::Cancelled
     } else {
         status
     };
+    let mut failure = failure;
+    let manual_failure;
+    if let (CodeJobStatus::Succeeded, Some(run)) = (status, &job.manual_run) {
+        manual_failure = match run {
+            _ if !manual_task_can_continue(&transaction, &task)? => Some(format!(
+                "task {} can no longer accept a follow-up candidate",
+                task.id
+            )),
+            ManualRun::Verify { head_sha }
+                if candidate_sha != Some(head_sha)
+                    || !manual_head_is_current(&transaction, &task, head_sha)? =>
+            {
+                Some(format!(
+                    "the verified result no longer matches the observed external head {head_sha} for task {}",
+                    task.id
+                ))
+            }
+            ManualRun::Feedback { .. } | ManualRun::Sync
+                if task.candidate_sha.as_deref() != Some(job.source_sha.as_str()) =>
+            {
+                Some(format!(
+                    "task {} candidate moved from {} during the follow-up",
+                    task.id, job.source_sha
+                ))
+            }
+            _ if candidate_sha.is_none() => {
+                Some(format!("code job {job_id} has no verified candidate"))
+            }
+            _ => None,
+        };
+        if let Some(reason) = manual_failure.as_deref() {
+            status = CodeJobStatus::Failed;
+            failure = Some(reason);
+        }
+    }
     transaction.execute(
         "UPDATE code_jobs SET status = ?1, candidate_sha = COALESCE(?2, candidate_sha), \
              checks = ?3, failure = ?4, cleanup_pending = ?5, finished_at_ms = ?6 \
@@ -647,11 +744,14 @@ pub fn finish_code_job(
         ],
     )?;
 
-    if job.manual_run.is_some() {
+    if let Some(manual_run) = &job.manual_run {
         if status == CodeJobStatus::Succeeded {
+            let published_sha =
+                matches!(manual_run, ManualRun::Verify { .. }).then_some(&job.source_sha);
             transaction.execute(
-                "UPDATE tasks SET status = ?1, candidate_sha = ?2, failure = NULL WHERE id = ?3",
-                params![CHECKED, candidate_sha, job.task_id],
+                "UPDATE tasks SET status = ?1, candidate_sha = ?2,
+                     published_sha = COALESCE(?3, published_sha), failure = NULL WHERE id = ?4",
+                params![CHECKED, candidate_sha, published_sha, job.task_id],
             )?;
         }
         let job = get_code_job(&transaction, job_id)?;
@@ -873,14 +973,14 @@ pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<
     transaction.execute(
         "UPDATE tasks SET candidate_sha = (\
              SELECT c.source_sha FROM code_jobs c \
-             WHERE c.task_id = tasks.id AND c.sync_base_sha IS NOT NULL \
+             WHERE c.task_id = tasks.id AND c.sync_base_sha IS NOT NULL AND c.manual_run IS NULL \
                AND c.id = (SELECT MAX(latest.id) FROM code_jobs latest \
                            WHERE latest.task_id = tasks.id) \
                AND c.status = ?1 AND c.candidate_sha = tasks.candidate_sha\
          ) \
          WHERE status IN (?2, ?3) AND candidate_sha IS NOT NULL AND EXISTS (\
              SELECT 1 FROM code_jobs c \
-             WHERE c.task_id = tasks.id AND c.sync_base_sha IS NOT NULL \
+             WHERE c.task_id = tasks.id AND c.sync_base_sha IS NOT NULL AND c.manual_run IS NULL \
                AND c.id = (SELECT MAX(latest.id) FROM code_jobs latest \
                            WHERE latest.task_id = tasks.id) \
                AND c.status = ?1 AND c.candidate_sha = tasks.candidate_sha)",
@@ -1104,7 +1204,7 @@ mod tests {
         };
 
         let follow_up =
-            start_manual_code_job(&mut connection, task.id, CANDIDATE, &feedback, "test")
+            start_manual_code_job(&mut connection, task.id, CANDIDATE, &feedback, None, "test")
                 .expect("feedback job");
         record_code_job_candidate(&mut connection, follow_up.id, REPAIRED).expect("freeze");
         assert_eq!(
@@ -1133,8 +1233,9 @@ mod tests {
             checked
         );
 
-        let retry = start_manual_code_job(&mut connection, task.id, CANDIDATE, &feedback, "test")
-            .expect("retry feedback");
+        let retry =
+            start_manual_code_job(&mut connection, task.id, CANDIDATE, &feedback, None, "test")
+                .expect("retry feedback");
         finish_code_job(
             &mut connection,
             retry.id,
@@ -1164,7 +1265,148 @@ mod tests {
             ]
         );
         assert!(
-            start_manual_code_job(&mut connection, task.id, CANDIDATE, &feedback, "test").is_err()
+            start_manual_code_job(&mut connection, task.id, CANDIDATE, &feedback, None, "test")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn manual_adoption_requires_an_open_exact_head_and_can_retry_after_failure() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, repository_id) = repair_ready(&mut connection);
+        let initial = super::insert_code_job(
+            &connection,
+            repository_id,
+            task_id,
+            SHA,
+            "test",
+            None,
+            None,
+            false,
+            None,
+        )
+        .expect("initial job");
+        finish_code_job(
+            &mut connection,
+            initial.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("initial verification");
+        let verified = get_task(&connection, task_id).expect("verified task");
+        let mut pr = load_delivery_task(&connection, verified.clone())
+            .expect("snapshot")
+            .pr
+            .expect("pull request");
+        pr.head_sha = REPAIRED.to_owned();
+        pr.state = "closed".to_owned();
+        record_pull_request(&mut connection, task_id, &pr).expect("closed PR");
+        let wrong = ManualRun::Verify {
+            head_sha: STALE.to_owned(),
+        };
+        let verify = ManualRun::Verify {
+            head_sha: REPAIRED.to_owned(),
+        };
+        assert!(
+            start_manual_code_job(&mut connection, task_id, CANDIDATE, &verify, None, "test")
+                .is_err()
+        );
+
+        pr.state = "open".to_owned();
+        record_pull_request(&mut connection, task_id, &pr).expect("open PR");
+        assert!(
+            start_manual_code_job(&mut connection, task_id, CANDIDATE, &wrong, None, "test")
+                .is_err()
+        );
+
+        let failed =
+            start_manual_code_job(&mut connection, task_id, CANDIDATE, &verify, None, "test")
+                .expect("explicit verification");
+        let check = CheckEvidence {
+            id: "frozen".to_owned(),
+            kind: CheckKind::Acceptance,
+            command: "test -f result".to_owned(),
+            status: CheckStatus::Failed,
+            exit_code: Some(1),
+            output: "missing result".to_owned(),
+        };
+        let failed = finish_code_job(
+            &mut connection,
+            failed.id,
+            CodeJobStatus::Failed,
+            Some(REPAIRED),
+            std::slice::from_ref(&check),
+            Some("acceptance check frozen failed"),
+            false,
+        )
+        .expect("failed verification");
+        assert_eq!(failed.checks, std::slice::from_ref(&check));
+        assert_eq!(
+            get_task(&connection, task_id).expect("task after failed verification"),
+            verified
+        );
+
+        let passed = CheckEvidence {
+            status: CheckStatus::Passed,
+            exit_code: Some(0),
+            ..check
+        };
+        let stale =
+            start_manual_code_job(&mut connection, task_id, CANDIDATE, &verify, None, "test")
+                .expect("retry before head moves");
+        pr.head_sha = STALE.to_owned();
+        record_pull_request(&mut connection, task_id, &pr).expect("new observation");
+        let stale = finish_code_job(
+            &mut connection,
+            stale.id,
+            CodeJobStatus::Succeeded,
+            Some(REPAIRED),
+            std::slice::from_ref(&passed),
+            None,
+            false,
+        )
+        .expect("stale verification");
+        assert_eq!(stale.status, CodeJobStatus::Failed);
+        assert_eq!(stale.checks, std::slice::from_ref(&passed));
+        assert_eq!(
+            get_task(&connection, task_id).expect("task after stale verification"),
+            verified
+        );
+
+        let adopted =
+            start_manual_code_job(&mut connection, task_id, CANDIDATE, &wrong, None, "test")
+                .expect("verify new head");
+        let adopted = finish_code_job(
+            &mut connection,
+            adopted.id,
+            CodeJobStatus::Succeeded,
+            Some(STALE),
+            std::slice::from_ref(&passed),
+            None,
+            false,
+        )
+        .expect("adopt new head");
+        assert_eq!(adopted.status, CodeJobStatus::Succeeded);
+        assert_eq!(adopted.checks, [passed]);
+        let task = get_task(&connection, task_id).expect("adopted task");
+        assert_eq!(
+            task,
+            Task {
+                candidate_sha: Some(STALE.to_owned()),
+                published_sha: Some(STALE.to_owned()),
+                ..verified
+            }
+        );
+        assert_eq!(
+            verified_code_job(&connection, &task)
+                .expect("verified job")
+                .expect("evidence")
+                .id,
+            adopted.id
         );
     }
 

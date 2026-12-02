@@ -357,8 +357,14 @@ pub enum TaskCommand {
         /// Durable Task identifier.
         task_id: i64,
         /// Apply feedback to the verified candidate in manual mode.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["sync", "verify"])]
         feedback: Option<String>,
+        /// Incorporate the registered target branch in manual mode.
+        #[arg(long, conflicts_with = "verify")]
+        sync: bool,
+        /// Verify the exact observed external pull request head in manual mode.
+        #[arg(long, value_name = "SHA")]
+        verify: Option<String>,
     },
     /// Record a review, failed-check, or external-head decision for one head.
     Decide {
@@ -844,16 +850,29 @@ async fn execute(cli: &Cli) -> Result<()> {
             TaskCommand::Cancel { task_id } => {
                 (Method::POST, format!("/tasks/{task_id}/cancel"), None)
             }
-            TaskCommand::Run { task_id, feedback } => (
-                Method::POST,
-                format!("/tasks/{task_id}/run"),
-                feedback.as_ref().map(|feedback| {
-                    json!({
-                        "kind": "feedback",
-                        "feedback": feedback,
-                    })
-                }),
-            ),
+            TaskCommand::Run {
+                task_id,
+                feedback,
+                sync,
+                verify,
+            } => {
+                use crate::store::ManualRun;
+                let run = match (feedback, sync, verify) {
+                    (Some(feedback), _, _) => Some(ManualRun::Feedback {
+                        feedback: feedback.clone(),
+                    }),
+                    (_, true, _) => Some(ManualRun::Sync),
+                    (_, _, Some(head_sha)) => Some(ManualRun::Verify {
+                        head_sha: head_sha.clone(),
+                    }),
+                    _ => None,
+                };
+                (
+                    Method::POST,
+                    format!("/tasks/{task_id}/run"),
+                    run.map(serde_json::to_value).transpose()?,
+                )
+            }
             TaskCommand::Decide {
                 task_id,
                 sha,

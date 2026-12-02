@@ -24,6 +24,8 @@ pub const DEFAULT_MAX_CONCURRENT_CODE_JOBS: usize = 2;
 enum RunKind {
     /// A local implementer/verifier `CodeJob` that occupies a VM slot.
     CodeJob,
+    /// An explicit follow-up job for a verified Task.
+    ManualCodeJob,
     /// Publication or observation work that needs no local VM.
     Delivery,
     /// A GitHub merge; at most one runs per repository.
@@ -156,6 +158,16 @@ impl Coordinator {
 
     /// Cancel one Task immediately, whether queued or awaiting delivery.
     pub async fn cancel_task(&self, task_id: i64) -> Result<Task> {
+        if let Some(run) = self
+            .active_run(task_id)
+            .filter(|run| run.kind == RunKind::ManualCodeJob)
+        {
+            run.cancel.cancel();
+            run.finished.cancelled().await;
+            return self
+                .engine
+                .with(|connection| store::get_task(connection, task_id));
+        }
         let cancelled = self
             .engine
             .with(|connection| store::cancel_task(connection, task_id));
@@ -231,15 +243,21 @@ impl Coordinator {
         task_id: i64,
         request: CodeJobRequest,
     ) -> Result<RunOutcome> {
-        let _manual = ManualRequest::new(self, task_id);
+        let follow_up = matches!(request, CodeJobRequest::Manual(_));
+        let kind = if follow_up {
+            RunKind::ManualCodeJob
+        } else {
+            RunKind::CodeJob
+        };
+        let _manual = (!follow_up).then(|| ManualRequest::new(self, task_id));
         loop {
             let task = self
                 .engine
                 .with(|connection| store::get_task(connection, task_id))?;
             match task.status {
-                status if status == TaskStatus::Admitted || request != CodeJobRequest::Initial => {
-                    match self.claim(task_id, task.repository_id, RunKind::CodeJob, true) {
-                        Claim::AlreadyActive(_) if request != CodeJobRequest::Initial => {
+                status if status == TaskStatus::Admitted || follow_up => {
+                    match self.claim(task_id, task.repository_id, kind, true) {
+                        Claim::AlreadyActive(_) if follow_up => {
                             return Err(Error::conflict(format!(
                                 "task {task_id} already has active work"
                             )));
@@ -281,11 +299,9 @@ impl Coordinator {
                 TaskStatus::Checked => {
                     let job = self
                         .engine
-                        .with(|connection| store::latest_code_job_for_task(connection, task_id))?;
+                        .with(|connection| store::verified_code_job(connection, &task))?;
                     return match job {
-                        Some(job) if job.status == CodeJobStatus::Succeeded => {
-                            Ok(RunOutcome { task, job })
-                        }
+                        Some(job) => Ok(RunOutcome { task, job }),
                         _ => Err(Error::conflict(format!(
                             "task {task_id} is checked without a succeeded CodeJob"
                         ))),
@@ -329,8 +345,14 @@ impl Coordinator {
     ) -> tokio::task::JoinHandle<Result<RunOutcome>> {
         let coordinator = Arc::clone(self);
         self.tracker.spawn(async move {
-            let request = manual_run.map_or(CodeJobRequest::Initial, CodeJobRequest::Manual);
-            coordinator.run_requested_task(task_id, request).await
+            match manual_run {
+                Some(run) => {
+                    coordinator
+                        .run_requested_task(task_id, CodeJobRequest::Manual(run))
+                        .await
+                }
+                None => coordinator.run_task(task_id).await,
+            }
         })
     }
 
@@ -856,13 +878,13 @@ impl Coordinator {
         if let Some(run) = state.runs.get(&task_id) {
             return Claim::AlreadyActive(run.clone());
         }
-        if kind == RunKind::CodeJob {
+        if matches!(kind, RunKind::CodeJob | RunKind::ManualCodeJob) {
             // No more than the configured number of local CodeJobs across the
             // daemon, regardless of which repositories own them.
             let running = state
                 .runs
                 .values()
-                .filter(|run| run.kind == RunKind::CodeJob)
+                .filter(|run| matches!(run.kind, RunKind::CodeJob | RunKind::ManualCodeJob))
                 .count();
             if running >= self.max_concurrent_code_jobs {
                 return Claim::Busy;
@@ -1007,7 +1029,7 @@ mod tests {
             Claim::Claimed(_)
         ));
         assert!(matches!(
-            coordinator.claim(2, 10, RunKind::CodeJob, false),
+            coordinator.claim(2, 10, RunKind::ManualCodeJob, true),
             Claim::Claimed(_)
         ));
         assert!(

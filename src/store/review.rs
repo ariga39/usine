@@ -386,7 +386,7 @@ pub(crate) fn load_delivery_task(
         .collect::<Result<Vec<_>>>()?;
     let mut statement = connection.prepare(
         "SELECT source_sha, sync_base_sha, status, failure FROM code_jobs \
-         WHERE task_id = ?1 AND sync_base_sha IS NOT NULL ORDER BY id",
+         WHERE task_id = ?1 AND sync_base_sha IS NOT NULL AND manual_run IS NULL ORDER BY id",
     )?;
     let syncs = statement
         .query_map([task.id], |row| {
@@ -420,7 +420,7 @@ pub(crate) fn load_delivery_task(
     drop(statement);
     let mut statement = connection.prepare(
         "SELECT c.source_sha, c.status, c.failure FROM code_jobs c \
-         WHERE c.task_id = ?1 AND c.verify_only = 1 \
+         WHERE c.task_id = ?1 AND c.verify_only = 1 AND c.manual_run IS NULL \
          ORDER BY c.id",
     )?;
     let adoptions = statement
