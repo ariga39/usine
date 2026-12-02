@@ -2,8 +2,8 @@ use serde::Serialize;
 use sha2::Digest;
 
 use crate::store::{
-    Campaign, CampaignStatus, CheckStatus, DeliverySettings, DeliveryTaskSnapshot, PullRequestFact,
-    RepositorySnapshot, ReviewFact, TaskDecision, TaskStatus,
+    Campaign, CampaignStatus, CheckFact, CheckStatus, DeliverySettings, DeliveryTaskSnapshot,
+    PullRequestFact, RepositorySnapshot, ReviewFact, TaskDecision, TaskStatus,
 };
 
 /// The single next action for one repository.
@@ -253,18 +253,11 @@ fn proposal_satisfied(proposal: &crate::store::CampaignTask) -> bool {
         return false;
     }
     for name in &proposal.required_checks {
-        let latest = latest_check_results(proposal.head_checks.iter().filter_map(|check| {
-            (&check.name == name).then_some((
-                check.check_suite_id,
-                check.run_id,
-                check.status.as_str(),
-                check.conclusion.as_deref(),
-            ))
+        let mut latest = latest_check_results(proposal.head_checks.iter().filter_map(|check| {
+            (&check.name == name).then_some((check.check_suite_id, check.run_id, check))
         }));
-        let passes = !latest.is_empty()
-            && latest
-                .values()
-                .all(|(_, status, conclusion)| check_passed_parts(status, *conclusion));
+        let passes = latest.len() > 0
+            && latest.all(|check| check_passed_parts(&check.status, check.conclusion.as_deref()));
         if !passes {
             return false;
         }
@@ -966,6 +959,20 @@ pub enum SelectedCheckOutcome {
     Failed(Vec<FailedCheck>),
 }
 
+/// Select the latest attempts for each configured check name on the exact head.
+/// An empty group means that name has no evidence.
+pub(crate) fn selected_checks_by_name<'a>(
+    settings: &'a DeliverySettings,
+    snapshot: &'a DeliveryTaskSnapshot,
+    sha: &'a str,
+) -> impl Iterator<Item = impl ExactSizeIterator<Item = &'a CheckFact>> {
+    settings.checks.iter().map(move |name| {
+        latest_check_results(snapshot.checks_for(sha).filter_map(move |check| {
+            (&check.name == name).then_some((check.check_suite_id, check.run_id, check))
+        }))
+    })
+}
+
 /// Classify every selected check by the latest attempt of each source.
 ///
 /// GitHub replaces the check runs of a workflow run when it is rerun, but keeps
@@ -983,38 +990,24 @@ pub fn selected_check_outcome(
     snapshot: &DeliveryTaskSnapshot,
     sha: &str,
 ) -> SelectedCheckOutcome {
-    if settings.checks.is_empty() {
-        // No selected checks means nothing can block delivery. Campaign
-        // evidence applies the same rule to an empty required-check list.
-        return SelectedCheckOutcome::Passed;
-    }
     let mut pending = false;
     let mut failures = Vec::new();
-    for name in &settings.checks {
-        let latest = latest_check_results(snapshot.checks_for(sha).filter_map(|check| {
-            (&check.name == name).then_some((
-                check.check_suite_id,
-                check.run_id,
-                check.status.as_str(),
-                check.conclusion.as_deref(),
-            ))
-        }));
-        if latest.is_empty() {
+    for latest in selected_checks_by_name(settings, snapshot, sha) {
+        if latest.len() == 0 {
             // Each configured name owns its own evidence. A pass for another
             // name cannot erase one that has never reported.
             pending = true;
-            continue;
         }
-        for (source, (run_id, status, conclusion)) in latest {
-            if check_passed_parts(status, conclusion) {
+        for check in latest {
+            if check_passed_parts(&check.status, check.conclusion.as_deref()) {
                 continue;
             }
-            if status.eq_ignore_ascii_case("completed") {
+            if check.status.eq_ignore_ascii_case("completed") {
                 failures.push(FailedCheck {
-                    name: name.clone(),
-                    run_id,
-                    check_suite_id: if source.0 { source.1 } else { 0 },
-                    conclusion: conclusion.map(str::to_owned),
+                    name: check.name.clone(),
+                    run_id: check.run_id,
+                    check_suite_id: check.check_suite_id,
+                    conclusion: check.conclusion.clone(),
                 });
             } else {
                 pending = true;
@@ -1057,24 +1050,24 @@ pub fn failed_run_ids(failures: &[FailedCheck]) -> Vec<i64> {
 }
 
 /// Judge each distinct source by its latest attempt.
-fn latest_check_results<'a>(
-    checks: impl Iterator<Item = (i64, i64, &'a str, Option<&'a str>)>,
-) -> std::collections::BTreeMap<(bool, i64), (i64, &'a str, Option<&'a str>)> {
+fn latest_check_results<T>(
+    checks: impl Iterator<Item = (i64, i64, T)>,
+) -> impl ExactSizeIterator<Item = T> {
     let mut latest = std::collections::BTreeMap::new();
-    for (check_suite_id, run_id, status, conclusion) in checks {
+    for (check_suite_id, run_id, check) in checks {
         let source = if check_suite_id == 0 {
             (false, run_id)
         } else {
             (true, check_suite_id)
         };
         match latest.get(&source) {
-            Some((latest_run, _, _)) if *latest_run > run_id => {}
+            Some((latest_run, _)) if *latest_run > run_id => {}
             _ => {
-                latest.insert(source, (run_id, status, conclusion));
+                latest.insert(source, (run_id, check));
             }
         }
     }
-    latest
+    latest.into_values().map(|(_, check)| check)
 }
 
 fn check_passed_parts(status: &str, conclusion: Option<&str>) -> bool {
