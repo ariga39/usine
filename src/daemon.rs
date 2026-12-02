@@ -29,8 +29,21 @@ use crate::store::{
 pub const LOCK_FILE: &str = "usine.lock";
 pub const SOCKET_FILE: &str = "usine.sock";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonMode {
+    /// Dispatch work and observe GitHub automatically.
+    Auto,
+    /// Run Tasks on request and disable background GitHub observation.
+    Manual,
+}
+
 /// Run the daemon until `SIGINT` or `SIGTERM` requests a clean shutdown.
-pub async fn run(state_dir: PathBuf, max_concurrent_code_jobs: usize) -> Result<()> {
+pub async fn run(
+    state_dir: PathBuf,
+    max_concurrent_code_jobs: usize,
+    mode: DaemonMode,
+) -> Result<()> {
     prepare_state_directory(&state_dir)?;
     let state_dir = fs::canonicalize(&state_dir).map_err(|error| {
         Error::internal(format!(
@@ -50,8 +63,11 @@ pub async fn run(state_dir: PathBuf, max_concurrent_code_jobs: usize) -> Result<
         Arc::clone(&engine),
         max_concurrent_code_jobs,
     ));
-    coordinator.recover().await?;
-    coordinator.start();
+    let automatic = mode == DaemonMode::Auto;
+    coordinator.recover(automatic).await?;
+    if automatic {
+        coordinator.start();
+    }
     let socket_path = state_dir.join(SOCKET_FILE);
     remove_stale_socket(&socket_path)?;
 
@@ -83,6 +99,7 @@ pub async fn run(state_dir: PathBuf, max_concurrent_code_jobs: usize) -> Result<
             engine,
             coordinator: Arc::clone(&coordinator),
             state_dir: state_dir.clone(),
+            mode,
         }),
         coordinator,
     )
@@ -197,6 +214,7 @@ struct AppState {
     engine: Arc<Engine>,
     coordinator: Arc<Coordinator>,
     state_dir: PathBuf,
+    mode: DaemonMode,
 }
 
 impl AppState {
@@ -249,6 +267,7 @@ struct DaemonStatus {
     version: &'static str,
     pid: u32,
     state_dir: String,
+    mode: DaemonMode,
 }
 
 async fn get_status(
@@ -259,6 +278,7 @@ async fn get_status(
         version: env!("CARGO_PKG_VERSION"),
         pid: std::process::id(),
         state_dir: state.state_dir.display().to_string(),
+        mode: state.mode,
     }))
 }
 

@@ -722,7 +722,7 @@ impl DeliveryRuntime {
     /// away and return to the dispatched SHA, so only a final merged or closed
     /// observation settles the claim. The same observation resumes on every
     /// restart and never repeats a merge.
-    pub async fn recover_interrupted_jobs(&self) -> Result<()> {
+    pub async fn recover_interrupted_jobs(&self, observe_merges: bool) -> Result<()> {
         self.engine
             .with(store::mark_running_delivery_jobs_interrupted)?;
         self.engine
@@ -741,7 +741,10 @@ impl DeliveryRuntime {
             self.engine
                 .with(|connection| store::settle_merge_failure(connection, job.id, failure))?;
         }
-        self.observe_uncertain_merges(true).await
+        if observe_merges {
+            self.observe_uncertain_merges(true).await?;
+        }
+        Ok(())
     }
 
     /// Observe every dispatched merge whose response was never received.
@@ -4343,7 +4346,7 @@ exit 0
             .expect("observe moved head");
         fixture
             .runtime
-            .recover_interrupted_jobs()
+            .recover_interrupted_jobs(true)
             .await
             .expect("recover moved head");
         let task = fixture
@@ -4579,7 +4582,7 @@ exit 0
 
         fixture
             .runtime
-            .recover_interrupted_jobs()
+            .recover_interrupted_jobs(true)
             .await
             .expect("recover older merge");
 
@@ -4868,7 +4871,7 @@ exit 0
 
             fixture
                 .runtime
-                .recover_interrupted_jobs()
+                .recover_interrupted_jobs(true)
                 .await
                 .expect("recover known rejection");
             let settled = fixture
@@ -5069,7 +5072,7 @@ exit 0
 
         fixture
             .runtime
-            .recover_interrupted_jobs()
+            .recover_interrupted_jobs(true)
             .await
             .expect("recover successful merge");
 
@@ -5155,7 +5158,7 @@ exit 0
 
         fixture
             .runtime
-            .recover_interrupted_jobs()
+            .recover_interrupted_jobs(true)
             .await
             .expect("recover closure");
 
@@ -5305,7 +5308,7 @@ exit 0
         }
         fixture
             .runtime
-            .recover_interrupted_jobs()
+            .recover_interrupted_jobs(true)
             .await
             .expect("recover merge");
         let task = fixture
