@@ -26,12 +26,16 @@ struct Daemon {
 
 impl Daemon {
     fn start(state: &Path) -> Self {
+        Self::start_with_args(state, &[])
+    }
+
+    fn start_with_args(state: &Path, args: &[&str]) -> Self {
         let log = state.with_extension("daemon.log");
         if let Some(parent) = log.parent() {
             fs::create_dir_all(parent).expect("daemon log parent");
         }
         let log_file = File::create(&log).expect("daemon log");
-        let child = spawn_daemon(state, &log_file);
+        let child = spawn_daemon(state, &log_file, args);
         let mut daemon = Self {
             child,
             state: state.to_path_buf(),
@@ -104,11 +108,12 @@ impl Drop for Daemon {
     }
 }
 
-fn spawn_daemon(state: &Path, stderr: &File) -> Child {
+fn spawn_daemon(state: &Path, stderr: &File, args: &[&str]) -> Child {
     Command::new(USINE)
         .arg("--state-dir")
         .arg(state)
         .arg("daemon")
+        .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr.try_clone().expect("clone daemon log")))
         .spawn()
@@ -327,7 +332,7 @@ fn enforces_single_daemon_and_recovers_stale_sockets() {
 
     let second_log = temporary.path().join("second-daemon.log");
     let second_file = File::create(&second_log).expect("second daemon log");
-    let mut second = spawn_daemon(&state, &second_file);
+    let mut second = spawn_daemon(&state, &second_file, &[]);
     let status = match wait_for_exit(&mut second, Duration::from_secs(10)) {
         Some(status) => status,
         None => {
@@ -375,6 +380,99 @@ fn enforces_single_daemon_and_recovers_stale_sockets() {
         "SIGINT must shut the daemon down cleanly"
     );
     assert!(!socket.exists(), "clean shutdown removes the socket");
+}
+
+#[test]
+fn manual_delivery_cli_accepts_only_the_approved_options() {
+    let command = |arguments: &[&str]| {
+        Command::new(USINE)
+            .arg("task")
+            .args(arguments)
+            .output()
+            .expect("run usine task")
+    };
+    let help = command(&["observe", "--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("--wait"));
+    assert!(help.contains("--timeout <SECONDS>"));
+    assert!(!help.contains("--wait-seconds"));
+    for action in ["publish", "merge"] {
+        let help = command(&[action, "--help"]);
+        assert!(help.status.success());
+        assert!(!String::from_utf8(help.stdout).unwrap().contains("--sha"));
+        assert!(failure(command(&[action, "1", "--sha", SHA])).contains("unexpected argument"));
+    }
+    assert!(
+        failure(command(&["observe", "1", "--wait-seconds", "1"])).contains("unexpected argument")
+    );
+    assert!(failure(command(&["observe", "1", "--timeout", "1"])).contains("--wait"));
+}
+
+#[test]
+fn manual_delivery_cli_observes_and_shuts_down_with_a_wait_pending() {
+    let temporary = TempDir::new().expect("temp directory");
+    let state = state_directory(&temporary);
+    let repository_path = temporary.path().join("repository");
+    init_repository(&repository_path);
+    let daemon = Daemon::start_with_args(&state, &["--mode", "manual"]);
+    let repository = run_json(
+        &state,
+        &["repository", "register", repository_path.to_str().unwrap()],
+    );
+    let repository_id = repository["id"].as_i64().unwrap().to_string();
+    let task = run_json(
+        &state,
+        &[
+            "task",
+            "admit",
+            "--repository",
+            &repository_id,
+            "--base-sha",
+            &revision(&repository_path),
+        ],
+    );
+    let task_id = task["id"].as_i64().unwrap().to_string();
+    let observation = run_json(&state, &["task", "observe", &task_id]);
+    assert_eq!(observation["task"]["status"], "admitted");
+    assert_eq!(observation["verdict"]["kind"], "idle");
+    assert_eq!(observation["timed_out"], false);
+    for action in ["publish", "merge"] {
+        let refused = failure(usine(&state, &["task", action, &task_id]).output().unwrap());
+        assert!(refused.contains("has no verified candidate"), "{refused}");
+    }
+    let observation = run_json(
+        &state,
+        &["task", "observe", &task_id, "--wait", "--timeout", "1"],
+    );
+    assert_eq!(observation["timed_out"], true);
+
+    let mut stream = UnixStream::connect(state.join("usine.sock")).expect("daemon socket");
+    let body = r#"{"wait":true}"#;
+    write!(stream,
+        "POST /tasks/{task_id}/observe HTTP/1.1\r\nHost: usine\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+    ).expect("send bounded observe request");
+    stream
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let error = stream
+        .read(&mut [0])
+        .expect_err("observation must still be waiting");
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    assert!(daemon.shutdown().success());
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("shutdown response");
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    assert!(response.contains("daemon is shutting down"), "{response}");
 }
 
 #[test]

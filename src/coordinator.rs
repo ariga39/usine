@@ -371,7 +371,6 @@ impl Coordinator {
     pub(crate) async fn deliver_task(
         self: &Arc<Self>,
         task_id: i64,
-        sha: Option<String>,
         kind: DeliveryJobKind,
     ) -> Result<Task> {
         let coordinator = Arc::clone(self);
@@ -380,13 +379,8 @@ impl Coordinator {
                 let task = coordinator
                     .engine
                     .with(|connection| store::get_task(connection, task_id))?;
-                let expected_sha = sha.as_deref().or(task.candidate_sha.as_deref())
+                let expected_sha = task.candidate_sha.as_deref()
                     .ok_or_else(|| Error::conflict(format!("task {task_id} has no verified candidate")))?;
-                if task.candidate_sha.as_deref() != Some(expected_sha) {
-                    return Err(Error::conflict(format!(
-                        "task {task_id} candidate no longer matches the expected head"
-                    )));
-                }
                 let run_kind = match kind {
                     DeliveryJobKind::Publish => RunKind::Delivery,
                     DeliveryJobKind::Merge => RunKind::Merge,
@@ -450,19 +444,18 @@ impl Coordinator {
     pub(crate) async fn observe_task(
         &self,
         task_id: i64,
-        wait_seconds: u64,
+        wait: bool,
+        timeout: Option<u64>,
     ) -> Result<TaskObservation> {
-        let deadline = if wait_seconds == 0 {
-            None
-        } else {
-            Some(
+        let deadline = timeout
+            .map(|seconds| {
                 tokio::time::Instant::now()
-                    .checked_add(Duration::from_secs(wait_seconds))
-                    .ok_or_else(|| Error::invalid("observe wait is too long"))?,
-            )
-        };
+                    .checked_add(Duration::from_secs(seconds))
+                    .ok_or_else(|| Error::invalid("observe wait is too long"))
+            })
+            .transpose()?;
         let observe = async {
-            if deadline.is_none() {
+            if !wait {
                 self.refresh_task(task_id).await?;
                 return self.delivery.task_observation(task_id, false);
             }
@@ -514,7 +507,7 @@ impl Coordinator {
                 "task {task_id} already has active work"
             )));
         };
-        // The request owns this read-only claim. Dropping the request also stops the poll.
+        // Dropping the request stops the in-flight refresh and releases its Task claim.
         let _claim = ObservationClaim {
             coordinator: self,
             task_id,

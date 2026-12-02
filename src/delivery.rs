@@ -2179,6 +2179,8 @@ exit 0
         hold_pull_search: Arc<AtomicBool>,
         pull_search_started: Arc<Notify>,
         pull_search_release: Arc<Notify>,
+        hold_pull_observation: Arc<AtomicBool>,
+        pull_observation_started: Arc<Notify>,
         hold_merge_response: Arc<AtomicBool>,
         merge_response_started: Arc<Notify>,
         merge_response_release: Arc<Notify>,
@@ -2270,6 +2272,10 @@ exit 0
     }
 
     async fn get_pull(State(state): State<FakeGitHub>) -> (StatusCode, Json<Value>) {
+        if state.hold_pull_observation.swap(false, Ordering::SeqCst) {
+            state.pull_observation_started.notify_one();
+            std::future::pending::<()>().await;
+        }
         match state.pulls.lock().expect("pulls").first().cloned() {
             Some(pull) => (StatusCode::OK, Json(pull)),
             None => (
@@ -2439,6 +2445,8 @@ exit 0
         hold_pull_search: Arc<AtomicBool>,
         pull_search_started: Arc<Notify>,
         pull_search_release: Arc<Notify>,
+        hold_pull_observation: Arc<AtomicBool>,
+        pull_observation_started: Arc<Notify>,
         hold_merge_response: Arc<AtomicBool>,
         merge_response_started: Arc<Notify>,
         merge_response_release: Arc<Notify>,
@@ -2562,6 +2570,8 @@ exit 0
                 hold_pull_search: Arc::new(AtomicBool::new(false)),
                 pull_search_started: Arc::new(Notify::new()),
                 pull_search_release: Arc::new(Notify::new()),
+                hold_pull_observation: Arc::new(AtomicBool::new(false)),
+                pull_observation_started: Arc::new(Notify::new()),
                 hold_merge_response: Arc::new(AtomicBool::new(false)),
                 merge_response_started: Arc::new(Notify::new()),
                 merge_response_release: Arc::new(Notify::new()),
@@ -2615,6 +2625,8 @@ exit 0
                 hold_pull_search: fake.hold_pull_search,
                 pull_search_started: fake.pull_search_started,
                 pull_search_release: fake.pull_search_release,
+                hold_pull_observation: fake.hold_pull_observation,
+                pull_observation_started: fake.pull_observation_started,
                 hold_merge_response: fake.hold_merge_response,
                 merge_response_started: fake.merge_response_started,
                 merge_response_release: fake.merge_response_release,
@@ -2835,6 +2847,37 @@ exit 0
             })];
         }
 
+        fn record_verified_follow_up(&self, candidate: &str) {
+            self.runtime
+                .engine
+                .with(|connection| {
+                    let task = store::get_task(connection, self.task_id)?;
+                    let job = store::start_manual_code_job(
+                        connection,
+                        task.id,
+                        task.candidate_sha.as_deref().expect("verified seed"),
+                        &store::ManualRun::Feedback {
+                            feedback: "verify the updated candidate".to_owned(),
+                        },
+                        None,
+                        "test",
+                    )?;
+                    record_code_job_candidate(connection, job.id, candidate)?;
+                    let job = finish_code_job(
+                        connection,
+                        job.id,
+                        CodeJobStatus::Succeeded,
+                        Some(candidate),
+                        &[],
+                        None,
+                        false,
+                    )?;
+                    assert_eq!(job.status, CodeJobStatus::Succeeded);
+                    Ok(())
+                })
+                .expect("verified follow-up candidate");
+        }
+
         fn decision(&self) -> crate::reconcile::Decision {
             let snapshot = self
                 .runtime
@@ -2989,17 +3032,7 @@ exit 0
             ],
         );
         let repaired = git(&fixture.repository_path, &["rev-parse", "HEAD"]);
-        fixture
-            .runtime
-            .engine
-            .with(|connection| {
-                connection.execute(
-                    "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
-                    rusqlite::params![repaired, fixture.task_id],
-                )?;
-                Ok(())
-            })
-            .expect("verified repair candidate");
+        fixture.record_verified_follow_up(&repaired);
 
         fixture.pull_search_failure.store(true, Ordering::SeqCst);
         let error = fixture
@@ -3562,22 +3595,7 @@ exit 0
     #[tokio::test]
     async fn manual_delivery_routes_recover_a_behind_rejection_on_the_same_pull_request() {
         let fixture = Fixture::new(true).await;
-        let engine = Arc::clone(&fixture.runtime.engine);
-        let coordinator = Arc::new(crate::coordinator::Coordinator::with_delivery(
-            Arc::clone(&engine),
-            2,
-            Arc::clone(&fixture.runtime),
-        ));
-        let router = crate::daemon::manual_test_router(
-            engine,
-            coordinator,
-            fixture._temporary.path().join("state"),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("daemon listener");
-        let address = listener.local_addr().expect("daemon address");
-        tokio::spawn(async move { axum::serve(listener, router).await.expect("serve daemon") });
+        let address = fixture.serve_manual_daemon().await;
         let client = reqwest::Client::new();
         let post = async |action: &str, body: Value| {
             let response = client
@@ -3595,10 +3613,11 @@ exit 0
             )
         };
 
-        let (status, _) = post("publish", json!({ "sha": "a".repeat(40) })).await;
-        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, observed) = post("observe", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{observed}");
+        assert_eq!(observed["verdict"]["kind"], "start_publish_job");
         assert_eq!(fixture.creates.load(Ordering::SeqCst), 0);
-        let (status, published) = post("publish", json!({ "sha": fixture.candidate })).await;
+        let (status, published) = post("publish", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{published}");
         assert_eq!(published["published_sha"], fixture.candidate);
         assert_eq!(published["pr_number"], 1);
@@ -3624,7 +3643,7 @@ exit 0
                 "body": "untrusted comment",
             }),
         ];
-        let (status, observed) = post("observe", json!({ "wait_seconds": 2 })).await;
+        let (status, observed) = post("observe", json!({ "wait": true, "timeout": 2 })).await;
         assert_eq!(status, StatusCode::OK, "{observed}");
         assert_eq!(observed["task"]["candidate_sha"], fixture.candidate);
         assert_eq!(observed["pr"]["number"], 1);
@@ -3688,7 +3707,7 @@ exit 0
         }
 
         fixture.merge_not_mergeable.store(true, Ordering::SeqCst);
-        let (status, rejected) = post("merge", json!({ "sha": fixture.candidate })).await;
+        let (status, rejected) = post("merge", json!({})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
         assert!(
             rejected["error"]["message"]
@@ -3706,7 +3725,7 @@ exit 0
         assert_eq!(synced["job"]["status"], "succeeded", "{synced}");
         let candidate = synced["task"]["candidate_sha"].as_str().unwrap();
         assert_ne!(candidate, fixture.candidate);
-        let (status, republished) = post("publish", json!({ "sha": candidate })).await;
+        let (status, republished) = post("publish", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{republished}");
         assert_eq!(republished["pr_number"], published["pr_number"]);
         assert_eq!(republished["branch"], published["branch"]);
@@ -3724,11 +3743,11 @@ exit 0
             pulls[0]["head"]["sha"] = json!(candidate);
             pulls[0]["mergeable_state"] = json!("clean");
         }
-        let (status, _) = post("merge", json!({ "sha": candidate })).await;
+        let (status, _) = post("merge", json!({})).await;
         assert_eq!(status, StatusCode::CONFLICT, "the previous review is stale");
         fixture.approve();
         fixture.reviews.lock().unwrap()[0]["commit_id"] = json!(candidate);
-        let (status, merged) = post("merge", json!({ "sha": candidate })).await;
+        let (status, merged) = post("merge", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{merged}");
         assert_eq!(merged["status"], "merged");
         assert_eq!(merged["pr_number"], 1);
@@ -3739,6 +3758,140 @@ exit 0
             "only the behind rejection and final merge dispatched"
         );
         assert_eq!(merges[1]["sha"], candidate);
+    }
+
+    impl Fixture {
+        async fn serve_manual_daemon(&self) -> std::net::SocketAddr {
+            let engine = Arc::clone(&self.runtime.engine);
+            let coordinator = Arc::new(crate::coordinator::Coordinator::with_delivery(
+                Arc::clone(&engine),
+                2,
+                Arc::clone(&self.runtime),
+            ));
+            let router = crate::daemon::manual_test_router(
+                engine,
+                coordinator,
+                self._temporary.path().join("state"),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("daemon listener");
+            let address = listener.local_addr().expect("daemon address");
+            tokio::spawn(async move { axum::serve(listener, router).await.expect("serve daemon") });
+            address
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_delivery_observe_releases_an_inflight_poll_on_timeout_disconnect_and_cancel() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpStream;
+        use tokio::time::{Duration, sleep, timeout};
+
+        let fixture = Fixture::new(false).await;
+        fixture
+            .runtime
+            .publish(fixture.task_id, &fixture.candidate, &RunControl::detached())
+            .await
+            .expect("publish");
+        let address = fixture.serve_manual_daemon().await;
+        let path = format!("/tasks/{}/observe", fixture.task_id);
+        let url = format!("http://{address}{path}");
+        let client = reqwest::Client::new();
+        fixture.approve();
+        let refused = client
+            .post(format!("http://{address}/tasks/{}/merge", fixture.task_id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert!(
+            refused
+                .text()
+                .await
+                .unwrap()
+                .contains("not authorized to merge")
+        );
+        assert!(fixture.merges.lock().unwrap().is_empty());
+        fixture.reviews.lock().unwrap().clear();
+        fixture.checks.lock().unwrap().clear();
+
+        fixture.hold_pull_observation.store(true, Ordering::SeqCst);
+        let reply = timeout(
+            Duration::from_secs(5),
+            client
+                .post(&url)
+                .json(&json!({ "wait": true, "timeout": 1 }))
+                .send(),
+        )
+        .await
+        .expect("wait must bound the stalled upstream request")
+        .expect("timeout response");
+        assert_eq!(reply.status(), StatusCode::OK);
+        let reply: Value = reply.json().await.unwrap();
+        assert_eq!(reply["timed_out"], true);
+        assert_eq!(reply["pr"]["number"], 1);
+        timeout(
+            Duration::from_secs(3),
+            fixture.pull_observation_started.notified(),
+        )
+        .await
+        .expect("first request started an observation");
+
+        fixture.hold_pull_observation.store(true, Ordering::SeqCst);
+        let mut connection = TcpStream::connect(address).await.unwrap();
+        let body = r#"{"wait":true}"#;
+        connection.write_all(format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ).as_bytes()).await.unwrap();
+        timeout(
+            Duration::from_secs(3),
+            fixture.pull_observation_started.notified(),
+        )
+        .await
+        .expect("second request holds an observation claim");
+        drop(connection);
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let reply = client.post(&url).send().await.unwrap();
+                if reply.status() == StatusCode::OK {
+                    break;
+                }
+                assert_eq!(reply.status(), StatusCode::CONFLICT);
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disconnect must release the observation claim");
+
+        fixture.hold_pull_observation.store(true, Ordering::SeqCst);
+        let waiter = tokio::spawn(client.post(&url).json(&json!({ "wait": true })).send());
+        timeout(
+            Duration::from_secs(3),
+            fixture.pull_observation_started.notified(),
+        )
+        .await
+        .expect("third request holds an observation claim");
+        let cancel = timeout(
+            Duration::from_secs(3),
+            client
+                .post(format!("http://{address}/tasks/{}/cancel", fixture.task_id))
+                .send(),
+        )
+        .await
+        .expect("cancellation must release the observation claim")
+        .unwrap();
+        assert_eq!(cancel.status(), StatusCode::OK);
+        let reply = timeout(Duration::from_secs(3), waiter)
+            .await
+            .expect("cancelled observation must return")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let reply: Value = reply.json().await.unwrap();
+        assert_eq!(reply["task"]["status"], "cancelled");
+        assert_eq!(reply["timed_out"], false);
     }
 
     #[tokio::test]
@@ -6268,17 +6421,7 @@ exit 0
             ],
         );
         let published = git(&fixture.repository_path, &["rev-parse", "HEAD"]);
-        fixture
-            .runtime
-            .engine
-            .with(|connection| {
-                connection.execute(
-                    "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
-                    rusqlite::params![published, fixture.task_id],
-                )?;
-                Ok(())
-            })
-            .expect("verified repair candidate");
+        fixture.record_verified_follow_up(&published);
         // The push completed before the daemon crashed, so only the remote
         // branch moved; the durable publication still describes the old head.
         git(
@@ -6373,17 +6516,7 @@ exit 0
             ],
         );
         let published = git(&fixture.repository_path, &["rev-parse", "HEAD"]);
-        fixture
-            .runtime
-            .engine
-            .with(|connection| {
-                connection.execute(
-                    "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
-                    rusqlite::params![published, fixture.task_id],
-                )?;
-                Ok(())
-            })
-            .expect("verified repair candidate");
+        fixture.record_verified_follow_up(&published);
         fixture
             .runtime
             .publish(fixture.task_id, &published, &control)

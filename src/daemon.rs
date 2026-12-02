@@ -536,15 +536,12 @@ async fn run_task(
     }
 }
 
-#[derive(Deserialize)]
-struct DeliverTask {
-    sha: Option<String>,
-}
-
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ObserveTask {
     #[serde(default)]
-    wait_seconds: u64,
+    wait: bool,
+    timeout: Option<u64>,
 }
 
 async fn observe_task(
@@ -557,41 +554,37 @@ async fn observe_task(
             "explicit task observation requires a manual daemon",
         ));
     }
-    let wait_seconds = input.map_or(0, |Json(input)| input.wait_seconds);
+    let ObserveTask { wait, timeout } =
+        input.map_or_else(ObserveTask::default, |Json(input)| input);
+    if timeout.is_some() && !wait {
+        return Err(Error::invalid("observe timeout requires wait"));
+    }
     Ok(Json(
-        state.coordinator.observe_task(id, wait_seconds).await?,
+        state.coordinator.observe_task(id, wait, timeout).await?,
     ))
 }
 
 async fn publish_task(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
-    input: Option<Json<DeliverTask>>,
 ) -> Result<Json<Task>> {
-    deliver_task(state, id, input, DeliveryJobKind::Publish).await
+    deliver_task(state, id, DeliveryJobKind::Publish).await
 }
 
 async fn merge_task(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i64>,
-    input: Option<Json<DeliverTask>>,
 ) -> Result<Json<Task>> {
-    deliver_task(state, id, input, DeliveryJobKind::Merge).await
+    deliver_task(state, id, DeliveryJobKind::Merge).await
 }
 
-async fn deliver_task(
-    state: AppState,
-    id: i64,
-    input: Option<Json<DeliverTask>>,
-    kind: DeliveryJobKind,
-) -> Result<Json<Task>> {
+async fn deliver_task(state: AppState, id: i64, kind: DeliveryJobKind) -> Result<Json<Task>> {
     if state.mode != DaemonMode::Manual {
         return Err(Error::conflict(
             "explicit task delivery requires a manual daemon",
         ));
     }
-    let sha = input.and_then(|Json(input)| input.sha);
-    Ok(Json(state.coordinator.deliver_task(id, sha, kind).await?))
+    Ok(Json(state.coordinator.deliver_task(id, kind).await?))
 }
 
 async fn get_code_job(
