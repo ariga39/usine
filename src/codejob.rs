@@ -12,7 +12,7 @@ use crate::git;
 use crate::sandbox::{self, RunInterruption};
 use crate::store::{
     self, AcceptanceCheck, CheckEvidence, CheckKind, CheckStatus, CodeJob, CodeJobStatus,
-    RepairFeedback, Repository, RepositoryConfiguration, Task,
+    ManualRun, RepairFeedback, Repository, RepositoryConfiguration, Task,
 };
 
 const MAX_STORED_OUTPUT: usize = 64 * 1024;
@@ -38,6 +38,7 @@ pub struct PreparedRun {
     /// Verify the source commit exactly as observed without running an
     /// implementer or changing the commit.
     verify_only: bool,
+    manual_run: Option<ManualRun>,
     _repository_lock: git::RepositoryLock,
 }
 
@@ -66,6 +67,7 @@ enum Implementation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeJobRequest {
     Initial,
+    Manual(ManualRun),
     Repair {
         reviewed_sha: String,
         review_id: i64,
@@ -274,6 +276,19 @@ impl Engine {
                 let source_sha = task.base_sha.clone();
                 self.prepare_for(task, source_sha, None, None, None, false)
                     .await
+            }
+            CodeJobRequest::Manual(manual_run) => {
+                let ManualRun::Feedback { feedback } = manual_run;
+                if feedback.trim().is_empty() {
+                    return Err(Error::invalid("feedback must contain instructions"));
+                }
+                let source_sha =
+                    self.with(|connection| store::manual_run_source(connection, &task))?;
+                let mut prepared = self
+                    .prepare_for(task, source_sha, None, None, None, false)
+                    .await?;
+                prepared.manual_run = Some(manual_run.clone());
+                Ok(prepared)
             }
             CodeJobRequest::Repair {
                 reviewed_sha,
@@ -579,6 +594,7 @@ impl Engine {
             check_failure_run_ids,
             sync,
             verify_only,
+            manual_run: None,
             _repository_lock: repository_lock,
         })
     }
@@ -593,7 +609,17 @@ impl Engine {
             )));
         }
         let task_id = prepared.task.id;
-        let job = if prepared.verify_only {
+        let job = if let Some(manual_run) = &prepared.manual_run {
+            self.with(|connection| {
+                store::start_manual_code_job(
+                    connection,
+                    task_id,
+                    &prepared.source_sha,
+                    manual_run,
+                    &self.namespace,
+                )
+            })?
+        } else if prepared.verify_only {
             let started = self.with(|connection| {
                 store::start_adopt_code_job(
                     connection,
@@ -1577,6 +1603,13 @@ fn implementer_brief(
              clean working tree. Do not rebase, amend, or drop candidate changes.\n\n",
         );
     }
+    if let Some(ManualRun::Feedback { feedback }) = &job.manual_run {
+        brief.push_str("## Follow-up feedback\n\n");
+        brief.push_str(feedback);
+        brief.push_str(
+            "\n\nAddress the feedback within the original task scope and preserve every acceptance item.\n",
+        );
+    }
     if let Some(repair) = &job.repair_feedback {
         if repair.review_id == 0 {
             brief.push_str("## Failed selected checks\n\n");
@@ -2278,6 +2311,7 @@ mod tests {
                 }],
             }),
             sync_base_sha: None,
+            manual_run: None,
             created_at_ms: 0,
             finished_at_ms: None,
         }
@@ -2431,6 +2465,7 @@ mod tests {
                 latest_sha: job.source_sha.clone(),
             }),
             verify_only: false,
+            manual_run: None,
             _repository_lock: crate::git::lock_repository_shared(&repository.common_dir)
                 .expect("repository lock"),
         };

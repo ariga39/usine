@@ -74,6 +74,13 @@ impl CheckEvidence {
     }
 }
 
+/// An explicit follow-up requested by a manual daemon caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ManualRun {
+    Feedback { feedback: String },
+}
+
 /// One single-shot `CodeJob` attempt.
 #[derive(Debug, Serialize)]
 pub struct CodeJob {
@@ -92,6 +99,7 @@ pub struct CodeJob {
     pub repair_feedback: Option<RepairFeedback>,
     /// The exact base commit whose synchronization this CodeJob repairs.
     pub sync_base_sha: Option<String>,
+    pub manual_run: Option<ManualRun>,
     pub created_at_ms: i64,
     pub finished_at_ms: Option<i64>,
 }
@@ -136,6 +144,7 @@ pub fn start_code_job(
         None,
         None,
         false,
+        None,
     )?;
     transaction.commit()?;
     Ok(job)
@@ -258,6 +267,7 @@ fn start_repair_code_job_for(
         Some(&feedback),
         None,
         false,
+        None,
     )?;
     // A superseding review or a changed failure identity cannot inherit this
     // repair, so the freshly inserted job is executable immediately.
@@ -324,6 +334,7 @@ pub fn start_sync_code_job(
         None,
         Some(base_sha),
         false,
+        None,
     )?;
     transaction.commit()?;
     Ok(Some(job))
@@ -414,6 +425,7 @@ pub fn start_adopt_code_job(
         None,
         None,
         true,
+        None,
     )?;
     transaction.execute(
         "UPDATE tasks SET status = ?1, failure = NULL WHERE id = ?2 AND status IN (?3, ?4)",
@@ -421,6 +433,68 @@ pub fn start_adopt_code_job(
     )?;
     transaction.commit()?;
     Ok(Some(job))
+}
+
+/// Return the candidate supported by a successful job on this Task.
+pub(crate) fn manual_run_source(connection: &Connection, task: &Task) -> Result<String> {
+    if !matches!(
+        task.status,
+        TaskStatus::Checked | TaskStatus::AwaitingDecision
+    ) || task_in_abandoned_campaign(connection, task.id)?
+    {
+        return Err(Error::conflict(format!(
+            "task {} is {} and cannot run a follow-up",
+            task.id,
+            task.status.as_str()
+        )));
+    }
+    let candidate = task
+        .candidate_sha
+        .as_deref()
+        .ok_or_else(|| Error::conflict(format!("task {} has no verified candidate", task.id)))?;
+    let verified = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM code_jobs \
+         WHERE task_id = ?1 AND candidate_sha = ?2 AND status = ?3)",
+        params![task.id, candidate, SUCCEEDED],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !verified {
+        return Err(Error::conflict(format!(
+            "task {} has no verified candidate",
+            task.id
+        )));
+    }
+    Ok(candidate.to_owned())
+}
+
+pub(crate) fn start_manual_code_job(
+    connection: &mut Connection,
+    task_id: i64,
+    expected_candidate: &str,
+    manual_run: &ManualRun,
+    vm_namespace: &str,
+) -> Result<CodeJob> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task = get_task(&transaction, task_id)?;
+    let source = manual_run_source(&transaction, &task)?;
+    if source != expected_candidate {
+        return Err(Error::conflict(format!(
+            "task {task_id} candidate moved from {expected_candidate} to {source}"
+        )));
+    }
+    let job = insert_code_job(
+        &transaction,
+        task.repository_id,
+        task_id,
+        &source,
+        vm_namespace,
+        None,
+        None,
+        false,
+        Some(manual_run),
+    )?;
+    transaction.commit()?;
+    Ok(job)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -433,16 +507,18 @@ fn insert_code_job(
     repair: Option<&RepairFeedback>,
     sync_base_sha: Option<&str>,
     verify_only: bool,
+    manual_run: Option<&ManualRun>,
 ) -> Result<CodeJob> {
     let created_at_ms = now_ms()?;
     let repair_review_id = repair.map(|feedback| feedback.review_id);
     let repair_feedback = repair.map(serde_json::to_string).transpose()?;
+    let manual_run = manual_run.map(serde_json::to_string).transpose()?;
     if let Err(error) = connection.execute(
         "INSERT INTO code_jobs \
              (repository_id, task_id, status, source_sha, implementer_vm, verifier_vm, \
               checks, repair_review_id, repair_feedback, sync_base_sha, verify_only, \
-              created_at_ms) \
-         VALUES (?1, ?2, ?3, ?4, '', '', '[]', ?5, ?6, ?7, ?8, ?9)",
+              created_at_ms, manual_run) \
+         VALUES (?1, ?2, ?3, ?4, '', '', '[]', ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             repository_id,
             task_id,
@@ -452,7 +528,8 @@ fn insert_code_job(
             repair_feedback,
             sync_base_sha,
             i64::from(verify_only),
-            created_at_ms
+            created_at_ms,
+            manual_run
         ],
     ) {
         return Err(map_code_job_error(
@@ -509,7 +586,9 @@ pub fn record_code_job_candidate(
     // Only an abandoned Campaign pins the Task to its dispatched merge SHA;
     // ordinary Campaigns keep the successful repair's candidate.
     let abandoned = task_in_abandoned_campaign(&transaction, job.task_id)?;
-    if !abandoned || !delivery_merge_dispatched(&transaction, job.task_id)? {
+    if job.manual_run.is_none()
+        && (!abandoned || !delivery_merge_dispatched(&transaction, job.task_id)?)
+    {
         transaction.execute(
             "UPDATE tasks SET candidate_sha = ?1 WHERE id = ?2",
             params![candidate_sha, job.task_id],
@@ -567,6 +646,18 @@ pub fn finish_code_job(
             job_id
         ],
     )?;
+
+    if job.manual_run.is_some() {
+        if status == CodeJobStatus::Succeeded {
+            transaction.execute(
+                "UPDATE tasks SET status = ?1, candidate_sha = ?2, failure = NULL WHERE id = ?3",
+                params![CHECKED, candidate_sha, job.task_id],
+            )?;
+        }
+        let job = get_code_job(&transaction, job_id)?;
+        transaction.commit()?;
+        return Ok(job);
+    }
 
     if status == CodeJobStatus::Interrupted && task.status == TaskStatus::Admitted {
         transaction.execute(
@@ -798,7 +889,7 @@ pub fn mark_running_jobs_interrupted(connection: &mut Connection) -> Result<Vec<
     let mut statement = transaction.prepare(
         "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                 implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
+                repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms, manual_run \
          FROM code_jobs WHERE cleanup_pending = 1 ORDER BY id",
     )?;
     let jobs = statement
@@ -827,7 +918,7 @@ pub fn pending_cleanup_jobs(connection: &Connection, repository_id: i64) -> Resu
         "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                 implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
                 repair_review_id, repair_feedback, sync_base_sha, created_at_ms, \
-                finished_at_ms \
+                finished_at_ms, manual_run \
          FROM code_jobs WHERE repository_id = ?1 AND cleanup_pending = 1 ORDER BY id",
     )?;
     let rows = statement.query_map([repository_id], stored_code_job_row)?;
@@ -843,7 +934,7 @@ pub fn latest_code_job_for_task(connection: &Connection, task_id: i64) -> Result
         .query_row(
             "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                     implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                    repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
+                    repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms, manual_run \
              FROM code_jobs WHERE task_id = ?1 ORDER BY id DESC LIMIT 1",
             [task_id],
             stored_code_job_row,
@@ -858,7 +949,7 @@ pub fn get_code_job(connection: &Connection, id: i64) -> Result<CodeJob> {
         .query_row(
             "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                     implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                    repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
+                    repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms, manual_run \
              FROM code_jobs WHERE id = ?1",
             [id],
             stored_code_job_row,
@@ -875,7 +966,7 @@ pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<V
             let mut statement = connection.prepare(
                 "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                         implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                        repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
+                        repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms, manual_run \
                  FROM code_jobs WHERE task_id = ?1 ORDER BY id",
             )?;
             let rows = statement.query_map([task_id], stored_code_job_row)?;
@@ -887,7 +978,7 @@ pub fn list_code_jobs(connection: &Connection, task_id: Option<i64>) -> Result<V
             let mut statement = connection.prepare(
                 "SELECT id, repository_id, task_id, status, source_sha, candidate_sha, \
                         implementer_vm, verifier_vm, checks, failure, cleanup_pending, \
-                        repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms \
+                        repair_review_id, repair_feedback, sync_base_sha, created_at_ms, finished_at_ms, manual_run \
                  FROM code_jobs ORDER BY id",
             )?;
             let rows = statement.query_map([], stored_code_job_row)?;
@@ -916,6 +1007,7 @@ struct StoredCodeJob {
     sync_base_sha: Option<String>,
     created_at_ms: i64,
     finished_at_ms: Option<i64>,
+    manual_run: Option<String>,
 }
 
 impl StoredCodeJob {
@@ -940,6 +1032,11 @@ impl StoredCodeJob {
             sync_base_sha: self.sync_base_sha,
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at_ms,
+            manual_run: self
+                .manual_run
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
         })
     }
 }
@@ -962,6 +1059,7 @@ fn stored_code_job_row(row: &Row<'_>) -> rusqlite::Result<StoredCodeJob> {
         sync_base_sha: row.get(13)?,
         created_at_ms: row.get(14)?,
         finished_at_ms: row.get(15)?,
+        manual_run: row.get(16)?,
     })
 }
 
@@ -973,6 +1071,102 @@ mod tests {
 
     use crate::store::test_support::*;
     use crate::store::*;
+
+    #[test]
+    fn manual_feedback_keeps_the_verified_task_and_records_each_attempt() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let repository =
+            register_repository(&mut connection, "/tmp/manual-feedback").expect("repository");
+        let task = admit_task(
+            &mut connection,
+            repository.id,
+            SHA,
+            vec!["keep the original behavior".to_owned()],
+            TaskAuthorization::default(),
+        )
+        .expect("task");
+        let initial = start_code_job(&mut connection, repository.id, task.id, SHA, "test")
+            .expect("initial job");
+        finish_code_job(
+            &mut connection,
+            initial.id,
+            CodeJobStatus::Succeeded,
+            Some(CANDIDATE),
+            &[],
+            None,
+            false,
+        )
+        .expect("initial result");
+        let checked = get_task(&connection, task.id).expect("checked task");
+        let feedback = ManualRun::Feedback {
+            feedback: "Handle empty input".to_owned(),
+        };
+
+        let follow_up =
+            start_manual_code_job(&mut connection, task.id, CANDIDATE, &feedback, "test")
+                .expect("feedback job");
+        record_code_job_candidate(&mut connection, follow_up.id, REPAIRED).expect("freeze");
+        assert_eq!(
+            get_task(&connection, task.id).expect("running task"),
+            checked
+        );
+
+        let failed = finish_code_job(
+            &mut connection,
+            follow_up.id,
+            CodeJobStatus::Failed,
+            Some(REPAIRED),
+            &[],
+            Some("the acceptance check failed"),
+            false,
+        )
+        .expect("failed feedback job");
+        assert_eq!(failed.source_sha, CANDIDATE);
+        assert_eq!(failed.manual_run.as_ref(), Some(&feedback));
+        assert_eq!(
+            failed.failure.as_deref(),
+            Some("the acceptance check failed")
+        );
+        assert_eq!(
+            get_task(&connection, task.id).expect("task after failure"),
+            checked
+        );
+
+        let retry = start_manual_code_job(&mut connection, task.id, CANDIDATE, &feedback, "test")
+            .expect("retry feedback");
+        finish_code_job(
+            &mut connection,
+            retry.id,
+            CodeJobStatus::Succeeded,
+            Some(REPAIRED),
+            &[],
+            None,
+            false,
+        )
+        .expect("successful retry");
+        assert_eq!(
+            get_task(&connection, task.id).expect("task after retry"),
+            Task {
+                candidate_sha: Some(REPAIRED.to_owned()),
+                ..checked
+            }
+        );
+        let jobs = list_code_jobs(&connection, Some(task.id)).expect("history");
+        assert_eq!(
+            jobs.iter()
+                .map(|job| (job.id, job.status))
+                .collect::<Vec<_>>(),
+            [
+                (initial.id, CodeJobStatus::Succeeded),
+                (failed.id, CodeJobStatus::Failed),
+                (retry.id, CodeJobStatus::Succeeded),
+            ]
+        );
+        assert!(
+            start_manual_code_job(&mut connection, task.id, CANDIDATE, &feedback, "test").is_err()
+        );
+    }
 
     #[test]
     fn a_review_can_trigger_only_one_repair_code_job() {
