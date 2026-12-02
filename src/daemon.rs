@@ -465,7 +465,14 @@ async fn decide_task(
                     "an adopt decision belongs to an external head, not a review",
                 ));
             }
-            store::record_decision(connection, id, &input.sha, review_id, input.decision)
+            store::record_review_decision(
+                connection,
+                id,
+                &input.sha,
+                review_id,
+                input.decision,
+                state.mode == DaemonMode::Auto,
+            )
         }
         _ if !input.failed_run_ids.is_empty() => {
             if input.decision == TaskDecision::Adopt {

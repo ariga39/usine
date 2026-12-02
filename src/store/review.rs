@@ -1427,7 +1427,7 @@ pub fn mark_running_notify_jobs_interrupted(connection: &mut Connection) -> Resu
 /// The exact fact that owns one recorded decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DecisionTrigger {
-    Review(i64),
+    Review { id: i64, require_wakeup: bool },
     CheckFailure(Vec<i64>),
     ExternalHead,
 }
@@ -1462,7 +1462,7 @@ fn record_decision_for(
         TaskStatus::AwaitingDecision | TaskStatus::Checked
     ) && task.delivery_pending;
     match &trigger {
-        DecisionTrigger::Review(_) if !delivery_active => {
+        DecisionTrigger::Review { .. } if !delivery_active => {
             return Err(Error::conflict(format!(
                 "task {task_id} is {} and is not awaiting a decision",
                 task.status.as_str()
@@ -1524,8 +1524,15 @@ fn record_decision_for(
             "task {task_id} has no trusted delivery settings for a decision"
         ))
     })?;
+    let require_wakeup = !matches!(
+        trigger,
+        DecisionTrigger::Review {
+            require_wakeup: false,
+            ..
+        }
+    );
     let (review_id, failed_run_ids, description) = match trigger {
-        DecisionTrigger::Review(review_id) => {
+        DecisionTrigger::Review { id: review_id, .. } => {
             let review = transaction
                 .query_row(
                     "SELECT sha, state, author FROM github_reviews \
@@ -1602,23 +1609,25 @@ fn record_decision_for(
         DecisionTrigger::ExternalHead => (0, Vec::new(), format!("the external head {sha}")),
     };
     let encoded = encode_run_ids(&failed_run_ids)?;
-    let wakeup: i64 = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM notify_jobs \
-         WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND failed_run_ids = ?4 \
-           AND status = ?5)",
-        params![
-            task_id,
-            sha,
-            review_id,
-            encoded,
-            CodeJobStatus::Succeeded.as_str()
-        ],
-        |row| row.get(0),
-    )?;
-    if wakeup == 0 {
-        return Err(Error::conflict(format!(
-            "responsible orchestrator wakeup for {description} is not confirmed"
-        )));
+    if require_wakeup {
+        let wakeup: i64 = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notify_jobs \
+             WHERE task_id = ?1 AND sha = ?2 AND review_id = ?3 AND failed_run_ids = ?4 \
+               AND status = ?5)",
+            params![
+                task_id,
+                sha,
+                review_id,
+                encoded,
+                CodeJobStatus::Succeeded.as_str()
+            ],
+            |row| row.get(0),
+        )?;
+        if wakeup == 0 {
+            return Err(Error::conflict(format!(
+                "responsible orchestrator wakeup for {description} is not confirmed"
+            )));
+        }
     }
     if let Err(error) = transaction.execute(
         "INSERT INTO task_decisions \
@@ -1653,15 +1662,26 @@ fn record_decision_for(
 
 /// Record one `(sha, review_id)`-bound orchestrator decision.
 ///
-/// The decision is accepted only after a successful wakeup for that exact
-/// trusted `COMMENTED` review on the exact current head. It cannot change the
-/// review fact, repository trust, merge authority, or selected checks.
+/// Auto mode requires a delivered wakeup for the exact trusted `COMMENTED`
+/// review on the current head.
 pub fn record_decision(
     connection: &mut Connection,
     task_id: i64,
     sha: &str,
     review_id: i64,
     decision: TaskDecision,
+) -> Result<Task> {
+    record_review_decision(connection, task_id, sha, review_id, decision, true)
+}
+
+/// Manual mode records the same review decision from observed facts.
+pub(crate) fn record_review_decision(
+    connection: &mut Connection,
+    task_id: i64,
+    sha: &str,
+    review_id: i64,
+    decision: TaskDecision,
+    require_wakeup: bool,
 ) -> Result<Task> {
     if review_id <= 0 {
         return Err(Error::invalid(
@@ -1677,7 +1697,10 @@ pub fn record_decision(
         connection,
         task_id,
         sha,
-        DecisionTrigger::Review(review_id),
+        DecisionTrigger::Review {
+            id: review_id,
+            require_wakeup,
+        },
         decision,
     )
 }
@@ -2712,6 +2735,37 @@ mod tests {
         let task = get_task(&connection, task_id).expect("task");
         assert_eq!(task.status, TaskStatus::Checked);
         assert!(task.delivery_pending);
+    }
+
+    #[test]
+    fn manual_review_decisions_require_the_current_trusted_review_without_a_wakeup() {
+        let temporary = TempDir::new().expect("temp");
+        let mut connection = open(temporary.path()).expect("database");
+        let (task_id, _) = commented_ready(&mut connection);
+        for (sha, review_id) in [(STALE, 5), (CANDIDATE, 6)] {
+            assert!(matches!(
+                record_review_decision(
+                    &mut connection,
+                    task_id,
+                    sha,
+                    review_id,
+                    TaskDecision::Repair,
+                    false,
+                ),
+                Err(Error::Conflict(_))
+            ));
+        }
+        let task = record_review_decision(
+            &mut connection,
+            task_id,
+            CANDIDATE,
+            5,
+            TaskDecision::Repair,
+            false,
+        )
+        .expect("manual decision");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(list_notify_jobs(&connection, task_id).unwrap().is_empty());
     }
 
     #[test]
