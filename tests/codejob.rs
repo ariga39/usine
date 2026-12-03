@@ -2902,6 +2902,128 @@ fn manual_follow_up_feedback_keeps_the_task_contract_and_job_history() {
 }
 
 #[test]
+fn manual_sync_refuses_bound_rebase_and_still_synchronizes_local_tasks() {
+    let temporary = TempDir::new().expect("temp directory");
+    let fake = Fake::new(temporary.path());
+    let state = state_path(&temporary, "state");
+    let source = temporary.path().join("repository");
+    init_repository(&source);
+    let base = head_sha(&source);
+    let remote_path = temporary.path().join("remote.git");
+    let remote = remote_path.to_str().expect("remote path");
+    git(&source, &["init", "-q", "--bare", remote]);
+    git(&source, &["remote", "add", "origin", remote]);
+    git(&source, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git(
+        &source,
+        &[
+            "config",
+            &format!("url.{remote}.insteadOf"),
+            "https://github.com/acme/widgets.git",
+        ],
+    );
+
+    let daemon = Daemon::start_with(&state, &fake, MANUAL_DAEMON, &[]);
+    let repository = register(&state, &source)["id"]
+        .as_i64()
+        .expect("repository");
+    let repo = repository.to_string();
+    configure(&state, repository, "test -s implementation.txt", 60);
+    run_json(
+        &state,
+        &["repository", "update", &repo, "--base-branch", "main"],
+    );
+    let local = admit(&state, repository, &base, &["keep the implementation"]);
+    let local_initial = run_task(&state, &local);
+    assert!(local_initial["task"]["delivery"].is_null());
+
+    configure_delivery(&state, repository, "acme", "widgets", "main");
+    run_json(
+        &state,
+        &["repository", "update", &repo, "--merge-method", "rebase"],
+    );
+    let bound = admit(&state, repository, &base, &["keep the implementation"]);
+    let verified = run_task(&state, &bound)["task"].clone();
+    assert_eq!(verified["delivery"]["merge_method"], "rebase");
+    let task_id = bound["id"].as_i64().expect("task ID");
+    let id = task_id.to_string();
+
+    git(
+        &source,
+        &[
+            "-c",
+            "user.name=Upstream Test",
+            "-c",
+            "user.email=upstream@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "advance target",
+        ],
+    );
+    git(&source, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let upstream = head_sha(&source);
+
+    let calls = fake.calls();
+    for repository_method in ["rebase", "squash"] {
+        run_json(
+            &state,
+            &[
+                "repository",
+                "update",
+                &repo,
+                "--merge-method",
+                repository_method,
+            ],
+        );
+        let diagnostic = failure(&state, &["task", "run", &id, "--sync-base"]);
+        assert!(diagnostic.contains("merge-commit synchronization is not supported for a Task bound to merge_method: rebase"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("fresh Task from the updated target branch"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("squash or merge for future Tasks"),
+            "{diagnostic}"
+        );
+        assert_eq!(task_get(&state, &bound), verified);
+        assert_eq!(fake.calls(), calls);
+        let connection = store::open(&state).expect("database");
+        assert_eq!(
+            store::list_code_jobs(&connection, Some(task_id))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    run_json(
+        &state,
+        &["repository", "update", &repo, "--merge-method", "rebase"],
+    );
+    let local_id = local["id"].as_i64().expect("task ID").to_string();
+    let synced = run_json(&state, &["task", "run", &local_id, "--sync-base"]);
+    assert_eq!(synced["job"]["status"], "succeeded", "{}", synced["job"]);
+    assert_eq!(
+        synced["job"]["source_sha"],
+        local_initial["task"]["candidate_sha"]
+    );
+    assert_eq!(synced["job"]["sync_base_sha"], upstream);
+    assert!(synced["task"]["delivery"].is_null());
+    assert_eq!(
+        fake.calls().len() - calls.len(),
+        2,
+        "a clean sync launches only the verifier and cleans up"
+    );
+    let candidate = synced["task"]["candidate_sha"].as_str().expect("candidate");
+    git(
+        &source,
+        &["merge-base", "--is-ancestor", &upstream, candidate],
+    );
+    assert!(daemon.shutdown().success());
+}
+
+#[test]
 fn manual_follow_up_sync_uses_the_bound_pr_base_after_repository_defaults_change() {
     let temporary = TempDir::new().expect("temp directory");
     let fake = Fake::new(temporary.path());
