@@ -262,6 +262,8 @@ impl DeliveryRuntime {
                 )));
             }
             None => {
+                let title = pull_request_title(task, common_dir).await?;
+                let body = pull_request_body(task, checks);
                 if control.cancel.is_cancelled() || control.shutdown.is_cancelled() {
                     return Err(interrupted_error(control));
                 }
@@ -274,8 +276,6 @@ impl DeliveryRuntime {
                         task.id
                     )));
                 }
-                let title = pull_request_title(task, common_dir).await?;
-                let body = pull_request_body(task, checks);
                 match client
                     .create_pull_request(
                         &settings.owner,
@@ -303,6 +303,13 @@ impl DeliveryRuntime {
                 }
             }
         };
+        if task.pr_number.is_some() && task.published_sha.as_deref() != Some(expected_sha) {
+            let mut comment = format!("Usine republished frozen SHA `{expected_sha}`.\n\n");
+            append_local_verification(&mut comment, checks);
+            client
+                .post_issue_comment(&settings.owner, &settings.name, pull.number, &comment)
+                .await?;
+        }
         // The successful non-force push moved the task branch to the expected
         // commit, so the same open pull request now heads that exact commit.
         // Persist the publication and its bound PR facts together so a crash
@@ -1666,6 +1673,11 @@ fn pull_request_body(task: &Task, checks: &[CheckEvidence]) -> String {
         body.push_str("## Frozen candidate\n\n");
         body.push_str(&format!("Frozen SHA: `{candidate}`\n\n"));
     }
+    append_local_verification(&mut body, checks);
+    body
+}
+
+fn append_local_verification(body: &mut String, checks: &[CheckEvidence]) {
     body.push_str("## Local verification\n\n");
     if checks.is_empty() {
         body.push_str("No local check evidence was recorded.\n");
@@ -1683,7 +1695,6 @@ fn pull_request_body(task: &Task, checks: &[CheckEvidence]) -> String {
             ));
         }
     }
-    body
 }
 
 #[derive(Debug)]
@@ -2241,7 +2252,7 @@ mod tests {
 
     use axum::extract::State;
     use axum::http::StatusCode;
-    use axum::routing::{get, put};
+    use axum::routing::{get, post, put};
     use axum::{Json, Router};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -2347,6 +2358,8 @@ exit 0
         pulls: Arc<Mutex<Vec<Value>>>,
         reviews: Arc<Mutex<Vec<Value>>>,
         comments: Arc<Mutex<Vec<Value>>>,
+        issue_comments: Arc<Mutex<Vec<Value>>>,
+        issue_comment_failure: Arc<AtomicBool>,
         checks: Arc<Mutex<Vec<Value>>>,
         review_error: Arc<Mutex<Option<StatusCode>>>,
         pull_search_failure: Arc<AtomicBool>,
@@ -2408,6 +2421,24 @@ exit 0
         Json(Value::Array(
             state.comments.lock().expect("comments").clone(),
         ))
+    }
+
+    async fn post_issue_comment(
+        State(state): State<FakeGitHub>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        if state.issue_comment_failure.swap(false, Ordering::SeqCst) {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "message": "comments unavailable" })),
+            );
+        }
+        state
+            .issue_comments
+            .lock()
+            .expect("issue comments")
+            .push(body);
+        (StatusCode::CREATED, Json(json!({ "id": 1 })))
     }
 
     async fn create_pull(
@@ -2625,6 +2656,8 @@ exit 0
         remote: Arc<Mutex<Vec<Value>>>,
         reviews: Arc<Mutex<Vec<Value>>>,
         comments: Arc<Mutex<Vec<Value>>>,
+        issue_comments: Arc<Mutex<Vec<Value>>>,
+        issue_comment_failure: Arc<AtomicBool>,
         checks: Arc<Mutex<Vec<Value>>>,
         review_error: Arc<Mutex<Option<StatusCode>>>,
         pull_search_failure: Arc<AtomicBool>,
@@ -2713,12 +2746,17 @@ exit 0
             )
             .expect("settings");
             assert_eq!(base.len(), 40);
-            let task = admit_task(
+            let task = store::admit_task_with(
                 &mut connection,
-                repository.id,
-                &base,
-                Vec::new(),
-                TaskAuthorization { merge },
+                &store::NewTask {
+                    repository_id: repository.id,
+                    base_sha: base.clone(),
+                    title: Some("Verify publication".to_owned()),
+                    instructions: Some("Keep the proposed change reviewable.".to_owned()),
+                    acceptance: vec!["The candidate passes local checks.".to_owned()],
+                    acceptance_checks: Vec::new(),
+                    authorization: TaskAuthorization { merge },
+                },
             )
             .expect("task");
             let job = start_code_job(&mut connection, repository.id, task.id, &base, &namespace)
@@ -2729,7 +2767,14 @@ exit 0
                 job.id,
                 CodeJobStatus::Succeeded,
                 Some(&candidate),
-                &[],
+                &[store::CheckEvidence {
+                    id: "project".to_owned(),
+                    kind: store::CheckKind::Project,
+                    command: "true".to_owned(),
+                    status: store::CheckStatus::Passed,
+                    exit_code: Some(0),
+                    output: String::new(),
+                }],
                 None,
                 false,
             )
@@ -2751,6 +2796,8 @@ exit 0
                 pulls: Arc::new(Mutex::new(Vec::new())),
                 reviews: Arc::new(Mutex::new(Vec::new())),
                 comments: Arc::new(Mutex::new(Vec::new())),
+                issue_comments: Arc::new(Mutex::new(Vec::new())),
+                issue_comment_failure: Arc::new(AtomicBool::new(false)),
                 checks: Arc::new(Mutex::new(Vec::new())),
                 review_error: Arc::new(Mutex::new(None)),
                 pull_search_failure: Arc::new(AtomicBool::new(false)),
@@ -2779,6 +2826,7 @@ exit 0
                 .route("/repos/o/r/pulls/1", get(get_pull).patch(update_pull))
                 .route("/repos/o/r/pulls/1/reviews", get(list_reviews))
                 .route("/repos/o/r/pulls/1/comments", get(list_comments))
+                .route("/repos/o/r/issues/1/comments", post(post_issue_comment))
                 .route("/repos/o/r/commits/{sha}/check-runs", get(list_checks))
                 .route("/repos/o/r/pulls/1/merge", put(merge_pull))
                 .with_state(fake.clone());
@@ -2807,6 +2855,8 @@ exit 0
                 remote: fake.pulls,
                 reviews: fake.reviews,
                 comments: fake.comments,
+                issue_comments: fake.issue_comments,
+                issue_comment_failure: fake.issue_comment_failure,
                 checks: fake.checks,
                 review_error: fake.review_error,
                 pull_search_failure: fake.pull_search_failure,
@@ -3025,6 +3075,36 @@ exit 0
     }
 
     impl Fixture {
+        fn edit_pull_metadata(&self) {
+            let mut pulls = self.remote.lock().expect("pulls");
+            pulls[0]["title"] = json!("Edited pull request title");
+            pulls[0]["body"] =
+                json!("## Review notes\n\n- [x] Keep [this link](https://example.invalid)");
+        }
+
+        fn assert_pull_metadata_preserved(&self) {
+            assert!(self.updates.lock().expect("updates").is_empty());
+            let pulls = self.remote.lock().expect("pulls");
+            assert_eq!(pulls[0]["title"], "Edited pull request title");
+            assert_eq!(
+                pulls[0]["body"],
+                "## Review notes\n\n- [x] Keep [this link](https://example.invalid)"
+            );
+        }
+
+        fn assert_republish_comment(&self, sha: &str, check: &str) {
+            let comments = self.issue_comments.lock().expect("issue comments");
+            assert_eq!(comments.len(), 1);
+            let body = comments[0]["body"].as_str().expect("body");
+            assert!(body.contains(&format!("frozen SHA `{sha}`")), "{body}");
+            assert!(body.contains(check), "{body}");
+        }
+
+        fn assert_no_issue_comments(&self) {
+            let comments = self.issue_comments.lock().expect("issue comments");
+            assert!(comments.is_empty(), "{comments:?}");
+        }
+
         fn approve(&self) {
             *self.reviews.lock().expect("reviews") = vec![json!({
                 "id": 1,
@@ -3163,6 +3243,21 @@ exit 0
             .publish(fixture.task_id, &fixture.candidate, &control)
             .await
             .expect("first publish");
+        {
+            let pulls = fixture.remote.lock().expect("pulls");
+            assert_eq!(pulls[0]["title"], "Verify publication");
+            let body = pulls[0]["body"].as_str().expect("body");
+            for expected in [
+                "## Instructions\n\nKeep the proposed change reviewable.",
+                "## Acceptance\n\n- [ ] The candidate passes local checks.",
+                &format!("Frozen SHA: `{}`", fixture.candidate),
+                "## Local verification\n\n- passed project check `project`: `true`",
+            ] {
+                assert!(body.contains(expected), "{body}");
+            }
+        }
+        fixture.assert_no_issue_comments();
+        fixture.edit_pull_metadata();
         fixture
             .runtime
             .publish(fixture.task_id, &fixture.candidate, &control)
@@ -3170,7 +3265,8 @@ exit 0
             .expect("retry publish");
         assert_eq!(fixture.creates.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
-        assert!(fixture.updates.lock().expect("updates").is_empty());
+        fixture.assert_pull_metadata_preserved();
+        fixture.assert_no_issue_comments();
         let branch = fixture
             .runtime
             .engine
@@ -3211,6 +3307,7 @@ exit 0
 
         assert_eq!(fixture.creates.load(Ordering::SeqCst), 1);
         assert!(fixture.updates.lock().expect("updates").is_empty());
+        fixture.assert_no_issue_comments();
         let pulls = fixture.remote.lock().expect("pulls");
         assert_eq!(pulls.len(), 1);
         assert_eq!(pulls[0]["title"], "Concurrent PR");
@@ -3223,7 +3320,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn a_transient_pull_lookup_after_push_retries_the_same_branch_and_pull_request() {
+    async fn transient_publication_failures_retry_the_same_branch_and_pull_request() {
         let fixture = Fixture::new(false).await;
         let control = RunControl::detached();
         fixture
@@ -3333,6 +3430,25 @@ exit 0
             "reconciliation must retry the unrecorded publication instead of failing the Task"
         );
 
+        fixture.issue_comment_failure.store(true, Ordering::SeqCst);
+        let error = fixture
+            .runtime
+            .publish(fixture.task_id, &repaired, &control)
+            .await
+            .expect_err("the issue comment endpoint is transiently unavailable");
+        assert!(error.is_transient(), "{error}");
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .expect("task");
+        assert_eq!(task.status, TaskStatus::Checked);
+        assert!(task.delivery_pending);
+        assert_eq!(
+            task.published_sha.as_deref(),
+            Some(fixture.candidate.as_str())
+        );
+
         fixture
             .runtime
             .publish(fixture.task_id, &repaired, &control)
@@ -3348,6 +3464,7 @@ exit 0
         assert_eq!(task.pr_number, Some(1));
         assert_eq!(task.branch.as_deref(), Some(branch.as_str()));
         assert_eq!(fixture.creates.load(Ordering::SeqCst), 1);
+        fixture.assert_republish_comment(&repaired, "No local check evidence was recorded.");
         assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
         assert_eq!(
             git(
@@ -3985,11 +4102,20 @@ exit 0
         assert_eq!(synced["job"]["status"], "succeeded", "{synced}");
         let candidate = synced["task"]["candidate_sha"].as_str().unwrap();
         assert_ne!(candidate, fixture.candidate);
+        fixture.edit_pull_metadata();
         let (status, republished) = post("publish", json!({})).await;
         assert_eq!(status, StatusCode::OK, "{republished}");
         assert_eq!(republished["pr_number"], published["pr_number"]);
         assert_eq!(republished["branch"], published["branch"]);
+        assert_eq!(republished["published_sha"], candidate);
         assert_eq!(fixture.creates.load(Ordering::SeqCst), 1);
+        fixture.assert_pull_metadata_preserved();
+        fixture.assert_republish_comment(candidate, "passed project check `project`: `true`");
+        let (status, retried) = post("publish", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{retried}");
+        assert_eq!(retried["published_sha"], candidate);
+        fixture.assert_pull_metadata_preserved();
+        fixture.assert_republish_comment(candidate, "passed project check `project`: `true`");
         let branch = published["branch"].as_str().unwrap();
         assert_eq!(
             git(
@@ -7016,7 +7142,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn a_verified_repair_updates_the_same_pull_request_without_force() {
+    async fn auto_delivery_posts_verified_repair_evidence_on_the_same_pull_request() {
         let fixture = Fixture::new(false).await;
         let control = RunControl::detached();
         fixture
@@ -7161,18 +7287,39 @@ exit 0
             }
         );
 
-        fixture
-            .runtime
-            .publish(fixture.task_id, &repaired, &control)
-            .await
-            .expect("publish repair");
+        fixture.edit_pull_metadata();
+        let coordinator = Arc::new(crate::coordinator::Coordinator::with_delivery(
+            Arc::clone(&fixture.runtime.engine),
+            2,
+            Arc::clone(&fixture.runtime),
+        ));
+        coordinator.start();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let task = fixture
+                    .runtime
+                    .engine
+                    .with(|connection| store::get_task(connection, fixture.task_id))
+                    .expect("task");
+                if task.published_sha.as_deref() == Some(repaired.as_str()) {
+                    break;
+                }
+                assert_eq!(task.status, TaskStatus::Checked, "{:?}", task.failure);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the auto coordinator published the repair");
+        coordinator.shutdown().await;
         assert_eq!(
             fixture.creates.load(Ordering::SeqCst),
             1,
             "repair must reuse the existing pull request"
         );
         assert_eq!(fixture.remote.lock().expect("pulls").len(), 1);
-        assert!(fixture.updates.lock().expect("updates").is_empty());
+        fixture.assert_pull_metadata_preserved();
+        fixture
+            .assert_republish_comment(&repaired, "passed acceptance check `repair-check`: `true`");
         let branch = fixture
             .runtime
             .engine

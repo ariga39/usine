@@ -200,6 +200,28 @@ impl GitHubClient {
         Ok(pull.into_observation())
     }
 
+    pub async fn post_issue_comment(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        body: &str,
+    ) -> Result<()> {
+        let url = self.repository_url(owner, name, &format!("/issues/{number}/comments"));
+        let response = self
+            .http
+            .post(url)
+            .headers(self.headers()?)
+            .json(&serde_json::json!({ "body": body }))
+            .send()
+            .await
+            .map_err(request_error)?;
+        if !response.status().is_success() {
+            return Err(self.status_error(response).await);
+        }
+        Ok(())
+    }
+
     pub async fn get_pull_request(
         &self,
         owner: &str,
