@@ -3589,6 +3589,134 @@ exit 0
     }
 
     #[tokio::test]
+    async fn auto_rebase_preserves_merge_and_rejection_classification_without_sync_jobs() {
+        use tokio::time::{Duration, sleep, timeout};
+
+        for (mergeability, rejection, failure) in [
+            ("behind", None, None),
+            ("dirty", None, Some("merge_method: rebase")),
+            (
+                "behind",
+                Some(StatusCode::METHOD_NOT_ALLOWED),
+                Some("merge_method: rebase"),
+            ),
+            (
+                "behind",
+                Some(StatusCode::CONFLICT),
+                Some("merge_method: rebase"),
+            ),
+            (
+                "clean",
+                Some(StatusCode::METHOD_NOT_ALLOWED),
+                Some("405 Method Not Allowed"),
+            ),
+        ] {
+            let fixture = Fixture::with_merge_method(true, store::MergeMethod::Rebase).await;
+            let engine = &fixture.runtime.engine;
+            let vm_launch = fixture._temporary.path().join("unexpected-vm-launch");
+            write_executable(
+                &fixture._temporary.path().join("msb"),
+                "#!/bin/sh\n[ \"$1\" != run ] || touch \"${0%/*}/unexpected-vm-launch\"\n",
+            );
+            fixture
+                .runtime
+                .publish(fixture.task_id, &fixture.candidate, &RunControl::detached())
+                .await
+                .expect("publish");
+            let base = advance_main(&fixture, mergeability == "dirty");
+            {
+                let mut pulls = fixture.remote.lock().unwrap();
+                pulls[0]["base"]["sha"] = json!(base);
+                pulls[0]["mergeable_state"] = json!(mergeability);
+            }
+            fixture.approve();
+            fixture.merge_not_mergeable.store(
+                rejection == Some(StatusCode::METHOD_NOT_ALLOWED),
+                Ordering::SeqCst,
+            );
+            fixture
+                .merge_conflict
+                .store(rejection == Some(StatusCode::CONFLICT), Ordering::SeqCst);
+            fixture
+                .runtime
+                .observe_all()
+                .await
+                .expect("observe approval");
+
+            let coordinator = Arc::new(crate::coordinator::Coordinator::with_delivery(
+                Arc::clone(engine),
+                2,
+                Arc::clone(&fixture.runtime),
+            ));
+            coordinator.start();
+            let task = timeout(Duration::from_secs(5), async {
+                loop {
+                    let task = engine
+                        .with(|connection| store::get_task(connection, fixture.task_id))
+                        .unwrap();
+                    if task.status.is_terminal() {
+                        break task;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("automatic delivery settles");
+            coordinator.shutdown().await;
+
+            assert_eq!(
+                task.candidate_sha.as_deref(),
+                Some(fixture.candidate.as_str())
+            );
+            assert!(!task.delivery_pending);
+            if let Some(failure) = failure {
+                assert_eq!(task.status, TaskStatus::Failed);
+                let recorded = task.failure.as_deref().expect("Task failure");
+                assert!(recorded.contains(failure), "{recorded}");
+                if failure == "merge_method: rebase" {
+                    assert!(
+                        recorded.contains("fresh Task from the updated target branch"),
+                        "{recorded}"
+                    );
+                }
+            } else {
+                assert_eq!(task.status, TaskStatus::Merged);
+            }
+            let merges = fixture.merges.lock().unwrap();
+            assert_eq!(merges.len(), usize::from(mergeability != "dirty"));
+            if let Some(merge) = merges.first() {
+                assert_eq!(merge["merge_method"], "rebase");
+                assert_eq!(merge["sha"], fixture.candidate);
+            }
+            let (jobs, recorded_sync_requests) = engine
+                .with(|connection| {
+                    let jobs = store::list_code_jobs(connection, Some(fixture.task_id))?;
+                    let recorded_sync_requests: usize = connection.query_row(
+                    "SELECT COUNT(*) FROM delivery_jobs WHERE task_id = ?1 AND sync_base_sha = ?2",
+                    rusqlite::params![fixture.task_id, base],
+                    |row| row.get(0),
+                )?;
+                    Ok((jobs, recorded_sync_requests))
+                })
+                .unwrap();
+            assert_eq!(
+                recorded_sync_requests,
+                usize::from(mergeability == "behind" && rejection.is_some())
+            );
+            assert_eq!(jobs.len(), 1, "only the initial verification exists");
+            assert!(!vm_launch.exists(), "auto must launch zero sync VMs");
+            assert_eq!(
+                git(
+                    &fixture.remote_path,
+                    &["rev-parse", &format!("refs/heads/{}", task.branch.unwrap())]
+                ),
+                fixture.candidate,
+                "auto must push no sync commit"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_base_conflict_requests_synchronization_without_failing_the_task() {
         let fixture = Fixture::new(true).await;
         let control = RunControl::detached();
@@ -3880,14 +4008,47 @@ exit 0
     #[tokio::test]
     async fn sync_code_job_resolves_conflicts_verifies_and_publishes_to_the_same_pr() {
         let fixture = Fixture::new(true).await;
+        resolve_and_republish_conflicting_pr(&fixture).await;
+    }
+
+    #[tokio::test]
+    async fn squash_merges_a_republished_conflict_resolution_after_fresh_approval() {
+        let fixture = Fixture::with_merge_method(true, store::MergeMethod::Squash).await;
+        let merged = resolve_and_republish_conflicting_pr(&fixture).await;
+        fixture.approve();
+        fixture.reviews.lock().unwrap()[0]["commit_id"] = json!(merged);
+        fixture
+            .runtime
+            .merge(fixture.task_id, &merged, 1, &RunControl::detached())
+            .await
+            .expect("squash merge the approved synchronized head");
+        let merges = fixture.merges.lock().unwrap();
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0]["merge_method"], "squash");
+        assert_eq!(merges[0]["sha"], merged);
+        let task = fixture
+            .runtime
+            .engine
+            .with(|connection| store::get_task(connection, fixture.task_id))
+            .unwrap();
+        assert_eq!(task.status, TaskStatus::Merged);
+        assert_eq!(task.pr_number, Some(1));
+    }
+
+    async fn resolve_and_republish_conflicting_pr(fixture: &Fixture) -> String {
         fixture
             .runtime
             .publish(fixture.task_id, &fixture.candidate, &RunControl::detached())
             .await
             .expect("publish candidate");
-        let base_sha = advance_main(&fixture, true);
-        prepare_sync_task(&fixture, &base_sha, "grep -q resolved README.md");
-        use_fake_implementer(&fixture);
+        {
+            let mut pulls = fixture.remote.lock().unwrap();
+            pulls[0]["title"] = json!("Human-edited title");
+            pulls[0]["body"] = json!("- [x] Keep this checklist");
+        }
+        let base_sha = advance_main(fixture, true);
+        prepare_sync_task(fixture, &base_sha, "grep -q resolved README.md");
+        use_fake_implementer(fixture);
         // A COMMENTED-only review leaves the Task awaiting a decision while
         // the pull request conflicts. Synchronization must accept that state.
         fixture
@@ -3914,8 +4075,8 @@ exit 0
             })
             .expect("awaiting decision");
 
-        let job = run_sync_code_job(&fixture, &base_sha).await;
-        let merged = assert_sync_result(&fixture, &job, &base_sha, "grep -q resolved README.md");
+        let job = run_sync_code_job(fixture, &base_sha).await;
+        let merged = assert_sync_result(fixture, &job, &base_sha, "grep -q resolved README.md");
         assert_eq!(
             git(
                 &fixture.repository_path,
@@ -3924,12 +4085,21 @@ exit 0
             "resolved",
             "the implementer's conflict resolution must be the verified candidate"
         );
-        publish_sync_result(&fixture, &merged).await;
+        publish_sync_result(fixture, &merged).await;
+        assert!(fixture.updates.lock().unwrap().is_empty());
+        {
+            let mut pulls = fixture.remote.lock().unwrap();
+            assert_eq!(pulls[0]["title"], "Human-edited title");
+            assert_eq!(pulls[0]["body"], "- [x] Keep this checklist");
+            pulls[0]["head"]["sha"] = json!(merged);
+            pulls[0]["base"]["sha"] = json!(base_sha);
+        }
         assert_eq!(
             fixture.decision(),
             crate::reconcile::Decision::Idle,
             "the synchronized head waits for a fresh review without retrying"
         );
+        merged
     }
 
     #[tokio::test]

@@ -31,7 +31,7 @@ the image, project check, commit author, GitHub owner and name, target branch,
 merge method, trusted reviewer logins, and selected check names. Confirm the
 settings and integration authority before admitting work. Configure `squash`
 or `merge` if future Tasks need in-PR target synchronization. Each delivery
-Task keeps the settings bound at admission.
+Task keeps the settings bound when its initial candidate passes verification.
 
 ## Admit, verify, and publish
 
