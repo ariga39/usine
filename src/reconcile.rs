@@ -27,6 +27,12 @@ pub enum Decision {
         expected_sha: String,
         base_sha: String,
     },
+    /// Settle an incompatible automatic sync for an exact candidate and base.
+    RefuseSyncCodeJob {
+        task_id: i64,
+        expected_sha: String,
+        base_sha: String,
+    },
     /// Wake the responsible orchestrator once for one `COMMENTED` review.
     StartNotifyJob {
         task_id: i64,
@@ -369,12 +375,21 @@ pub fn decide_all(snapshot: &RepositorySnapshot) -> Vec<Decision> {
             continue;
         };
         let decision = decide_delivery(settings, delivery);
-        if let (Decision::StartSyncCodeJob { .. }, Some(failure)) =
-            (&decision, delivery.task.merge_commit_sync_conflict())
-        {
-            decisions.push(Decision::FailTask {
+        if let (
+            Decision::StartSyncCodeJob {
+                expected_sha,
+                base_sha,
+                ..
+            },
+            true,
+        ) = (
+            &decision,
+            delivery.task.merge_commit_sync_conflict().is_some(),
+        ) {
+            decisions.push(Decision::RefuseSyncCodeJob {
                 task_id,
-                failure: failure.to_owned(),
+                expected_sha: expected_sha.clone(),
+                base_sha: base_sha.clone(),
             });
             continue;
         }
@@ -2094,12 +2109,14 @@ mod tests {
             super::decide_delivery(delivery.task.delivery.as_ref().unwrap(), delivery),
             Decision::StartSyncCodeJob { .. }
         ));
-        assert!(matches!(
+        assert_eq!(
             decide(&snapshot),
-            Decision::FailTask { task_id: 7, failure }
-                if failure.contains("merge_method: rebase")
-                    && failure.contains("fresh Task from the updated target branch")
-        ));
+            Decision::RefuseSyncCodeJob {
+                task_id: 7,
+                expected_sha: CANDIDATE.to_owned(),
+                base_sha: BASE.to_owned(),
+            }
+        );
     }
 
     #[test]

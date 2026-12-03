@@ -26,7 +26,7 @@ enum RunKind {
     CodeJob,
     /// An explicit follow-up job for a verified Task.
     ManualCodeJob,
-    /// Publication or observation work that needs no local VM.
+    /// Delivery work that needs no local VM.
     Delivery,
     /// A GitHub merge; at most one runs per repository.
     Merge,
@@ -600,6 +600,11 @@ impl Coordinator {
                     },
                 );
             }
+            Decision::RefuseSyncCodeJob {
+                task_id,
+                expected_sha,
+                base_sha,
+            } => self.settle_sync_refusal(repository_id, task_id, expected_sha, base_sha)?,
             Decision::StartNotifyJob {
                 task_id,
                 sha,
@@ -693,6 +698,39 @@ impl Coordinator {
             }
         }
         Ok(())
+    }
+
+    fn settle_sync_refusal(
+        &self,
+        repository_id: i64,
+        task_id: i64,
+        expected_sha: String,
+        base_sha: String,
+    ) -> Result<()> {
+        let Claim::Claimed(_) = self.claim(task_id, repository_id, RunKind::Delivery, false) else {
+            return Ok(());
+        };
+        let requested = Decision::StartSyncCodeJob {
+            task_id,
+            expected_sha,
+            base_sha,
+        };
+        let result = self.engine.with(|connection| {
+            let task = store::get_task(connection, task_id)?;
+            let snapshot = store::load_delivery_task(connection, task)?;
+            let (Some(settings), Some(failure)) = (
+                snapshot.task.delivery.as_ref(),
+                snapshot.task.merge_commit_sync_conflict(),
+            ) else {
+                return Ok(());
+            };
+            if reconcile::decide_delivery(settings, &snapshot) == requested {
+                store::fail_delivery_task(connection, task_id, failure)?;
+            }
+            Ok(())
+        });
+        self.finish_run(task_id, result.is_ok());
+        result
     }
 
     fn start_notify(
@@ -1268,6 +1306,122 @@ mod tests {
             },
             &Error::internal("malformed GitHub response")
         ));
+    }
+
+    #[tokio::test]
+    async fn rebase_sync_refusal_waits_for_the_active_check_failure_repair() {
+        use store::test_support::{REPAIRED, STALE, check_failure_ready};
+
+        let (_temporary, coordinator) = claim_coordinator(2);
+        let engine = &coordinator.engine;
+        let (task_id, repository_id) = engine
+            .with(|connection| {
+                let (task_id, repository_id) = check_failure_ready(connection);
+                store::set_repository_configuration(
+                    connection,
+                    repository_id,
+                    &store::RepositoryConfiguration {
+                        image: "image".to_owned(),
+                        max_duration_seconds: 60,
+                        project_check: store::ProjectCheck {
+                            command: "true".to_owned(),
+                            timeout_ms: 1000,
+                        },
+                    },
+                )?;
+                connection.execute(
+                    "UPDATE tasks SET merge_authorized = 1, \
+                     delivery = json_set(delivery, '$.merge_method', 'rebase') WHERE id = ?1",
+                    [task_id],
+                )?;
+                let wake = store::start_check_failure_notify_job(
+                    connection,
+                    repository_id,
+                    task_id,
+                    CANDIDATE,
+                    &[10],
+                )?
+                .expect("CI failure wakeup");
+                store::finish_notify_job(connection, wake.id, CodeJobStatus::Succeeded, None)?;
+                store::record_check_failure_decision(
+                    connection,
+                    task_id,
+                    CANDIDATE,
+                    &[10],
+                    store::TaskDecision::Repair,
+                )?;
+                Ok((task_id, repository_id))
+            })
+            .unwrap();
+
+        let Claim::Claimed(repair_run) =
+            coordinator.claim(task_id, repository_id, RunKind::CodeJob, false)
+        else {
+            panic!("repair must claim the Task");
+        };
+        let repair = engine.with(|connection| {
+            let repair = store::start_check_failure_repair_code_job(
+                connection, repository_id, task_id, CANDIDATE, &[10], "test",
+            )?.expect("CI failure repair");
+            connection.execute(
+                "UPDATE pull_requests SET base_sha = ?1, mergeable_state = 'dirty' WHERE task_id = ?2",
+                rusqlite::params![STALE, task_id],
+            )?;
+            Ok(repair)
+        }).unwrap();
+
+        let refusal = engine
+            .with(|connection| {
+                let snapshots = store::reconciliation_snapshots(connection)?;
+                Ok(crate::reconcile::decide(&snapshots[0]))
+            })
+            .unwrap();
+        coordinator.reconcile().await.unwrap();
+        let task = engine
+            .with(|connection| store::get_task(connection, task_id))
+            .unwrap();
+        assert_eq!(task.status, TaskStatus::Checked, "{:?}", task.failure);
+        assert!(task.delivery_pending);
+        assert!(!repair_run.finished.is_cancelled());
+
+        engine
+            .with(|connection| {
+                store::record_code_job_candidate(connection, repair.id, REPAIRED)?;
+                store::finish_code_job(
+                    connection,
+                    repair.id,
+                    CodeJobStatus::Succeeded,
+                    Some(REPAIRED),
+                    &[],
+                    None,
+                    false,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        coordinator.finish_run(task_id, true);
+        coordinator.dispatch(repository_id, refusal).unwrap();
+        coordinator.reconcile().await.unwrap();
+
+        engine
+            .with(|connection| {
+                let task = store::get_task(connection, task_id)?;
+                assert_eq!(task.status, TaskStatus::Checked, "{:?}", task.failure);
+                assert!(task.delivery_pending);
+                assert_eq!(task.candidate_sha.as_deref(), Some(REPAIRED));
+                assert_eq!(task.published_sha.as_deref(), Some(CANDIDATE));
+                let jobs = store::list_code_jobs(connection, Some(task_id))?;
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].status, CodeJobStatus::Succeeded);
+                assert!(jobs[0].sync_base_sha.is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            coordinator.active_run(task_id).unwrap().kind,
+            RunKind::Delivery
+        );
+        coordinator.shutdown().await;
     }
 
     #[tokio::test]

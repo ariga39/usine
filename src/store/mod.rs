@@ -14,7 +14,7 @@ mod schema;
 mod task;
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 pub use campaign::*;
 pub use codejob::*;
