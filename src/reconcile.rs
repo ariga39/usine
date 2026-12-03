@@ -369,6 +369,15 @@ pub fn decide_all(snapshot: &RepositorySnapshot) -> Vec<Decision> {
             continue;
         };
         let decision = decide_delivery(settings, delivery);
+        if let (Decision::StartSyncCodeJob { .. }, Some(failure)) =
+            (&decision, delivery.task.merge_commit_sync_conflict())
+        {
+            decisions.push(Decision::FailTask {
+                task_id,
+                failure: failure.to_owned(),
+            });
+            continue;
+        }
         let needs_author = matches!(
             decision,
             Decision::StartRepairCodeJob { .. }
@@ -2061,6 +2070,36 @@ mod tests {
             },
             "a behind PR may still merge; sync waits for a real rejection"
         );
+    }
+
+    #[test]
+    fn auto_refuses_rebase_sync_only_when_the_delivery_verdict_requests_it() {
+        let mut snapshot = merge_ready_snapshot();
+        snapshot
+            .delivery_task_mut()
+            .unwrap()
+            .task
+            .delivery
+            .as_mut()
+            .unwrap()
+            .merge_method = crate::store::MergeMethod::Rebase;
+        set_base(&mut snapshot, "behind");
+        assert!(matches!(decide(&snapshot), Decision::StartMergeJob { .. }));
+
+        let delivery = snapshot.delivery_task_mut().unwrap();
+        delivery
+            .sync_requests
+            .push((CANDIDATE.to_owned(), BASE.to_owned()));
+        assert!(matches!(
+            super::decide_delivery(delivery.task.delivery.as_ref().unwrap(), delivery),
+            Decision::StartSyncCodeJob { .. }
+        ));
+        assert!(matches!(
+            decide(&snapshot),
+            Decision::FailTask { task_id: 7, failure }
+                if failure.contains("merge_method: rebase")
+                    && failure.contains("fresh Task from the updated target branch")
+        ));
     }
 
     #[test]

@@ -80,6 +80,16 @@ pub struct Task {
     pub failure: Option<String>,
 }
 
+impl Task {
+    pub(crate) fn merge_commit_sync_conflict(&self) -> Option<&'static str> {
+        (self.delivery.as_ref()?.merge_method == MergeMethod::Rebase).then_some(
+            "Usine's merge-commit synchronization is not supported for a Task bound to \
+             merge_method: rebase. Start a fresh Task from the updated target branch. \
+             Configure squash or merge for future Tasks if you want in-PR synchronization.",
+        )
+    }
+}
+
 /// A complete Task contract before durable admission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTask {
