@@ -83,7 +83,7 @@ pub struct PullRequestObservation {
     pub mergeable_state: Option<String>,
 }
 
-/// Thin typed client for the six GitHub REST endpoints Usine needs.
+/// Typed client for the GitHub REST endpoints used by delivery.
 #[derive(Clone)]
 pub struct GitHubClient {
     http: Client,
@@ -193,31 +193,6 @@ impl GitHubClient {
             .post(url)
             .headers(self.headers()?)
             .json(&body)
-            .send()
-            .await
-            .map_err(request_error)?;
-        let pull = self.decode::<PullRequestJson>(response).await?;
-        Ok(pull.into_observation())
-    }
-
-    pub async fn update_pull_request(
-        &self,
-        owner: &str,
-        name: &str,
-        number: i64,
-        title: &str,
-        body: &str,
-    ) -> Result<PullRequestObservation> {
-        let url = self.repository_url(owner, name, &format!("/pulls/{number}"));
-        let payload = serde_json::json!({
-            "title": title,
-            "body": body,
-        });
-        let response = self
-            .http
-            .patch(url)
-            .headers(self.headers()?)
-            .json(&payload)
             .send()
             .await
             .map_err(request_error)?;
