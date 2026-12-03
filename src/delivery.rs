@@ -4015,8 +4015,28 @@ exit 0
     async fn squash_merges_a_republished_conflict_resolution_after_fresh_approval() {
         let fixture = Fixture::with_merge_method(true, store::MergeMethod::Squash).await;
         let merged = resolve_and_republish_conflicting_pr(&fixture).await;
+        for check in [
+            "passed project check `project`: `true`",
+            "passed acceptance check `merged`: `grep -q resolved README.md`",
+        ] {
+            fixture.assert_republish_comment(&merged, check);
+        }
+
         fixture.approve();
-        fixture.reviews.lock().unwrap()[0]["commit_id"] = json!(merged);
+        fixture
+            .runtime
+            .observe_all()
+            .await
+            .expect("observe old approval");
+        assert_eq!(fixture.decision(), crate::reconcile::Decision::Idle);
+        assert!(fixture.merges.lock().unwrap().is_empty());
+        {
+            let mut reviews = fixture.reviews.lock().unwrap();
+            let mut fresh_approval = reviews[0].clone();
+            fresh_approval["id"] = json!(10);
+            fresh_approval["commit_id"] = json!(merged);
+            reviews.push(fresh_approval);
+        }
         fixture
             .runtime
             .merge(fixture.task_id, &merged, 1, &RunControl::detached())
@@ -4041,11 +4061,8 @@ exit 0
             .publish(fixture.task_id, &fixture.candidate, &RunControl::detached())
             .await
             .expect("publish candidate");
-        {
-            let mut pulls = fixture.remote.lock().unwrap();
-            pulls[0]["title"] = json!("Human-edited title");
-            pulls[0]["body"] = json!("- [x] Keep this checklist");
-        }
+        fixture.assert_no_issue_comments();
+        fixture.edit_pull_metadata();
         let base_sha = advance_main(fixture, true);
         prepare_sync_task(fixture, &base_sha, "grep -q resolved README.md");
         use_fake_implementer(fixture);
@@ -4086,11 +4103,9 @@ exit 0
             "the implementer's conflict resolution must be the verified candidate"
         );
         publish_sync_result(fixture, &merged).await;
-        assert!(fixture.updates.lock().unwrap().is_empty());
+        fixture.assert_pull_metadata_preserved();
         {
             let mut pulls = fixture.remote.lock().unwrap();
-            assert_eq!(pulls[0]["title"], "Human-edited title");
-            assert_eq!(pulls[0]["body"], "- [x] Keep this checklist");
             pulls[0]["head"]["sha"] = json!(merged);
             pulls[0]["base"]["sha"] = json!(base_sha);
         }
