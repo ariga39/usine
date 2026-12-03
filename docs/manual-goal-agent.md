@@ -29,7 +29,9 @@ Use the registered repository's numeric `id` for `REPO`. The host operator can
 use `repository register` with the checkout path and `repository update` to set
 the image, project check, commit author, GitHub owner and name, target branch,
 merge method, trusted reviewer logins, and selected check names. Confirm the
-settings and integration authority before admitting work.
+settings and integration authority before admitting work. Configure `squash`
+or `merge` if future Tasks need in-PR target synchronization. Each delivery
+Task keeps the settings bound at admission.
 
 ## Admit, verify, and publish
 
@@ -85,9 +87,11 @@ persisted facts with `timed_out: true`.
   feedback directly. If CI needs a rerun, obtain the rerun through the
   authorized CI workflow and observe again.
 - **Target branch moved.** For `start_sync_code_job` or a merge rejection that
-  requires synchronization, run with `--sync-base`. Usine incorporates the
-  registered target and uses the implementer if there is a conflict. Feedback
-  and sync are separate runs.
+  requires synchronization, check the Task's bound `delivery.merge_method`.
+  With `squash` or `merge`, run with `--sync-base`. Usine merges the current
+  target into the candidate and uses the implementer if there is a conflict.
+  A Task bound to `rebase` requires a fresh Task on the updated target branch
+  when synchronization is needed. Feedback and sync are separate runs.
 - **External PR head.** Inspect the external commit against the Task contract.
   To adopt it, pass the exact observed open `pr.head_sha` to `task verify`.
   Successful verifier-only adoption records the external head as the

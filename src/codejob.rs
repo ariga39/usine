@@ -296,6 +296,9 @@ impl Engine {
                         candidate
                     }
                     ManualRun::Sync => {
+                        if let Some(failure) = task.merge_commit_sync_conflict() {
+                            return Err(Error::conflict(failure));
+                        }
                         let latest_sha = match &task.delivery {
                             Some(settings) => self.fetch_latest_base(&task, settings, None).await?,
                             None => {
