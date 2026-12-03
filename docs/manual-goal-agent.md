@@ -101,11 +101,15 @@ u task verify "$TASK" --sha "$EXTERNAL_HEAD"
 ```
 
 Run only the commands for the current case. After successful feedback or sync,
-publish to the same branch and PR. After adoption, observe the already
-published head. Use checks, reviews, and decisions for the new SHA. Inspect
-the new job's diagnostics after a failed follow-up. The prior verified
-candidate and PR remain available for retry. Use `u task cancel "$TASK"` to
-stop work. Cancelling an active follow-up also retains the verified candidate.
+publish to the same branch and PR. Publication preserves the existing PR title
+and body. A new SHA on the Task's recorded PR gets an ordinary PR comment with
+the frozen SHA and local check summary. Publishing an already recorded SHA
+skips the comment. An interrupted or ambiguous comment write can produce a
+duplicate on retry. After adoption, observe the already published head. Use
+checks, reviews, and decisions for the new SHA. Inspect the new job's
+diagnostics after a failed follow-up. The prior verified candidate and PR
+remain available for retry. Use `u task cancel "$TASK"` to stop work.
+Cancelling an active follow-up also retains the verified candidate.
 
 ## Merge and advance the goal
 
